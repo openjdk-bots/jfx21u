@@ -25,6 +25,8 @@
 
 #pragma once
 
+DECLARE_SYSTEM_HEADER
+
 #if USE(APPLE_INTERNAL_SDK)
 
 #include <mach-o/dyld_priv.h>
@@ -61,10 +63,6 @@
 #define DYLD_IOS_VERSION_14_0 0x000E0000
 #endif
 
-#ifndef DYLD_IOS_VERSION_14_2
-#define DYLD_IOS_VERSION_14_2 0x000E0200
-#endif
-
 #ifndef DYLD_IOS_VERSION_14_5
 #define DYLD_IOS_VERSION_14_5 0x000E0500
 #endif
@@ -79,6 +77,30 @@
 
 #ifndef DYLD_IOS_VERSION_16_0
 #define DYLD_IOS_VERSION_16_0 0x00100000
+#endif
+
+#ifndef DYLD_IOS_VERSION_16_4
+#define DYLD_IOS_VERSION_16_4 0x00100400
+#endif
+
+#ifndef DYLD_IOS_VERSION_17_0
+#define DYLD_IOS_VERSION_17_0 0x00110000
+#endif
+
+#ifndef DYLD_IOS_VERSION_17_2
+#define DYLD_IOS_VERSION_17_2 0x00110200
+#endif
+
+#ifndef DYLD_IOS_VERSION_17_4
+#define DYLD_IOS_VERSION_17_4 0x00110400
+#endif
+
+#ifndef DYLD_IOS_VERSION_18_0
+#define DYLD_IOS_VERSION_18_0 0x00120000
+#endif
+
+#ifndef DYLD_IOS_VERSION_18_5
+#define DYLD_IOS_VERSION_18_5 0x00120500
 #endif
 
 #ifndef DYLD_MACOSX_VERSION_10_13
@@ -121,6 +143,30 @@
 #define DYLD_MACOSX_VERSION_13_0 0x000d0000
 #endif
 
+#ifndef DYLD_MACOSX_VERSION_13_3
+#define DYLD_MACOSX_VERSION_13_3 0x000d0300
+#endif
+
+#ifndef DYLD_MACOSX_VERSION_14_0
+#define DYLD_MACOSX_VERSION_14_0 0x000e0000
+#endif
+
+#ifndef DYLD_MACOSX_VERSION_14_2
+#define DYLD_MACOSX_VERSION_14_2 0x000e0200
+#endif
+
+#ifndef DYLD_MACOSX_VERSION_14_4
+#define DYLD_MACOSX_VERSION_14_4 0x000e0400
+#endif
+
+#ifndef DYLD_MACOSX_VERSION_15_0
+#define DYLD_MACOSX_VERSION_15_0 0x000f0000
+#endif
+
+#ifndef DYLD_MACOSX_VERSION_15_5
+#define DYLD_MACOSX_VERSION_15_5 0x000f0500
+#endif
+
 #else
 
 typedef uint32_t dyld_platform_t;
@@ -150,6 +196,12 @@ typedef struct {
 #define DYLD_IOS_VERSION_15_0 0x000f0000
 #define DYLD_IOS_VERSION_15_4 0x000f0400
 #define DYLD_IOS_VERSION_16_0 0x00100000
+#define DYLD_IOS_VERSION_16_4 0x00100400
+#define DYLD_IOS_VERSION_17_0 0x00110000
+#define DYLD_IOS_VERSION_17_2 0x00110200
+#define DYLD_IOS_VERSION_17_4 0x00110400
+#define DYLD_IOS_VERSION_18_0 0x00120000
+#define DYLD_IOS_VERSION_18_5 0x00120500
 
 #define DYLD_MACOSX_VERSION_10_10 0x000A0A00
 #define DYLD_MACOSX_VERSION_10_11 0x000A0B00
@@ -166,6 +218,12 @@ typedef struct {
 #define DYLD_MACOSX_VERSION_12_00 0x000c0000
 #define DYLD_MACOSX_VERSION_12_3 0x000c0300
 #define DYLD_MACOSX_VERSION_13_0 0x000d0000
+#define DYLD_MACOSX_VERSION_13_3 0x000d0300
+#define DYLD_MACOSX_VERSION_14_0 0x000e0000
+#define DYLD_MACOSX_VERSION_14_2 0x000e0200
+#define DYLD_MACOSX_VERSION_14_4 0x000e0400
+#define DYLD_MACOSX_VERSION_15_0 0x000f0000
+#define DYLD_MACOSX_VERSION_15_5 0x000f0500
 
 #endif
 
@@ -223,10 +281,6 @@ WTF_EXTERN_C_BEGIN
 #define dyld_fall_2020_os_versions ({ (dyld_build_version_t) { 0, 0 }; })
 #endif
 
-#ifndef dyld_late_fall_2020_os_versions
-#define dyld_late_fall_2020_os_versions ({ (dyld_build_version_t) { 0, 0 }; })
-#endif
-
 #ifndef dyld_spring_2021_os_versions
 #define dyld_spring_2021_os_versions ({ (dyld_build_version_t) { 0, 0 }; })
 #endif
@@ -239,7 +293,40 @@ WTF_EXTERN_C_BEGIN
 #define dyld_spring_2022_os_versions ({ (dyld_build_version_t) { 0, 0 }; })
 #endif
 
+#ifndef dyld_fall_2022_os_versions
+#define dyld_fall_2022_os_versions ({ (dyld_build_version_t) { 0, 0 }; })
+#endif
+
+#ifndef dyld_2022_SU_E_os_versions
+#define dyld_2022_SU_E_os_versions ({ (dyld_build_version_t) { 0, 0 }; })
+#endif
+
+#ifndef dyld_fall_2023_os_versions
+#define dyld_fall_2023_os_versions ({ (dyld_build_version_t) { 0, 0 }; })
+#endif
+
+#ifndef dyld_2023_SU_C_os_versions
+#define dyld_2023_SU_C_os_versions ({ (dyld_build_version_t) { 0, 0 }; })
+#endif
+
+#ifndef dyld_2023_SU_E_os_versions
+#define dyld_2023_SU_E_os_versions ({ (dyld_build_version_t) { 0, 0 }; })
+#endif
+
+#ifndef dyld_fall_2024_os_versions
+#define dyld_fall_2024_os_versions ({ (dyld_build_version_t) { 0, 0 }; })
+#endif
+
+#ifndef dyld_2024_SU_F_os_versions
+#define dyld_2024_SU_F_os_versions ({ (dyld_build_version_t) { 0, 0 }; })
+#endif
+
 uint32_t dyld_get_program_sdk_version();
 bool dyld_program_sdk_at_least(dyld_build_version_t);
+extern const char* dyld_shared_cache_file_path(void);
+extern const struct mach_header* dyld_image_header_containing_address(const void* addr);
+extern const struct mach_header* _dyld_get_dlopen_image_header(void* handle);
+extern bool _dyld_get_image_uuid(const struct mach_header* mh, uuid_t);
+extern bool _dyld_get_shared_cache_uuid(uuid_t);
 
 WTF_EXTERN_C_END

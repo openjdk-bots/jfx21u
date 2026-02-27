@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2012, Google Inc. All rights reserved.
+ * Copyright (C) 2012 Google Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -31,8 +31,9 @@
 
 namespace WebCore {
 
-class BaseAudioContext;
 class AudioNodeOutput;
+class BaseAudioContext;
+class WeakPtrImplWithEventTargetData;
 
 // An AudioSummingJunction represents a point where zero, one, or more AudioNodeOutputs connect.
 
@@ -68,7 +69,7 @@ public:
     unsigned numberOfConnections() const { return m_outputs.size(); }
 
 protected:
-    WeakPtr<BaseAudioContext> m_context;
+    WeakPtr<BaseAudioContext, WeakPtrImplWithEventTargetData> m_context;
 
     unsigned maximumNumberOfChannels() const;
 

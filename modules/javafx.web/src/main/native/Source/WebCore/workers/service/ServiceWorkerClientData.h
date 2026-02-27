@@ -25,8 +25,6 @@
 
 #pragma once
 
-#if ENABLE(SERVICE_WORKER)
-
 #include "FrameIdentifier.h"
 #include "PageIdentifier.h"
 #include "ProcessQualified.h"
@@ -40,10 +38,11 @@ namespace WebCore {
 class SWClientConnection;
 class ScriptExecutionContext;
 
+enum class AdvancedPrivacyProtections : uint16_t;
 enum class LastNavigationWasAppInitiated : bool { No, Yes };
 
 struct ServiceWorkerClientData {
-    WTF_MAKE_STRUCT_FAST_ALLOCATED;
+    WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(ServiceWorkerClientData);
 
     ScriptExecutionContextIdentifier identifier;
     ServiceWorkerClientType type;
@@ -53,6 +52,7 @@ struct ServiceWorkerClientData {
     std::optional<PageIdentifier> pageIdentifier;
     std::optional<FrameIdentifier> frameIdentifier;
     LastNavigationWasAppInitiated lastNavigationWasAppInitiated;
+    OptionSet<WebCore::AdvancedPrivacyProtections> advancedPrivacyProtections;
     bool isVisible { false };
     bool isFocused { false };
     uint64_t focusOrder { 0 };
@@ -62,85 +62,8 @@ struct ServiceWorkerClientData {
     WEBCORE_EXPORT ServiceWorkerClientData isolatedCopy() &&;
 
     WEBCORE_EXPORT static ServiceWorkerClientData from(ScriptExecutionContext&);
-
-    template<class Encoder> void encode(Encoder&) const;
-    template<class Decoder> static std::optional<ServiceWorkerClientData> decode(Decoder&);
 };
-
-template<class Encoder>
-void ServiceWorkerClientData::encode(Encoder& encoder) const
-{
-    encoder << identifier << type << frameType << url << ownerURL << pageIdentifier << frameIdentifier << lastNavigationWasAppInitiated << isVisible << isFocused << focusOrder << ancestorOrigins;
-}
-
-template<class Decoder>
-std::optional<ServiceWorkerClientData> ServiceWorkerClientData::decode(Decoder& decoder)
-{
-    std::optional<ScriptExecutionContextIdentifier> identifier;
-    decoder >> identifier;
-    if (!identifier)
-        return std::nullopt;
-
-    std::optional<ServiceWorkerClientType> type;
-    decoder >> type;
-    if (!type)
-        return std::nullopt;
-
-    std::optional<ServiceWorkerClientFrameType> frameType;
-    decoder >> frameType;
-    if (!frameType)
-        return std::nullopt;
-
-    std::optional<URL> url;
-    decoder >> url;
-    if (!url)
-        return std::nullopt;
-
-    std::optional<URL> ownerURL;
-    decoder >> ownerURL;
-    if (!ownerURL)
-        return std::nullopt;
-
-    std::optional<std::optional<PageIdentifier>> pageIdentifier;
-    decoder >> pageIdentifier;
-    if (!pageIdentifier)
-        return std::nullopt;
-
-    std::optional<std::optional<FrameIdentifier>> frameIdentifier;
-    decoder >> frameIdentifier;
-    if (!frameIdentifier)
-        return std::nullopt;
-
-    std::optional<LastNavigationWasAppInitiated> lastNavigationWasAppInitiated;
-    decoder >> lastNavigationWasAppInitiated;
-    if (!lastNavigationWasAppInitiated)
-        return std::nullopt;
-
-    std::optional<bool> isVisible;
-    decoder >> isVisible;
-    if (!isVisible)
-        return std::nullopt;
-
-    std::optional<bool> isFocused;
-    decoder >> isFocused;
-    if (!isFocused)
-        return std::nullopt;
-
-    std::optional<uint64_t> focusOrder;
-    decoder >> focusOrder;
-    if (!focusOrder)
-        return std::nullopt;
-
-    std::optional<Vector<String>> ancestorOrigins;
-    decoder >> ancestorOrigins;
-    if (!ancestorOrigins)
-        return std::nullopt;
-
-    return { { WTFMove(*identifier), WTFMove(*type), WTFMove(*frameType), WTFMove(*url), WTFMove(*ownerURL), WTFMove(*pageIdentifier), WTFMove(*frameIdentifier), WTFMove(*lastNavigationWasAppInitiated), WTFMove(*isVisible), WTFMove(*isFocused), WTFMove(*focusOrder), WTFMove(*ancestorOrigins) } };
-}
 
 using ServiceWorkerClientsMatchAllCallback = CompletionHandler<void(Vector<ServiceWorkerClientData>&&)>;
 
 } // namespace WebCore
-
-#endif // ENABLE(SERVICE_WORKER)

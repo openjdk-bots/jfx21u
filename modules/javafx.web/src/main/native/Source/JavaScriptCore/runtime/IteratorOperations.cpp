@@ -92,13 +92,19 @@ void iteratorClose(JSGlobalObject* globalObject, JSValue iterator)
     auto catchScope = DECLARE_CATCH_SCOPE(vm);
 
     Exception* exception = nullptr;
-    if (UNLIKELY(catchScope.exception())) {
+    if (catchScope.exception()) [[unlikely]] {
         exception = catchScope.exception();
         catchScope.clearException();
     }
 
     JSValue returnFunction = iterator.get(globalObject, vm.propertyNames->returnKeyword);
-    if (UNLIKELY(throwScope.exception()) || returnFunction.isUndefinedOrNull()) {
+    if (throwScope.exception()) [[unlikely]] {
+        if (exception)
+            throwException(globalObject, throwScope, exception);
+        return;
+    }
+
+    if (returnFunction.isUndefinedOrNull()) {
         if (exception)
             throwException(globalObject, throwScope, exception);
         return;
@@ -236,9 +242,14 @@ IterationRecord iteratorForIterable(JSGlobalObject* globalObject, JSValue iterab
     return { iterator, nextMethod };
 }
 
+IterationRecord iteratorDirect(JSGlobalObject* globalObject, JSValue object)
+{
+    return { object, object.get(globalObject, globalObject->vm().propertyNames->next) };
+}
+
 IterationMode getIterationMode(VM&, JSGlobalObject* globalObject, JSValue iterable, JSValue symbolIterator)
 {
-    if (!iterable.inherits<JSArray>())
+    if (!isJSArray(iterable))
         return IterationMode::Generic;
 
 #if PLATFORM(JAVA)
@@ -268,7 +279,7 @@ IterationMode getIterationMode(VM&, JSGlobalObject* globalObject, JSValue iterab
 
 IterationMode getIterationMode(VM&, JSGlobalObject* globalObject, JSValue iterable)
 {
-    if (!iterable.inherits<JSArray>())
+    if (!isJSArray(iterable))
         return IterationMode::Generic;
 
     JSArray* array = jsCast<JSArray*>(iterable);

@@ -32,14 +32,14 @@
 #include "Document.h"
 #include "DocumentFragment.h"
 #include "DocumentType.h"
-#include "ElementAncestorIterator.h"
-#include "Frame.h"
+#include "ElementAncestorIteratorInlines.h"
 #include "FrameLoader.h"
-#include "FrameView.h"
 #include "HTMLLinkElement.h"
 #include "HTMLNames.h"
 #include "HTMLStyleElement.h"
 #include "ImageLoader.h"
+#include "LocalFrame.h"
+#include "LocalFrameView.h"
 #include "PendingScript.h"
 #include "ProcessingInstruction.h"
 #include "ResourceError.h"
@@ -53,15 +53,30 @@
 #include "ScriptSourceCode.h"
 #include "StyleScope.h"
 #include "TextResourceDecoder.h"
-#include "TreeDepthLimit.h"
 #include "XMLNSNames.h"
 #include <wtf/Ref.h>
+#include <wtf/TZoneMallocInlines.h>
 #include <wtf/Threading.h>
 #include <wtf/Vector.h>
+/*make default value of xml tree depth to 2000 for all platforms*/
+#if PLATFORM(JAVA)
+#ifndef MAX_XML_TREE_DEPTH
+#define MAX_XML_TREE_DEPTH 2000
+#endif
+#endif
 
 namespace WebCore {
 
+WTF_MAKE_TZONE_ALLOCATED_IMPL(XMLDocumentParser);
+
 using namespace HTMLNames;
+/*Ensure that the maxXMLTreeDepth value is compiler-independent on the
+Windows platform to avoid undefined behavior caused by an MSVC compiler issue.*/
+#if PLATFORM(JAVA)
+const unsigned maxXMLTreeDepth = MAX_XML_TREE_DEPTH;
+#else
+static constexpr unsigned maxXMLTreeDepth = 5000;
+#endif
 
 void XMLDocumentParser::pushCurrentNode(ContainerNode* n)
 {
@@ -69,10 +84,9 @@ void XMLDocumentParser::pushCurrentNode(ContainerNode* n)
     ASSERT(m_currentNode);
     if (n != document())
         n->ref();
-    m_currentNodeStack.append(m_currentNode);
-    m_currentNode = n;
-    if (m_currentNodeStack.size() > maxDOMTreeDepth)
-        handleError(XMLErrors::fatal, "Excessive node nesting.", textPosition());
+    m_currentNodeStack.append(std::exchange(m_currentNode, n));
+    if (m_currentNodeStack.size() > maxXMLTreeDepth)
+        handleError(XMLErrors::Type::Fatal, "Excessive node nesting.", textPosition());
 }
 
 void XMLDocumentParser::popCurrentNode()
@@ -84,8 +98,7 @@ void XMLDocumentParser::popCurrentNode()
     if (m_currentNode != document())
         m_currentNode->deref();
 
-    m_currentNode = m_currentNodeStack.last();
-    m_currentNodeStack.removeLast();
+    m_currentNode = m_currentNodeStack.takeLast();
 }
 
 void XMLDocumentParser::clearCurrentNodeStack()
@@ -125,19 +138,16 @@ void XMLDocumentParser::append(RefPtr<StringImpl>&& inputSource)
     }
 
     doWrite(source);
-
-    // After parsing, dispatch image beforeload events.
-    ImageLoader::dispatchPendingBeforeLoadEvents(nullptr);
 }
 
-void XMLDocumentParser::handleError(XMLErrors::ErrorType type, const char* m, TextPosition position)
+void XMLDocumentParser::handleError(XMLErrors::Type type, const char* m, TextPosition position)
 {
     if (!m_xmlErrors)
         m_xmlErrors = makeUnique<XMLErrors>(*document());
     m_xmlErrors->handleError(type, m, position);
-    if (type != XMLErrors::warning)
+    if (type != XMLErrors::Type::Warning)
         m_sawError = true;
-    if (type == XMLErrors::fatal)
+    if (type == XMLErrors::Type::Fatal)
         stopParsing();
 }
 
@@ -160,8 +170,12 @@ bool XMLDocumentParser::updateLeafTextNode()
     if (!m_leafTextNode)
         return true;
 
+    if (isXHTMLDocument())
+        m_leafTextNode->parserAppendData(String::fromUTF8(m_bufferedText.span()));
+    else {
     // This operation might fire mutation event, see below.
-    m_leafTextNode->appendData(String::fromUTF8(m_bufferedText.data(), m_bufferedText.size()));
+        m_leafTextNode->appendData(String::fromUTF8(m_bufferedText.span()));
+    }
     m_bufferedText = { };
 
     m_leafTextNode = nullptr;
@@ -208,7 +222,7 @@ void XMLDocumentParser::end()
 
     if (isParsing())
         prepareToStopParsing();
-    document()->setReadyState(Document::Interactive);
+    document()->setReadyState(Document::ReadyState::Interactive);
     clearCurrentNodeStack();
     document()->finishedParsing();
 }
@@ -273,10 +287,10 @@ static XMLParsingNamespaces findXMLParsingNamespaces(Element* contextElement)
 
     result.defaultNamespace = contextElement->lookupNamespaceURI(nullAtom());
 
-    for (auto& element : lineageOfType<Element>(*contextElement)) {
-        if (!element.hasAttributes())
+    for (Ref element : lineageOfType<Element>(*contextElement)) {
+        if (!element->hasAttributes())
             continue;
-        for (auto& attribute : element.attributesIterator()) {
+        for (auto& attribute : element->attributes()) {
             if (attribute.prefix() == xmlnsAtom())
                 result.prefixNamespaces.set(attribute.localName(), attribute.value());
         }
@@ -285,7 +299,7 @@ static XMLParsingNamespaces findXMLParsingNamespaces(Element* contextElement)
     return result;
 }
 
-bool XMLDocumentParser::parseDocumentFragment(const String& chunk, DocumentFragment& fragment, Element* contextElement, ParserContentPolicy parserContentPolicy)
+bool XMLDocumentParser::parseDocumentFragment(const String& chunk, DocumentFragment& fragment, Element* contextElement, OptionSet<ParserContentPolicy> parserContentPolicy)
 {
     if (!chunk.length())
         return true;

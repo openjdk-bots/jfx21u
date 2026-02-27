@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2022 Apple Inc. All rights reserved.
+ * Copyright (C) 2022-2024 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -26,130 +26,172 @@
 #include "DecompressionStreamDecoder.h"
 
 #include "BufferSource.h"
+#include "ExceptionOr.h"
 #include <JavaScriptCore/GenericTypedArrayViewInlines.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSGenericTypedArrayViewInlines.h>
 
 namespace WebCore {
 
+ExceptionOr<Ref<DecompressionStreamDecoder>> DecompressionStreamDecoder::create(unsigned char formatChar)
+{
+    auto format = static_cast<Formats::CompressionFormat>(formatChar);
+#if !PLATFORM(COCOA)
+    if (format == Formats::CompressionFormat::Brotli)
+        return Exception { ExceptionCode::NotSupportedError, "Unsupported algorithm"_s };
+#endif
+    return adoptRef(*new DecompressionStreamDecoder(format));
+}
+
 ExceptionOr<RefPtr<Uint8Array>> DecompressionStreamDecoder::decode(const BufferSource&& input)
 {
-    auto* data = input.data();
-    if (!data)
-        return Exception { TypeError, "No data provided"_s };
-
-    auto compressedDataCheck = decompress(data, input.length());
+    auto compressedDataCheck = decompress(input.span());
     if (compressedDataCheck.hasException())
         return compressedDataCheck.releaseException();
 
-    auto compressedData = compressedDataCheck.returnValue();
-    if (!compressedData.size())
+    Ref compressedData = compressedDataCheck.releaseReturnValue();
+    if (!compressedData->byteLength())
         return nullptr;
 
-    return Uint8Array::tryCreate(compressedData.data(), compressedData.size());
+    return RefPtr { Uint8Array::create(WTFMove(compressedData)) };
 }
 
 ExceptionOr<RefPtr<Uint8Array>> DecompressionStreamDecoder::flush()
 {
-    finish = true;
+    m_didFinish = true;
 
-    auto compressedDataCheck = decompress(0, 0);
+    auto compressedDataCheck = decompress({ });
     if (compressedDataCheck.hasException())
         return compressedDataCheck.releaseException();
 
-    auto compressedData = compressedDataCheck.returnValue();
-    if (!compressedData.size())
+    Ref compressedData = compressedDataCheck.releaseReturnValue();
+    if (!compressedData->byteLength())
         return nullptr;
 
-    return Uint8Array::tryCreate(compressedData.data(), compressedData.size());
+    return RefPtr { Uint8Array::create(WTFMove(compressedData)) };
 }
 
-ExceptionOr<bool> DecompressionStreamDecoder::initialize()
+ExceptionOr<Ref<JSC::ArrayBuffer>> DecompressionStreamDecoder::decompress(std::span<const uint8_t> input)
+{
+#if PLATFORM(COCOA)
+    if (m_format == Formats::CompressionFormat::Brotli)
+        return decompressAppleCompressionFramework(input);
+#endif
+    return decompressZlib(input);
+}
+
+
+
+
+// The decompression algorithm is broken up into 2 steps.
+// 1. Decompression of Data
+// 2. Flush Remaining Data
+//
+// When avail_in is empty we can normally exit performing compression, but during the flush
+// step we may have data buffered and will need to continue to keep flushing out the rest.
+bool DecompressionStreamDecoder::didInflateFinish(int result) const
 {
 #if !PLATFORM(JAVA)
-    int result = Z_OK;
-
-    initailized = true;
-    zstream.opaque = 0;
-    zstream.zalloc = 0;
-    zstream.zfree = 0;
-
-    switch (m_format) {
-    case Formats::CompressionFormat::Deflate:
-        result = inflateInit2(&zstream, -15);
-        break;
-    case Formats::CompressionFormat::Zlib:
-        result = inflateInit2(&zstream, 15);
-        break;
-    case Formats::CompressionFormat::Gzip:
-        result = inflateInit2(&zstream, 15 + 16);
-        break;
-    default:
-        RELEASE_ASSERT_NOT_REACHED();
-        break;
-    }
-
-    if (result != Z_OK)
-        return Exception { TypeError, "Initialization Failed."_s };
+    return !m_zstream.getPlatformStream().avail_in && (!m_didFinish || (m_didFinish && result == Z_STREAM_END));
 #endif
     return true;
 }
 
-ExceptionOr<Vector<uint8_t>> DecompressionStreamDecoder::decompress(const uint8_t* input, const size_t inputLength)
+// See https://www.zlib.net/manual.html#Constants
+static bool didInflateFail(int result)
 {
 #if !PLATFORM(JAVA)
-    size_t index = 0, allocateSize = startingAllocationSize, totalSize = 0;
-    Vector<Vector<uint8_t>>storage;
-    storage.reserveCapacity(128);
+    return result != Z_OK && result != Z_STREAM_END && result != Z_BUF_ERROR;
+#endif
+    return true;
+}
+
+bool DecompressionStreamDecoder::didInflateContainExtraBytes(int result) const
+{
+#if !PLATFORM(JAVA)
+    return (result == Z_STREAM_END && m_zstream.getPlatformStream().avail_in) || (result == Z_BUF_ERROR && m_didFinish);
+#endif
+    return true;
+}
+
+static ZStream::Algorithm decompressionAlgorithm(Formats::CompressionFormat format)
+{
+    switch (format) {
+    case Formats::CompressionFormat::Brotli:
+        RELEASE_ASSERT_NOT_REACHED();
+    case Formats::CompressionFormat::Gzip:
+        return ZStream::Algorithm::Gzip;
+    case Formats::CompressionFormat::Zlib:
+        return ZStream::Algorithm::Zlib;
+    case Formats::CompressionFormat::Deflate:
+        return ZStream::Algorithm::Deflate;
+    }
+    RELEASE_ASSERT_NOT_REACHED();
+}
+
+ExceptionOr<Ref<JSC::ArrayBuffer>> DecompressionStreamDecoder::decompressZlib(std::span<const uint8_t> input)
+{
+#if !PLATFORM(JAVA)
+    size_t allocateSize = startingAllocationSize;
+    auto storage = SharedBufferBuilder();
 
     int result;
     bool shouldDecompress = true;
 
-    zstream.next_in = const_cast<z_const Bytef*>(input);
-    zstream.avail_in = inputLength;
+    if (!m_zstream.initializeIfNecessary(decompressionAlgorithm(m_format), ZStream::Operation::Decompression))
+        return Exception { ExceptionCode::TypeError, "Initialization Failed."_s };
 
-    if (!initailized) {
-        auto initializeResult = initialize();
-        if (initializeResult.hasException())
-            return initializeResult.releaseException();
-    }
+    m_zstream.getPlatformStream().next_in = const_cast<z_const Bytef*>(input.data());
+    m_zstream.getPlatformStream().avail_in = input.size();
 
     while (shouldDecompress) {
-        storage.append(Vector<uint8_t>(allocateSize));
-        totalSize += allocateSize;
+        Vector<uint8_t> output;
+        if (!output.tryReserveInitialCapacity(allocateSize)) {
+            allocateSize /= 4;
 
-        zstream.next_out = storage[index].data();
-        zstream.avail_out = storage[index].size();
+            if (allocateSize < startingAllocationSize)
+                return Exception { ExceptionCode::OutOfMemoryError };
 
-        result = inflate(&zstream, (finish) ? Z_FINISH : Z_NO_FLUSH);
+            continue;
+        }
 
-        if (result != Z_OK && result != Z_STREAM_END && result != Z_BUF_ERROR)
-            return Exception { TypeError, "Failed to Decode Data."_s };
+        output.grow(allocateSize);
 
-        if ((result == Z_STREAM_END && zstream.avail_in)
-            || (result == Z_BUF_ERROR && finish))
-            return Exception { TypeError, "Extra bytes past the end."_s };
+        m_zstream.getPlatformStream().next_out = output.mutableSpan().data();
+        m_zstream.getPlatformStream().avail_out = output.size();
 
-        if (!zstream.avail_in)
+        result = inflate(&m_zstream.getPlatformStream(), m_didFinish ? Z_FINISH : Z_NO_FLUSH);
+
+        if (didInflateFail(result))
+            return Exception { ExceptionCode::TypeError, "Failed to Decode Data."_s };
+
+        if (didInflateContainExtraBytes(result))
+            return Exception { ExceptionCode::TypeError, "Extra bytes past the end."_s };
+
+        if (didInflateFinish(result)) {
             shouldDecompress = false;
-        else {
-            index++;
+            output.shrink(allocateSize - m_zstream.getPlatformStream().avail_out);
+        } else {
             if (allocateSize < maxAllocationSize)
                 allocateSize *= 2;
         }
+
+        storage.append(output);
     }
 
-    storage.at(index).resize(allocateSize - zstream.avail_out);
-    totalSize -= zstream.avail_out;
+    RefPtr decompressedData = storage.takeAsArrayBuffer();
+    if (!decompressedData)
 
-    Vector<uint8_t> output;
-    output.reserveCapacity(totalSize);
-    for (auto& storageElement : storage)
-        output.append(storageElement.data(), storageElement.size());
+#else
+    UNUSED_PARAM(input);
+        //UNUSED_PARAM(inputLength);
+    auto storage = SharedBufferBuilder();
+        auto decompressedData = storage.takeAsArrayBuffer();
+    if (!decompressedData)
+        return Exception { ExceptionCode::OutOfMemoryError };
 
-    return output;
+    return decompressedData.releaseNonNull();
 #endif
-    Vector<uint8_t> output;
-    return output;
 }
+
 } // namespace WebCore

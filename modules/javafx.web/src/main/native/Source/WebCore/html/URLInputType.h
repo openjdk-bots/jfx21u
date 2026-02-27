@@ -31,24 +31,30 @@
 #pragma once
 
 #include "BaseTextInputType.h"
+#include <wtf/TZoneMalloc.h>
 
 namespace WebCore {
 
 class URLInputType final : public BaseTextInputType {
-    template<typename DowncastedType> friend bool isInvalidInputType(const InputType&, const String&);
+    WTF_MAKE_TZONE_ALLOCATED(URLInputType);
 public:
+    static Ref<URLInputType> create(HTMLInputElement& element)
+    {
+        return adoptRef(*new URLInputType(element));
+    }
+
+    bool typeMismatchFor(const String&) const final;
+    bool typeMismatch() const final;
+
+private:
     explicit URLInputType(HTMLInputElement& element)
         : BaseTextInputType(Type::URL, element)
     {
     }
 
-    bool typeMismatchFor(const String&) const final;
-
-private:
     const AtomString& formControlType() const final;
-    bool typeMismatch() const final;
     String typeMismatchText() const final;
-    String sanitizeValue(const String&) const final;
+    ValueOrReference<String> sanitizeValue(const String& value LIFETIME_BOUND) const final;
 };
 
 } // namespace WebCore

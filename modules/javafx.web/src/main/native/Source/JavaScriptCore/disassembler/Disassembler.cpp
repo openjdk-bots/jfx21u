@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2012-2022 Apple Inc. All rights reserved.
+ * Copyright (C) 2012-2023 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -27,13 +27,15 @@
 #include "Disassembler.h"
 
 #include "MacroAssemblerCodeRef.h"
-#include <variant>
 #include <wtf/Condition.h>
 #include <wtf/DataLog.h>
 #include <wtf/Deque.h>
 #include <wtf/Lock.h>
 #include <wtf/NeverDestroyed.h>
+#include <wtf/TZoneMallocInlines.h>
 #include <wtf/Threading.h>
+
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 namespace JSC {
 
@@ -41,7 +43,7 @@ namespace Disassembler {
 
 Lock labelMapLock;
 
-using LabelMap = HashMap<void*, std::variant<CString, const char*>>;
+using LabelMap = UncheckedKeyHashMap<void*, Variant<CString, const char*>>;
 LazyNeverDestroyed<LabelMap> labelMap;
 
 static LabelMap& ensureLabelMap() WTF_REQUIRES_LOCK(labelMapLock)
@@ -55,12 +57,12 @@ static LabelMap& ensureLabelMap() WTF_REQUIRES_LOCK(labelMapLock)
 
 } // namespace Disassembler
 
-void disassemble(const MacroAssemblerCodePtr<DisassemblyPtrTag>& codePtr, size_t size, void* codeStart, void* codeEnd, const char* prefix, PrintStream& out)
+void disassemble(const CodePtr<DisassemblyPtrTag>& codePtr, size_t size, void* codeStart, void* codeEnd, const char* prefix, PrintStream& out)
 {
     if (tryToDisassemble(codePtr, size, codeStart, codeEnd, prefix, out))
         return;
 
-    out.printf("%sdisassembly not available for range %p...%p\n", prefix, codePtr.untaggedExecutableAddress(), codePtr.untaggedExecutableAddress<char*>() + size);
+    out.printf("%sdisassembly not available for range %p...%p\n", prefix, codePtr.untaggedPtr(), codePtr.untaggedPtr<char*>() + size);
 }
 
 namespace {
@@ -69,7 +71,7 @@ namespace {
 // expect.
 class DisassemblyTask {
     WTF_MAKE_NONCOPYABLE(DisassemblyTask);
-    WTF_MAKE_FAST_ALLOCATED;
+    WTF_MAKE_TZONE_ALLOCATED(DisassemblyTask);
 public:
     DisassemblyTask()
     {
@@ -93,7 +95,7 @@ class AsynchronousDisassembler {
 public:
     AsynchronousDisassembler()
     {
-        Thread::create("Asynchronous Disassembler", [&] () { run(); });
+        Thread::create("Asynchronous Disassembler"_s, [&] () { run(); });
     }
 
     void enqueue(std::unique_ptr<DisassemblyTask> task)
@@ -111,7 +113,7 @@ public:
     }
 
 private:
-    NO_RETURN void run()
+    [[noreturn]] void run()
     {
         for (;;) {
             std::unique_ptr<DisassemblyTask> task;
@@ -137,6 +139,8 @@ private:
 };
 
 bool hadAnyAsynchronousDisassembly = false;
+
+WTF_MAKE_TZONE_ALLOCATED_IMPL(DisassemblyTask);
 
 AsynchronousDisassembler& asynchronousDisassembler()
 {
@@ -199,3 +203,4 @@ const char* labelFor(void* thunkAddress)
 
 } // namespace JSC
 
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_END

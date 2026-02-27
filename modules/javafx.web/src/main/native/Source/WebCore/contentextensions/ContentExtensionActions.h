@@ -43,20 +43,20 @@ using SerializedActionByte = uint8_t;
 
 template<typename T> struct ActionWithoutMetadata {
     T isolatedCopy() const { return { }; }
-    bool operator==(const ActionWithoutMetadata&) const { return true; }
+    friend bool operator==(const ActionWithoutMetadata&, const ActionWithoutMetadata&) = default;
     void serialize(Vector<uint8_t>&) const { }
-    static T deserialize(Span<const uint8_t>) { return { }; }
-    static size_t serializedLength(Span<const uint8_t>) { return 0; }
+    static T deserialize(std::span<const uint8_t>) { return { }; }
+    static size_t serializedLength(std::span<const uint8_t>) { return 0; }
 };
 
 template<typename T> struct ActionWithStringMetadata {
     String string;
     T isolatedCopy() const & { return { { string.isolatedCopy() } }; }
     T isolatedCopy() && { return { { WTFMove(string).isolatedCopy() } }; }
-    bool operator==(const ActionWithStringMetadata& other) const { return other.string == this->string; }
+    friend bool operator==(const ActionWithStringMetadata&, const ActionWithStringMetadata&) = default;
     void serialize(Vector<uint8_t>& vector) const { serializeString(vector, string); }
-    static T deserialize(Span<const uint8_t> span) { return { { deserializeString(span) } }; }
-    static size_t serializedLength(Span<const uint8_t> span) { return stringSerializedLength(span); }
+    static T deserialize(std::span<const uint8_t> span) { return { { deserializeString(span) } }; }
+    static size_t serializedLength(std::span<const uint8_t> span) { return stringSerializedLength(span); }
 };
 
 struct BlockLoadAction : public ActionWithoutMetadata<BlockLoadAction> { };
@@ -64,9 +64,12 @@ struct BlockCookiesAction : public ActionWithoutMetadata<BlockCookiesAction> { }
 struct CSSDisplayNoneSelectorAction : public ActionWithStringMetadata<CSSDisplayNoneSelectorAction> { };
 struct NotifyAction : public ActionWithStringMetadata<NotifyAction> { };
 struct IgnorePreviousRulesAction : public ActionWithoutMetadata<IgnorePreviousRulesAction> { };
+struct IgnoreFollowingRulesAction : public ActionWithoutMetadata<IgnoreFollowingRulesAction> { };
 struct MakeHTTPSAction : public ActionWithoutMetadata<MakeHTTPSAction> { };
 
 struct WEBCORE_EXPORT ModifyHeadersAction {
+    enum class ModifyHeadersOperationType { Unknown, Append, Set, Remove };
+
     struct ModifyHeaderInfo {
         struct AppendOperation {
             String header;
@@ -74,7 +77,7 @@ struct WEBCORE_EXPORT ModifyHeadersAction {
 
             AppendOperation isolatedCopy() const & { return { header.isolatedCopy(), value.isolatedCopy() }; }
             AppendOperation isolatedCopy() && { return { WTFMove(header).isolatedCopy(), WTFMove(value).isolatedCopy() }; }
-            bool operator==(const AppendOperation& other) const { return other.header == this->header && other.value == this->value; }
+            friend bool operator==(const AppendOperation&, const AppendOperation&) = default;
         };
         struct SetOperation {
             String header;
@@ -82,36 +85,38 @@ struct WEBCORE_EXPORT ModifyHeadersAction {
 
             SetOperation isolatedCopy() const & { return { header.isolatedCopy(), value.isolatedCopy() }; }
             SetOperation isolatedCopy() && { return { WTFMove(header).isolatedCopy(), WTFMove(value).isolatedCopy() }; }
-            bool operator==(const SetOperation& other) const { return other.header == this->header && other.value == this->value; }
+            friend bool operator==(const SetOperation&, const SetOperation&) = default;
         };
         struct RemoveOperation {
             String header;
 
             RemoveOperation isolatedCopy() const & { return { header.isolatedCopy() }; }
             RemoveOperation isolatedCopy() && { return { WTFMove(header).isolatedCopy() }; }
-            bool operator==(const RemoveOperation& other) const { return other.header == this->header; }
+            friend bool operator==(const RemoveOperation&, const RemoveOperation&) = default;
         };
-        using OperationVariant = std::variant<AppendOperation, SetOperation, RemoveOperation>;
+        using OperationVariant = Variant<AppendOperation, SetOperation, RemoveOperation>;
         OperationVariant operation;
 
         static Expected<ModifyHeaderInfo, std::error_code> parse(const JSON::Value&);
         ModifyHeaderInfo isolatedCopy() const &;
         ModifyHeaderInfo isolatedCopy() &&;
-        bool operator==(const ModifyHeaderInfo&) const;
+        friend bool operator==(const ModifyHeaderInfo&, const ModifyHeaderInfo&) = default;
         void serialize(Vector<uint8_t>&) const;
-        static ModifyHeaderInfo deserialize(Span<const uint8_t>);
-        static size_t serializedLength(Span<const uint8_t>);
-        void applyToRequest(ResourceRequest&);
+        static ModifyHeaderInfo deserialize(std::span<const uint8_t>);
+        static size_t serializedLength(std::span<const uint8_t>);
+        void applyToRequest(ResourceRequest&, HashMap<String, ModifyHeadersOperationType>&);
     };
 
     enum class HashTableType : uint8_t { Empty, Deleted, Full } hashTableType;
     Vector<ModifyHeaderInfo> requestHeaders;
     Vector<ModifyHeaderInfo> responseHeaders;
+    uint32_t priority = 0;
 
-    ModifyHeadersAction(Vector<ModifyHeaderInfo>&& requestHeaders, Vector<ModifyHeaderInfo>&& responseHeaders)
+    ModifyHeadersAction(Vector<ModifyHeaderInfo>&& requestHeaders, Vector<ModifyHeaderInfo>&& responseHeaders, uint32_t priority)
         : hashTableType(HashTableType::Full)
         , requestHeaders(WTFMove(requestHeaders))
-        , responseHeaders(WTFMove(responseHeaders)) { }
+        , responseHeaders(WTFMove(responseHeaders))
+        , priority(priority) { }
 
     enum EmptyValueTag { EmptyValue };
     enum DeletedValueTag { DeletedValue };
@@ -122,11 +127,11 @@ struct WEBCORE_EXPORT ModifyHeadersAction {
     static Expected<ModifyHeadersAction, std::error_code> parse(const JSON::Object&);
     ModifyHeadersAction isolatedCopy() const &;
     ModifyHeadersAction isolatedCopy() &&;
-    bool operator==(const ModifyHeadersAction&) const;
+    friend bool operator==(const ModifyHeadersAction&, const ModifyHeadersAction&) = default;
     void serialize(Vector<uint8_t>&) const;
-    static ModifyHeadersAction deserialize(Span<const uint8_t>);
-    static size_t serializedLength(Span<const uint8_t>);
-    void applyToRequest(ResourceRequest&);
+    static ModifyHeadersAction deserialize(std::span<const uint8_t>);
+    static size_t serializedLength(std::span<const uint8_t>);
+    void applyToRequest(ResourceRequest&, HashMap<String, ModifyHeadersOperationType>&);
 };
 
 struct WEBCORE_EXPORT RedirectAction {
@@ -135,7 +140,7 @@ struct WEBCORE_EXPORT RedirectAction {
 
         ExtensionPathAction isolatedCopy() const & { return { extensionPath.isolatedCopy() }; }
         ExtensionPathAction isolatedCopy() && { return { WTFMove(extensionPath).isolatedCopy() }; }
-        bool operator==(const ExtensionPathAction& other) const { return other.extensionPath == this->extensionPath; }
+        friend bool operator==(const ExtensionPathAction&, const ExtensionPathAction&) = default;
     };
     struct RegexSubstitutionAction {
         String regexSubstitution;
@@ -144,8 +149,8 @@ struct WEBCORE_EXPORT RedirectAction {
         RegexSubstitutionAction isolatedCopy() const & { return { regexSubstitution.isolatedCopy(), regexFilter.isolatedCopy() }; }
         RegexSubstitutionAction isolatedCopy() && { return { WTFMove(regexSubstitution).isolatedCopy(), WTFMove(regexFilter).isolatedCopy() }; }
         void serialize(Vector<uint8_t>&) const;
-        static RegexSubstitutionAction deserialize(Span<const uint8_t>);
-        bool operator==(const RegexSubstitutionAction& other) const { return other.regexSubstitution == this->regexSubstitution && other.regexFilter == this->regexFilter; }
+        static RegexSubstitutionAction deserialize(std::span<const uint8_t>);
+        friend bool operator==(const RegexSubstitutionAction&, const RegexSubstitutionAction&) = default;
         WEBCORE_EXPORT void applyToURL(URL&) const;
     };
     struct URLTransformAction {
@@ -158,10 +163,10 @@ struct WEBCORE_EXPORT RedirectAction {
                 static Expected<QueryKeyValue, std::error_code> parse(const JSON::Value&);
                 QueryKeyValue isolatedCopy() const & { return { key.isolatedCopy(), replaceOnly, value.isolatedCopy() }; }
                 QueryKeyValue isolatedCopy() && { return { WTFMove(key).isolatedCopy(), replaceOnly, WTFMove(value).isolatedCopy() }; }
-                bool operator==(const QueryKeyValue&) const;
+                friend bool operator==(const QueryKeyValue&, const QueryKeyValue&) = default;
                 void serialize(Vector<uint8_t>&) const;
-                static QueryKeyValue deserialize(Span<const uint8_t>);
-                static size_t serializedLength(Span<const uint8_t>);
+                static QueryKeyValue deserialize(std::span<const uint8_t>);
+                static size_t serializedLength(std::span<const uint8_t>);
             };
 
             Vector<QueryKeyValue> addOrReplaceParams;
@@ -170,10 +175,10 @@ struct WEBCORE_EXPORT RedirectAction {
             static Expected<QueryTransform, std::error_code> parse(const JSON::Object&);
             QueryTransform isolatedCopy() const &;
             QueryTransform isolatedCopy() &&;
-            bool operator==(const QueryTransform&) const;
+            friend bool operator==(const QueryTransform&, const QueryTransform&) = default;
             void serialize(Vector<uint8_t>&) const;
-            static QueryTransform deserialize(Span<const uint8_t>);
-            static size_t serializedLength(Span<const uint8_t>);
+            static QueryTransform deserialize(std::span<const uint8_t>);
+            static size_t serializedLength(std::span<const uint8_t>);
             void applyToURL(URL&) const;
         };
 
@@ -182,7 +187,7 @@ struct WEBCORE_EXPORT RedirectAction {
         String password;
         String path;
         std::optional<std::optional<uint16_t>> port;
-        using QueryTransformVariant = std::variant<String, QueryTransform>;
+        using QueryTransformVariant = Variant<String, QueryTransform>;
         QueryTransformVariant queryTransform;
         String scheme;
         String username;
@@ -190,10 +195,10 @@ struct WEBCORE_EXPORT RedirectAction {
         static Expected<URLTransformAction, std::error_code> parse(const JSON::Object&);
         URLTransformAction isolatedCopy() const &;
         URLTransformAction isolatedCopy() &&;
-        bool operator==(const URLTransformAction&) const;
+        friend bool operator==(const URLTransformAction&, const URLTransformAction&) = default;
         void serialize(Vector<uint8_t>&) const;
-        static URLTransformAction deserialize(Span<const uint8_t>);
-        static size_t serializedLength(Span<const uint8_t>);
+        static URLTransformAction deserialize(std::span<const uint8_t>);
+        static size_t serializedLength(std::span<const uint8_t>);
         void applyToURL(URL&) const;
     };
     struct URLAction {
@@ -201,11 +206,11 @@ struct WEBCORE_EXPORT RedirectAction {
 
         URLAction isolatedCopy() const & { return { url.isolatedCopy() }; }
         URLAction isolatedCopy() && { return { WTFMove(url).isolatedCopy() }; }
-        bool operator==(const URLAction& other) const { return other.url == this->url; }
+        friend bool operator==(const URLAction&, const URLAction&) = default;
     };
 
     enum class HashTableType : uint8_t { Empty, Deleted, Full } hashTableType;
-    using ActionVariant = std::variant<ExtensionPathAction, RegexSubstitutionAction, URLTransformAction, URLAction>;
+    using ActionVariant = Variant<ExtensionPathAction, RegexSubstitutionAction, URLTransformAction, URLAction>;
     ActionVariant action;
 
     RedirectAction(ActionVariant&& action)
@@ -221,19 +226,20 @@ struct WEBCORE_EXPORT RedirectAction {
     static Expected<RedirectAction, std::error_code> parse(const JSON::Object&, const String& urlFilter);
     RedirectAction isolatedCopy() const &;
     RedirectAction isolatedCopy() &&;
-    bool operator==(const RedirectAction&) const;
+    friend bool operator==(const RedirectAction&, const RedirectAction&) = default;
     void serialize(Vector<uint8_t>&) const;
-    static RedirectAction deserialize(Span<const uint8_t>);
-    static size_t serializedLength(Span<const uint8_t>);
+    static RedirectAction deserialize(std::span<const uint8_t>);
+    static size_t serializedLength(std::span<const uint8_t>);
     void applyToRequest(ResourceRequest&, const URL&);
 };
 
-using ActionData = std::variant<
+using ActionData = Variant<
     BlockLoadAction,
     BlockCookiesAction,
     CSSDisplayNoneSelectorAction,
     NotifyAction,
     IgnorePreviousRulesAction,
+    IgnoreFollowingRulesAction,
     MakeHTTPSAction,
     ModifyHeadersAction,
     RedirectAction
@@ -296,7 +302,7 @@ inline void add(Hasher& hasher, const RedirectAction& action)
 
 inline void add(Hasher& hasher, const ModifyHeadersAction& action)
 {
-    add(hasher, action.requestHeaders, action.responseHeaders);
+    add(hasher, action.requestHeaders, action.responseHeaders, action.priority);
 }
 
 } // namespace WebCore::ContentExtensions

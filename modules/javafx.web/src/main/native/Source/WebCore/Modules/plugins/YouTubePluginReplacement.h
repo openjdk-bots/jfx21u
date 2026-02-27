@@ -32,6 +32,7 @@
 
 namespace WebCore {
 
+class WeakPtrImplWithEventTargetData;
 class YouTubeEmbedShadowElement;
 
 class YouTubePluginReplacement final : public PluginReplacement {
@@ -42,11 +43,13 @@ public:
 
 private:
     YouTubePluginReplacement(HTMLPlugInElement&, const Vector<AtomString>& paramNames, const Vector<AtomString>& paramValues);
+    virtual ~YouTubePluginReplacement();
+
     static Ref<PluginReplacement> create(HTMLPlugInElement&, const Vector<AtomString>& paramNames, const Vector<AtomString>& paramValues);
+
     static bool supportsMIMEType(const String&);
     static bool supportsFileExtension(StringView);
     static bool supportsURL(const URL&);
-    static bool isEnabledBySettings(const Settings&);
 
     void installReplacement(ShadowRoot&) final;
 
@@ -55,7 +58,7 @@ private:
     bool willCreateRenderer() final { return m_embedShadowElement; }
     RenderPtr<RenderElement> createElementRenderer(HTMLPlugInElement&, RenderStyle&&, const RenderTreePosition&) final;
 
-    WeakPtr<HTMLPlugInElement> m_parentElement;
+    WeakPtr<HTMLPlugInElement, WeakPtrImplWithEventTargetData> m_parentElement;
     RefPtr<YouTubeEmbedShadowElement> m_embedShadowElement;
     HashMap<AtomString, AtomString> m_attributes;
 };

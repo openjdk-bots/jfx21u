@@ -35,49 +35,72 @@
 
 #include "Notification.h"
 
-#include "DOMWindow.h"
+#include "DedicatedWorkerGlobalScope.h"
+#include "Document.h"
+#include "DocumentInlines.h"
 #include "Event.h"
 #include "EventNames.h"
+#include "EventTargetInlines.h"
 #include "FrameDestructionObserverInlines.h"
 #include "JSDOMPromiseDeferred.h"
+#include "LocalDOMWindow.h"
 #include "MessagePort.h"
 #include "NotificationClient.h"
 #include "NotificationData.h"
 #include "NotificationEvent.h"
+#include "NotificationPayload.h"
 #include "NotificationPermissionCallback.h"
 #include "NotificationResourcesLoader.h"
 #include "ServiceWorkerGlobalScope.h"
 #include "WindowEventLoop.h"
 #include "WindowFocusAllowedIndicator.h"
 #include <wtf/CompletionHandler.h>
-#include <wtf/IsoMallocInlines.h>
 #include <wtf/Scope.h>
+#include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
 
-WTF_MAKE_ISO_ALLOCATED_IMPL(Notification);
+WTF_MAKE_TZONE_OR_ISO_ALLOCATED_IMPL(Notification);
+
+static Lock nonPersistentNotificationMapLock;
+static HashMap<WTF::UUID, Notification*>& nonPersistentNotificationMap() WTF_REQUIRES_LOCK(nonPersistentNotificationMapLock)
+{
+    static NeverDestroyed<HashMap<WTF::UUID, Notification*>> map;
+    return map;
+}
+
+static void addNotificationToMapIfNecessary(Notification& notification)
+{
+    if (notification.isPersistent())
+        return;
+
+    Locker locker { nonPersistentNotificationMapLock };
+    ASSERT(!nonPersistentNotificationMap().contains(notification.identifier()));
+    nonPersistentNotificationMap().add(notification.identifier(), &notification);
+}
 
 static ExceptionOr<Ref<SerializedScriptValue>> createSerializedScriptValue(ScriptExecutionContext& context, JSC::JSValue value)
 {
     auto globalObject = context.globalObject();
     if (!globalObject)
-        return Exception { TypeError, "Notification cannot be created without a global object"_s };
+        return Exception { ExceptionCode::TypeError, "Notification cannot be created without a global object"_s };
 
-    Vector<RefPtr<MessagePort>> dummyPorts;
+    Vector<Ref<MessagePort>> dummyPorts;
     return SerializedScriptValue::create(*globalObject, value, { }, dummyPorts);
 }
 
 ExceptionOr<Ref<Notification>> Notification::create(ScriptExecutionContext& context, String&& title, Options&& options)
 {
     if (context.isServiceWorkerGlobalScope())
-        return Exception { TypeError, "Notification cannot be directly created in a ServiceWorkerGlobalScope"_s };
+        return Exception { ExceptionCode::TypeError, "Notification cannot be directly created in a ServiceWorkerGlobalScope"_s };
 
     auto dataResult = createSerializedScriptValue(context, options.data);
     if (dataResult.hasException())
         return dataResult.releaseException();
 
-    auto notification = adoptRef(*new Notification(context, UUID::createVersion4(), WTFMove(title), WTFMove(options), dataResult.releaseReturnValue()));
+    auto notification = adoptRef(*new Notification(context, WTF::UUID::createVersion4(), WTFMove(title), WTFMove(options), dataResult.releaseReturnValue()));
     notification->suspendIfNeeded();
+    addNotificationToMapIfNecessary(notification);
     notification->showSoon();
     return notification;
 }
@@ -88,43 +111,88 @@ ExceptionOr<Ref<Notification>> Notification::createForServiceWorker(ScriptExecut
     if (dataResult.hasException())
         return dataResult.releaseException();
 
-    auto notification = adoptRef(*new Notification(context, UUID::createVersion4(), WTFMove(title), WTFMove(options), dataResult.releaseReturnValue()));
+    auto notification = adoptRef(*new Notification(context, WTF::UUID::createVersion4(), WTFMove(title), WTFMove(options), dataResult.releaseReturnValue()));
     notification->m_serviceWorkerRegistrationURL = serviceWorkerRegistrationURL;
     notification->suspendIfNeeded();
+    addNotificationToMapIfNecessary(notification);
     return notification;
 }
 
 Ref<Notification> Notification::create(ScriptExecutionContext& context, NotificationData&& data)
 {
-    Options options { data.direction, WTFMove(data.language), WTFMove(data.body), WTFMove(data.tag), WTFMove(data.iconURL), JSC::jsNull() };
-
+#if ENABLE(DECLARATIVE_WEB_PUSH)
+    Options options { data.direction, WTFMove(data.language), WTFMove(data.body), WTFMove(data.tag), WTFMove(data.iconURL), JSC::jsNull(), nullptr, nullptr, data.silent, data.navigateURL.string() };
+#else
+    Options options { data.direction, WTFMove(data.language), WTFMove(data.body), WTFMove(data.tag), WTFMove(data.iconURL), JSC::jsNull(), nullptr, nullptr, data.silent };
+#endif
     auto notification = adoptRef(*new Notification(context, data.notificationID, WTFMove(data.title), WTFMove(options), SerializedScriptValue::createFromWireBytes(WTFMove(data.data))));
     notification->suspendIfNeeded();
     notification->m_serviceWorkerRegistrationURL = WTFMove(data.serviceWorkerRegistrationURL);
+    addNotificationToMapIfNecessary(notification);
     return notification;
 }
 
-Notification::Notification(ScriptExecutionContext& context, UUID identifier, String&& title, Options&& options, Ref<SerializedScriptValue>&& dataForBindings)
+Ref<Notification> Notification::create(ScriptExecutionContext& context, const URL& registrationURL, const NotificationPayload& payload)
+{
+    Options options;
+    if (payload.options) {
+#if ENABLE(DECLARATIVE_WEB_PUSH)
+        options = { payload.options->dir, payload.options->lang, payload.options->body, payload.options->tag, payload.options->icon, JSC::jsNull(), nullptr, nullptr, payload.options->silent, { } };
+        options.navigate = payload.defaultActionURL.string();
+#else
+        options = { payload.options->dir, payload.options->lang, payload.options->body, payload.options->tag, payload.options->icon, JSC::jsNull(), nullptr, nullptr, payload.options->silent };
+#endif
+    }
+
+    RefPtr<SerializedScriptValue> dataScriptValue;
+    if (payload.options && !payload.options->dataJSONString.isEmpty() && context.globalObject()) {
+        JSC::JSLockHolder lock(context.globalObject());
+        auto value = JSONParse(context.globalObject(), payload.options->dataJSONString);
+        dataScriptValue = SerializedScriptValue::convert(*context.globalObject(), value);
+    }
+
+    if (!dataScriptValue)
+        dataScriptValue = SerializedScriptValue::nullValue();
+
+    auto notification = adoptRef(*new Notification(context, WTF::UUID::createVersion4(), payload.title, WTFMove(options), dataScriptValue.releaseNonNull()));
+
+    notification->suspendIfNeeded();
+    notification->m_serviceWorkerRegistrationURL = registrationURL;
+    addNotificationToMapIfNecessary(notification);
+    return notification;
+}
+
+Notification::Notification(ScriptExecutionContext& context, WTF::UUID identifier, const String& title, Options&& options, Ref<SerializedScriptValue>&& dataForBindings)
     : ActiveDOMObject(&context)
     , m_identifier(identifier)
-    , m_title(WTFMove(title).isolatedCopy())
+    , m_title(title.isolatedCopy())
     , m_direction(options.dir)
     , m_lang(WTFMove(options.lang).isolatedCopy())
     , m_body(WTFMove(options.body).isolatedCopy())
     , m_tag(WTFMove(options.tag).isolatedCopy())
     , m_dataForBindings(WTFMove(dataForBindings))
+    , m_silent(options.silent)
     , m_state(Idle)
-    , m_contextIdentifier(context.identifier())
 {
     if (context.isDocument())
         m_notificationSource = NotificationSource::Document;
     else if (context.isServiceWorkerGlobalScope())
         m_notificationSource = NotificationSource::ServiceWorker;
+    else if (is<DedicatedWorkerGlobalScope>(context))
+        m_notificationSource = NotificationSource::DedicatedWorker;
     else
         RELEASE_ASSERT_NOT_REACHED();
 
+#if ENABLE(DECLARATIVE_WEB_PUSH)
+    if (!options.navigate.isEmpty()) {
+        auto navigate = context.completeURL(WTFMove(options.navigate).isolatedCopy());
+        if (navigate.isValid())
+            m_navigate = WTFMove(navigate);
+    }
+#endif
+
     if (!options.icon.isEmpty()) {
-        auto iconURL = context.completeURL(options.icon);
+        auto iconURL = context.completeURL(WTFMove(options.icon).isolatedCopy());
         if (iconURL.isValid())
             m_icon = iconURL;
     }
@@ -132,6 +200,12 @@ Notification::Notification(ScriptExecutionContext& context, UUID identifier, Str
 
 Notification::~Notification()
 {
+    if (!isPersistent()) {
+        Locker locker { nonPersistentNotificationMapLock };
+        ASSERT(nonPersistentNotificationMap().contains(identifier()));
+        nonPersistentNotificationMap().remove(identifier());
+    }
+
     stopResourcesLoader();
 }
 
@@ -146,8 +220,8 @@ void Notification::stopResourcesLoader()
 
 void Notification::showSoon()
 {
-    queueTaskKeepingObjectAlive(*this, TaskSource::UserInteraction, [this] {
-        show();
+    queueTaskKeepingObjectAlive(*this, TaskSource::UserInteraction, [](auto& notification) {
+        notification.show();
     });
 }
 
@@ -164,7 +238,7 @@ void Notification::show(CompletionHandler<void()>&& callback)
     if (m_state != Idle)
         return;
 
-    auto* context = scriptExecutionContext();
+    RefPtr context = scriptExecutionContext();
     if (!context)
         return;
 
@@ -172,8 +246,9 @@ void Notification::show(CompletionHandler<void()>&& callback)
     if (!client)
         return;
 
-    if (client->checkPermission(context) != Permission::Granted) {
+    if (client->checkPermission(context.get()) != Permission::Granted) {
         switch (m_notificationSource) {
+        case NotificationSource::DedicatedWorker:
         case NotificationSource::Document:
             dispatchErrorEvent();
             break;
@@ -188,11 +263,13 @@ void Notification::show(CompletionHandler<void()>&& callback)
     // Wait for any fetches to complete and notification's image resource, icon resource, and badge resource to be set (if any),
     // as well as the icon resources for the notification's actions (if any).
     m_resourcesLoader = makeUnique<NotificationResourcesLoader>(*this);
-    m_resourcesLoader->start([this, client, callback = scope.release()](RefPtr<NotificationResources>&& resources) mutable {
+    m_resourcesLoader->start([this, protectedThis = Ref { *this }, client, callback = scope.release()](RefPtr<NotificationResources>&& resources) mutable {
         CompletionHandlerCallingScope scope { WTFMove(callback) };
 
+        RefPtr context = scriptExecutionContext();
+
         m_resources = WTFMove(resources);
-        if (m_state == Idle && client->show(*this, scope.release()))
+        if (m_state == Idle && context && client->show(*context, data(), this->resources(), scope.release()))
             m_state = Showing;
         m_resourcesLoader = nullptr;
     });
@@ -206,7 +283,7 @@ void Notification::close()
         break;
     case Showing:
         if (auto* client = clientFromContext())
-            client->cancel(*this);
+            client->cancel(data());
         break;
     case Closed:
         break;
@@ -215,14 +292,9 @@ void Notification::close()
 
 NotificationClient* Notification::clientFromContext()
 {
-    if (auto* context = scriptExecutionContext())
+    if (RefPtr context = scriptExecutionContext())
         return context->notificationClient();
     return nullptr;
-}
-
-const char* Notification::activeDOMObjectName() const
-{
-    return "Notification";
 }
 
 void Notification::stop()
@@ -235,7 +307,7 @@ void Notification::stop()
         return;
 
     if (auto* client = clientFromContext())
-        client->notificationObjectDestroyed(*this);
+        client->notificationObjectDestroyed(data());
 }
 
 void Notification::suspend(ReasonForSuspension)
@@ -252,10 +324,14 @@ void Notification::finalize()
 
 void Notification::dispatchShowEvent()
 {
-    ASSERT(isMainThread());
+    RefPtr context = scriptExecutionContext();
+    if (!context)
+        return;
+
+    ASSERT(context->isContextThread());
     ASSERT(!isPersistent());
 
-    if (m_notificationSource != NotificationSource::Document)
+    if (m_notificationSource == NotificationSource::ServiceWorker)
         return;
 
     queueTaskToDispatchEvent(*this, TaskSource::UserInteraction, Event::create(eventNames().showEvent, Event::CanBubble::No, Event::IsCancelable::No));
@@ -263,20 +339,28 @@ void Notification::dispatchShowEvent()
 
 void Notification::dispatchClickEvent()
 {
-    ASSERT(isMainThread());
-    ASSERT(m_notificationSource == NotificationSource::Document);
+    RefPtr context = scriptExecutionContext();
+    if (!context)
+        return;
+
+    ASSERT(context->isContextThread());
+    ASSERT(m_notificationSource != NotificationSource::ServiceWorker);
     ASSERT(!isPersistent());
 
-    queueTaskKeepingObjectAlive(*this, TaskSource::UserInteraction, [this] {
+    queueTaskKeepingObjectAlive(*this, TaskSource::UserInteraction, [](auto& notification) {
         WindowFocusAllowedIndicator windowFocusAllowed;
-        dispatchEvent(Event::create(eventNames().clickEvent, Event::CanBubble::No, Event::IsCancelable::No));
+        notification.dispatchEvent(Event::create(eventNames().clickEvent, Event::CanBubble::No, Event::IsCancelable::No));
     });
 }
 
 void Notification::dispatchCloseEvent()
 {
-    ASSERT(isMainThread());
-    ASSERT(m_notificationSource == NotificationSource::Document);
+    RefPtr context = scriptExecutionContext();
+    if (!context)
+        return;
+
+    ASSERT(context->isContextThread());
+    ASSERT(m_notificationSource != NotificationSource::ServiceWorker);
     ASSERT(!isPersistent());
 
     queueTaskToDispatchEvent(*this, TaskSource::UserInteraction, Event::create(eventNames().closeEvent, Event::CanBubble::No, Event::IsCancelable::No));
@@ -285,8 +369,12 @@ void Notification::dispatchCloseEvent()
 
 void Notification::dispatchErrorEvent()
 {
-    ASSERT(isMainThread());
-    ASSERT(m_notificationSource == NotificationSource::Document);
+    RefPtr context = scriptExecutionContext();
+    if (!context)
+        return;
+
+    ASSERT(context->isContextThread());
+    ASSERT(m_notificationSource != NotificationSource::ServiceWorker);
     ASSERT(!isPersistent());
 
     queueTaskToDispatchEvent(*this, TaskSource::UserInteraction, Event::create(eventNames().errorEvent, Event::CanBubble::No, Event::IsCancelable::No));
@@ -312,9 +400,9 @@ auto Notification::permission(ScriptExecutionContext& context) -> Permission
 void Notification::requestPermission(Document& document, RefPtr<NotificationPermissionCallback>&& callback, Ref<DeferredPromise>&& promise)
 {
     auto resolvePromiseAndCallback = [document = Ref { document }, callback = WTFMove(callback), promise = WTFMove(promise)](Permission permission) mutable {
-        document->eventLoop().queueTask(TaskSource::DOMManipulation, [callback = WTFMove(callback), promise = WTFMove(promise), permission]() mutable {
+        document->checkedEventLoop()->queueTask(TaskSource::DOMManipulation, [callback = WTFMove(callback), promise = WTFMove(promise), permission]() mutable {
             if (callback)
-                callback->handleEvent(permission);
+                callback->invoke(permission);
             promise->resolve<IDLEnumeration<NotificationPermission>>(permission);
         });
     };
@@ -328,7 +416,8 @@ void Notification::requestPermission(Document& document, RefPtr<NotificationPerm
         return resolvePromiseAndCallback(Permission::Denied);
     }
 
-    auto* window = document.frame() ? document.frame()->window() : nullptr;
+    RefPtr frame = document.frame();
+    RefPtr window = frame ? frame->window() : nullptr;
     if (!window || !window->consumeTransientActivation()) {
         document.addConsoleMessage(MessageSource::Security, MessageLevel::Error, "Notification prompting can only be done from a user gesture."_s);
         return resolvePromiseAndCallback(Permission::Denied);
@@ -339,7 +428,8 @@ void Notification::requestPermission(Document& document, RefPtr<NotificationPerm
 
 void Notification::eventListenersDidChange()
 {
-    m_hasRelevantEventListener = hasEventListeners(eventNames().clickEvent)
+    m_hasRelevantEventListener = hasEventListeners(eventNames().auxclickEvent)
+        || hasEventListeners(eventNames().clickEvent)
         || hasEventListeners(eventNames().closeEvent)
         || hasEventListeners(eventNames().errorEvent)
         || hasEventListeners(eventNames().showEvent);
@@ -355,24 +445,49 @@ bool Notification::virtualHasPendingActivity() const
 
 NotificationData Notification::data() const
 {
-    auto& context = *scriptExecutionContext();
-    auto sessionID = context.sessionID();
+    Ref context = *scriptExecutionContext();
+    auto sessionID = context->sessionID();
     RELEASE_ASSERT(sessionID);
 
     return {
-        m_title.isolatedCopy(),
-        m_body.isolatedCopy(),
-        m_icon.string().isolatedCopy(),
+#if ENABLE(DECLARATIVE_WEB_PUSH)
+        m_navigate,
+#else
+        { },
+#endif
+        m_title,
+        m_body,
+        m_icon.string(),
         m_tag,
         m_lang,
         m_direction,
-        scriptExecutionContext()->securityOrigin()->toString().isolatedCopy(),
-        m_serviceWorkerRegistrationURL.isolatedCopy(),
+        context->protectedSecurityOrigin()->toString(),
+        m_serviceWorkerRegistrationURL,
         identifier(),
+        context->identifier(),
         *sessionID,
         MonotonicTime::now(),
-        m_dataForBindings->wireBytes()
+        m_dataForBindings->wireBytes(),
+        m_silent
     };
+}
+
+void Notification::ensureOnNotificationThread(ScriptExecutionContextIdentifier contextIdentifier, WTF::UUID notificationIdentifier, Function<void(Notification*)>&& task)
+{
+    ScriptExecutionContext::ensureOnContextThread(contextIdentifier, [notificationIdentifier = notificationIdentifier, task = WTFMove(task)](auto&) mutable {
+        RefPtr<Notification> notification;
+        {
+            Locker locker { nonPersistentNotificationMapLock };
+            notification = nonPersistentNotificationMap().get(notificationIdentifier);
+        }
+        task(notification.get());
+    });
+}
+
+void Notification::ensureOnNotificationThread(const NotificationData& notification, Function<void(Notification*)>&& task)
+{
+    RELEASE_ASSERT(notification.contextIdentifier);
+    ensureOnNotificationThread(*notification.contextIdentifier, notification.notificationID, WTFMove(task));
 }
 
 } // namespace WebCore

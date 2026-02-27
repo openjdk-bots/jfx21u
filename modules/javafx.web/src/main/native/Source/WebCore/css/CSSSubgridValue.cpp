@@ -31,18 +31,28 @@
 #include "config.h"
 #include "CSSSubgridValue.h"
 
+#include <wtf/text/StringBuilder.h>
+
 namespace WebCore {
 
-String CSSSubgridValue::customCSSText() const
+String CSSSubgridValue::customCSSText(const CSS::SerializationContext& context) const
 {
     if (!length())
         return "subgrid"_s;
-    return "subgrid " + CSSValueList::customCSSText();
+    StringBuilder result;
+    result.append("subgrid "_s);
+    serializeItems(result, context);
+    return result.toString();
 }
 
-CSSSubgridValue::CSSSubgridValue()
-    : CSSValueList(SubgridClass, SpaceSeparator)
+CSSSubgridValue::CSSSubgridValue(CSSValueListBuilder builder)
+    : CSSValueContainingVector(ClassType::Subgrid, SpaceSeparator, WTFMove(builder))
 {
+}
+
+Ref<CSSSubgridValue> CSSSubgridValue::create(CSSValueListBuilder builder)
+{
+    return adoptRef(*new CSSSubgridValue(WTFMove(builder)));
 }
 
 }

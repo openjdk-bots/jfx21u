@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2017 Apple Inc. All Rights Reserved.
+ * Copyright (C) 2008-2017 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -27,94 +27,11 @@
 #include "Theme.h"
 
 #include "Color.h"
+#include "FloatPoint.h"
 #include "GraphicsContext.h"
-#include "LengthBox.h"
-#include "LengthSize.h"
+#include <wtf/text/WTFString.h>
 
 namespace WebCore {
-
-int Theme::baselinePositionAdjustment(ControlPart) const
-{
-    return 0;
-}
-
-std::optional<FontCascadeDescription> Theme::controlFont(ControlPart, const FontCascade&, float) const
-{
-    return std::nullopt;
-}
-
-LengthSize Theme::controlSize(ControlPart, const FontCascade&, const LengthSize& zoomedSize, float) const
-{
-    return zoomedSize;
-}
-
-LengthSize Theme::minimumControlSize(ControlPart part, const FontCascade& fontCascade, const LengthSize& zoomedSize, const LengthSize& nonShrinkableZoomedSize, float zoom) const
-{
-    auto minSize = minimumControlSize(part, fontCascade, zoomedSize, zoom);
-    if (part == ControlPart::RadioPart) {
-        if (zoomedSize.width.isIntrinsicOrAuto())
-            minSize.width = nonShrinkableZoomedSize.width;
-        if (zoomedSize.height.isIntrinsicOrAuto())
-            minSize.height = nonShrinkableZoomedSize.height;
-    }
-    return minSize;
-}
-
-LengthSize Theme::minimumControlSize(ControlPart, const FontCascade&, const LengthSize&, float) const
-{
-    return { { 0, LengthType::Fixed }, { 0, LengthType::Fixed } };
-}
-
-bool Theme::controlRequiresPreWhiteSpace(ControlPart) const
-{
-    return false;
-}
-
-void Theme::paint(ControlPart, ControlStates&, GraphicsContext&, const FloatRect&, float, ScrollView*, float, float, bool, bool, const Color&)
-{
-}
-
-void Theme::inflateControlPaintRect(ControlPart, const ControlStates&, FloatRect&, float) const
-{
-}
-
-bool Theme::userPrefersReducedMotion() const
-{
-    return false;
-}
-
-bool Theme::userPrefersContrast() const
-{
-    return false;
-}
-
-
-LengthBox Theme::controlBorder(ControlPart part, const FontCascade&, const LengthBox& zoomedBox, float) const
-{
-    switch (part) {
-    case PushButtonPart:
-    case MenulistPart:
-    case SearchFieldPart:
-    case CheckboxPart:
-    case RadioPart:
-        return LengthBox(0);
-    default:
-        return zoomedBox;
-    }
-}
-
-LengthBox Theme::controlPadding(ControlPart part, const FontCascade&, const LengthBox& zoomedBox, float) const
-{
-    switch (part) {
-    case MenulistPart:
-    case MenulistButtonPart:
-    case CheckboxPart:
-    case RadioPart:
-        return LengthBox(0);
-    default:
-        return zoomedBox;
-    }
-}
 
 void Theme::drawNamedImage(const String& name, GraphicsContext& context, const FloatSize& size) const
 {

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2010 Google Inc. All Rights Reserved.
+ * Copyright (C) 2010 Google Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -49,6 +49,8 @@ public:
     void clear() { m_strings.clear(); }
     void append(String&& string) { m_strings.append(WTFMove(string)); }
     void sort();
+
+    bool isSupportedPropertyIndex(unsigned index) const { return index < m_strings.size(); }
 
     // Implements the IDL.
     size_t length() const { return m_strings.size(); }

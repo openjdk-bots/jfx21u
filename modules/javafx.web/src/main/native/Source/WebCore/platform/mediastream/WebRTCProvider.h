@@ -26,18 +26,19 @@
 #pragma once
 
 #include "MDNSRegisterError.h"
+#include "MediaCapabilitiesInfo.h"
 #include "RTCDataChannelRemoteHandlerConnection.h"
 #include "RTCRtpCapabilities.h"
 #include "ScriptExecutionContextIdentifier.h"
 #include <wtf/CompletionHandler.h>
 #include <wtf/Expected.h>
+#include <wtf/TZoneMalloc.h>
 #include <wtf/UniqueRef.h>
 #include <wtf/text/WTFString.h>
 
 namespace WebCore {
 
 class ContentType;
-struct MediaCapabilitiesInfo;
 struct VideoConfiguration;
 struct MediaCapabilitiesDecodingInfo;
 struct MediaCapabilitiesEncodingInfo;
@@ -45,16 +46,13 @@ struct MediaDecodingConfiguration;
 struct MediaEncodingConfiguration;
 
 class WEBCORE_EXPORT WebRTCProvider {
-    WTF_MAKE_FAST_ALLOCATED;
+    WTF_MAKE_TZONE_ALLOCATED_EXPORT(WebRTCProvider, WEBCORE_EXPORT);
 public:
     static UniqueRef<WebRTCProvider> create();
     WebRTCProvider() = default;
     virtual ~WebRTCProvider() = default;
 
     static bool webRTCAvailable();
-    static void setH264HardwareEncoderAllowed(bool);
-
-    virtual void setActive(bool);
 
     virtual RefPtr<RTCDataChannelRemoteHandlerConnection> createRTCDataChannelRemoteHandlerConnection();
 
@@ -63,8 +61,10 @@ public:
     void createDecodingConfiguration(MediaDecodingConfiguration&&, DecodingConfigurationCallback&&);
     void createEncodingConfiguration(MediaEncodingConfiguration&&, EncodingConfigurationCallback&&);
 
+    void setAV1Support(bool);
     void setH265Support(bool);
     void setVP9Support(bool supportsVP9Profile0, bool supportsVP9Profile2);
+    bool isSupportingAV1() const;
     bool isSupportingH265() const;
     bool isSupportingVP9Profile0() const;
     bool isSupportingVP9Profile2() const;
@@ -78,6 +78,11 @@ public:
 
     virtual void setLoggingLevel(WTFLogLevel);
     virtual void clearFactory();
+
+    void setPortAllocatorRange(StringView);
+    std::optional<std::pair<int, int>> portAllocatorRange() const;
+
+    virtual bool isLibWebRTCProvider() const { return false; }
 
 protected:
 #if ENABLE(WEB_RTC)
@@ -99,10 +104,13 @@ protected:
     virtual bool isVPXEncoderSmooth(const VideoConfiguration&);
     virtual bool isH264EncoderSmooth(const VideoConfiguration&);
 
+    bool m_supportsAV1 { false };
     bool m_supportsH265 { false };
     bool m_supportsVP9Profile0 { false };
     bool m_supportsVP9Profile2 { false };
     bool m_supportsMDNS { false };
+
+    std::optional<std::pair<int, int>> m_portAllocatorRange;
 
 private:
     virtual void initializeAudioDecodingCapabilities();

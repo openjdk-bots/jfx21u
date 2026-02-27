@@ -25,14 +25,17 @@
 
 #pragma once
 
-#if ENABLE(CSS_TYPED_OM)
-
 #include "CSSNumericType.h"
 #include "CSSStyleValue.h"
-#include <variant>
-#include <wtf/FixedVector.h>
+#include <wtf/HashMap.h>
 
 namespace WebCore {
+
+namespace CSSCalc {
+struct Child;
+struct ChildOrNone;
+struct Tree;
+}
 
 class CSSNumericValue;
 class CSSUnitValue;
@@ -40,10 +43,10 @@ class CSSMathSum;
 
 template<typename> class ExceptionOr;
 
-using CSSNumberish = std::variant<double, RefPtr<CSSNumericValue>>;
+using CSSNumberish = Variant<double, RefPtr<CSSNumericValue>>;
 
 class CSSNumericValue : public CSSStyleValue {
-    WTF_MAKE_ISO_ALLOCATED(CSSNumericValue);
+    WTF_MAKE_TZONE_OR_ISO_ALLOCATED(CSSNumericValue);
 public:
 
     ExceptionOr<Ref<CSSNumericValue>> add(FixedVector<CSSNumberish>&&);
@@ -61,7 +64,7 @@ public:
 
     const CSSNumericType& type() const { return m_type; }
 
-    static ExceptionOr<Ref<CSSNumericValue>> parse(String&&);
+    static ExceptionOr<Ref<CSSNumericValue>> parse(Document&, String&&);
     static Ref<CSSNumericValue> rectifyNumberish(CSSNumberish&&);
 
     // https://drafts.css-houdini.org/css-typed-om/#sum-value-value
@@ -73,6 +76,12 @@ public:
     using SumValue = Vector<Addend>;
     virtual std::optional<SumValue> toSumValue() const = 0;
     virtual bool equals(const CSSNumericValue&) const = 0;
+
+    virtual std::optional<CSSCalc::Child> toCalcTreeNode() const = 0;
+
+    static ExceptionOr<Ref<CSSNumericValue>> reifyMathExpression(const CSSCalc::Tree&);
+    static ExceptionOr<Ref<CSSNumericValue>> reifyMathExpression(const CSSCalc::Child&);
+    static ExceptionOr<Ref<CSSNumericValue>> reifyMathExpression(const CSSCalc::ChildOrNone&);
 
 protected:
     ExceptionOr<Ref<CSSNumericValue>> addInternal(Vector<Ref<CSSNumericValue>>&&);
@@ -90,5 +99,3 @@ protected:
 SPECIALIZE_TYPE_TRAITS_BEGIN(WebCore::CSSNumericValue)
     static bool isType(const WebCore::CSSStyleValue& styleValue) { return isCSSNumericValue(styleValue.getType()); }
 SPECIALIZE_TYPE_TRAITS_END()
-
-#endif

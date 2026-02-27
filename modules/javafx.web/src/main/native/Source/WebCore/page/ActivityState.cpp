@@ -30,7 +30,7 @@
 
 namespace WebCore {
 
-TextStream& operator<<(TextStream& ts, OptionSet<ActivityState::Flag> flags)
+TextStream& operator<<(TextStream& ts, OptionSet<ActivityState> flags)
 {
     bool didAppend = false;
 
@@ -38,7 +38,7 @@ TextStream& operator<<(TextStream& ts, OptionSet<ActivityState::Flag> flags)
         if (!flags.contains(flag))
             return;
         if (didAppend)
-            ts << ", ";
+            ts << ", "_s;
         ts << message;
         didAppend = true;
     };

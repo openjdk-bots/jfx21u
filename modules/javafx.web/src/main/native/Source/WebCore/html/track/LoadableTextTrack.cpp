@@ -29,22 +29,21 @@
 
 #if ENABLE(VIDEO)
 
-#include "Document.h"
 #include "ElementInlines.h"
-#include "HTMLTrackElement.h"
+#include "ScriptExecutionContext.h"
 #include "TextTrackCueList.h"
 #include "VTTCue.h"
 #include "VTTRegionList.h"
-#include <wtf/IsoMallocInlines.h>
 #include <wtf/SetForScope.h>
+#include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
 
-WTF_MAKE_ISO_ALLOCATED_IMPL(LoadableTextTrack);
+WTF_MAKE_TZONE_OR_ISO_ALLOCATED_IMPL(LoadableTextTrack);
 
 LoadableTextTrack::LoadableTextTrack(HTMLTrackElement& track, const AtomString& kind, const AtomString& label, const AtomString& language)
-    : TextTrack(&track.document(), kind, emptyAtom(), label, language, TrackElement)
-    , m_trackElement(&track)
+    : TextTrack(track.scriptExecutionContext(), kind, emptyAtom(), label, language, TrackElement)
+    , m_trackElement(track)
 {
 }
 
@@ -78,7 +77,7 @@ void LoadableTextTrack::scheduleLoad(const URL& url)
 
     // 3. Asynchronously run the remaining steps, while continuing with whatever task
     // was responsible for creating the text track or changing the text track mode.
-    m_trackElement->scheduleTask([this]() mutable {
+    m_trackElement->scheduleTask([this, protectedThis = Ref { *this }](auto&) mutable {
         SetForScope loadPending { m_loadPending, true, false };
 
         if (m_loader)
@@ -129,10 +128,8 @@ void LoadableTextTrack::cueLoadingCompleted(TextTrackLoader& loader, bool loadin
 void LoadableTextTrack::newRegionsAvailable(TextTrackLoader& loader)
 {
     ASSERT_UNUSED(loader, m_loader.get() == &loader);
-    for (auto& newRegion : m_loader->getNewRegions()) {
-        newRegion->setTrack(this);
+    for (auto& newRegion : m_loader->getNewRegions())
         regions()->add(WTFMove(newRegion));
-    }
 }
 
 void LoadableTextTrack::newStyleSheetsAvailable(TextTrackLoader& loader)
@@ -157,7 +154,7 @@ size_t LoadableTextTrack::trackElementIndex()
     for (RefPtr<Node> node = m_trackElement->parentNode()->firstChild(); node; node = node->nextSibling()) {
         if (!node->hasTagName(trackTag) || !node->parentNode())
             continue;
-        if (node == m_trackElement)
+        if (node.get() == m_trackElement.get())
             return index;
         ++index;
     }

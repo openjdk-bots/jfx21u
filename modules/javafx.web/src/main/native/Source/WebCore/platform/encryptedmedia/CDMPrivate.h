@@ -33,6 +33,15 @@
 #include <wtf/Forward.h>
 #include <wtf/WeakPtr.h>
 
+namespace WebCore {
+class CDMPrivate;
+}
+
+namespace WTF {
+template<typename T> struct IsDeprecatedWeakRefSmartPointerException;
+template<> struct IsDeprecatedWeakRefSmartPointerException<WebCore::CDMPrivate> : std::true_type { };
+}
+
 #if !RELEASE_LOG_DISABLED
 namespace WTF {
 class Logger;
@@ -45,6 +54,11 @@ struct CDMKeySystemConfiguration;
 struct CDMMediaCapability;
 struct CDMRestrictions;
 class SharedBuffer;
+
+enum class CDMPrivateLocalStorageAccess : bool {
+    NotAllowed,
+    Allowed,
+};
 
 class CDMPrivateClient {
 public:
@@ -60,13 +74,10 @@ public:
     WEBCORE_EXPORT virtual ~CDMPrivate();
 
 #if !RELEASE_LOG_DISABLED
-    virtual void setLogIdentifier(const void*) { };
+    virtual void setLogIdentifier(uint64_t) { };
 #endif
 
-    enum class LocalStorageAccess : bool {
-        NotAllowed,
-        Allowed,
-    };
+    using LocalStorageAccess = CDMPrivateLocalStorageAccess;
 
     using SupportedConfigurationCallback = Function<void(std::optional<CDMKeySystemConfiguration>)>;
     WEBCORE_EXPORT virtual void getSupportedConfiguration(CDMKeySystemConfiguration&& candidateConfiguration, LocalStorageAccess, SupportedConfigurationCallback&&);

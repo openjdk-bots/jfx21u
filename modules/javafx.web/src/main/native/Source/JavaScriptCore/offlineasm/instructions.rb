@@ -72,11 +72,16 @@ MACRO_INSTRUCTIONS =
      "storei",
      "storeh",
      "storeb",
+     "transferi",
+     "transferq",
+     "transferp",
      "loadf",
      "loadd",
+     "loadv",
      "moved",
      "storef",
      "stored",
+     "storev",
      "addf",
      "addd",
      "divf",
@@ -139,7 +144,9 @@ MACRO_INSTRUCTIONS =
      "bcd2i",
      "movdz",
      "pop",
+     "popv",
      "push",
+     "pushv",
      "move",
      "sxi2q",
      "zxi2q",
@@ -377,6 +384,10 @@ X86_INSTRUCTIONS =
      "fence",
     ]
 
+X86_SIMD_INSTRUCTIONS =
+    [
+    ]
+
 ARM_INSTRUCTIONS =
     [
      "adci",
@@ -394,6 +405,7 @@ ARM_INSTRUCTIONS =
      "storecondh",
      "storecondi",
      "storecond2i",
+     "writefence",
     ]
 
 ARM64_INSTRUCTIONS =
@@ -402,6 +414,7 @@ ARM64_INSTRUCTIONS =
      "pcrtoaddr",   # Address from PC relative offset - adr instruction
      "globaladdr",
      "notq",
+     "loadqinc",
      "loadlinkacqb",
      "loadlinkacqh",
      "loadlinkacqi",
@@ -441,9 +454,19 @@ ARM64_INSTRUCTIONS =
      "atomicloadi",
      "atomicloadq",
      "loadpairq",
+     "loadpairi",
      "storepairq",
+     "storepairi",
      "loadpaird",
      "storepaird",
+    ]
+
+ARM64_SIMD_INSTRUCTIONS =
+    [
+     "umovb",
+     "umovh",
+     "umovi",
+     "umovq",
     ]
 
 RISC_INSTRUCTIONS =
@@ -494,7 +517,7 @@ CXX_INSTRUCTIONS =
      "cloopDo",              # no operands
     ]
 
-INSTRUCTIONS = MACRO_INSTRUCTIONS + X86_INSTRUCTIONS + ARM_INSTRUCTIONS + ARM64_INSTRUCTIONS + RISC_INSTRUCTIONS + MIPS_INSTRUCTIONS + CXX_INSTRUCTIONS
+INSTRUCTIONS = MACRO_INSTRUCTIONS + X86_INSTRUCTIONS + X86_SIMD_INSTRUCTIONS + ARM_INSTRUCTIONS + ARM64_INSTRUCTIONS + ARM64_SIMD_INSTRUCTIONS + RISC_INSTRUCTIONS + MIPS_INSTRUCTIONS + CXX_INSTRUCTIONS
 
 INSTRUCTION_SET = INSTRUCTIONS.to_set
 

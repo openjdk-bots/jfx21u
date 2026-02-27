@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008, 2014 Apple Inc. All Rights Reserved.
+ * Copyright (C) 2008, 2014 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -27,20 +27,24 @@
 #include "config.h"
 #include "ThreadGlobalData.h"
 
-#include "CachedResourceRequestInitiators.h"
+#include "CachedResourceRequestInitiatorTypes.h"
 #include "EventNames.h"
 #include "FontCache.h"
 #include "MIMETypeRegistry.h"
 #include "QualifiedNameCache.h"
+#include "SharedTimer.h"
 #include "ThreadTimers.h"
 #include <wtf/MainThread.h>
+#include <wtf/TZoneMallocInlines.h>
 #include <wtf/Threading.h>
 #include <wtf/text/StringImpl.h>
 
 namespace WebCore {
 
+WTF_MAKE_TZONE_ALLOCATED_IMPL(ThreadGlobalData);
+
 ThreadGlobalData::ThreadGlobalData()
-    : m_threadTimers(makeUnique<ThreadTimers>())
+    : m_threadTimers(makeUniqueRef<ThreadTimers>())
 #ifndef NDEBUG
     , m_isMainThread(isMainThread())
 #endif
@@ -66,16 +70,16 @@ void ThreadGlobalData::setWebCoreThreadData()
     ASSERT(&threadGlobalData() != sharedMainThreadStaticData);
 
     // Set WebThread's ThreadGlobalData object to be the same as the main UI thread.
-    Thread::current().m_clientData = adoptRef(sharedMainThreadStaticData);
+    Thread::currentSingleton().m_clientData = adoptRef(sharedMainThreadStaticData);
 
     ASSERT(&threadGlobalData() == sharedMainThreadStaticData);
 }
 
-ThreadGlobalData& threadGlobalData()
+ThreadGlobalData& threadGlobalDataSlow()
 {
-    auto& thread = Thread::current();
+    auto& thread = Thread::currentSingleton();
     auto* clientData = thread.m_clientData.get();
-    if (LIKELY(clientData))
+    if (clientData) [[unlikely]]
         return *static_cast<ThreadGlobalData*>(clientData);
 
     auto data = adoptRef(*new ThreadGlobalData);
@@ -91,11 +95,11 @@ ThreadGlobalData& threadGlobalData()
 
 #else
 
-ThreadGlobalData& threadGlobalData()
+ThreadGlobalData& threadGlobalDataSlow()
 {
-    auto& thread = Thread::current();
+    auto& thread = Thread::currentSingleton();
     auto* clientData = thread.m_clientData.get();
-    if (LIKELY(clientData))
+    if (clientData) [[unlikely]]
         return *static_cast<ThreadGlobalData*>(clientData);
 
     auto data = adoptRef(*new ThreadGlobalData);
@@ -106,10 +110,10 @@ ThreadGlobalData& threadGlobalData()
 
 #endif
 
-void ThreadGlobalData::initializeCachedResourceRequestInitiators()
+void ThreadGlobalData::initializeCachedResourceRequestInitiatorTypes()
 {
-    ASSERT(!m_cachedResourceRequestInitiators);
-    m_cachedResourceRequestInitiators = makeUnique<CachedResourceRequestInitiators>();
+    ASSERT(!m_cachedResourceRequestInitiatorTypes);
+    m_cachedResourceRequestInitiatorTypes = makeUnique<CachedResourceRequestInitiatorTypes>();
 }
 
 void ThreadGlobalData::initializeEventNames()

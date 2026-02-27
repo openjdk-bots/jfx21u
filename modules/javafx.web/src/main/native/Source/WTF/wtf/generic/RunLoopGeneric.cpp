@@ -28,6 +28,7 @@
 #include <wtf/RunLoop.h>
 
 #include <wtf/DataLog.h>
+#include <wtf/NeverDestroyed.h>
 #include <wtf/ProcessID.h>
 
 namespace WTF {
@@ -35,7 +36,7 @@ namespace WTF {
 static constexpr bool report = false;
 
 class RunLoop::TimerBase::ScheduledTask : public ThreadSafeRefCounted<ScheduledTask>, public RedBlackTree<ScheduledTask, MonotonicTime>::Node {
-    WTF_MAKE_FAST_ALLOCATED;
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(RunLoop);
     WTF_MAKE_NONCOPYABLE(ScheduledTask);
 
 public:
@@ -173,13 +174,13 @@ inline bool RunLoop::populateTasks(RunMode runMode, Status& statusOfThisLoop, De
 
 void RunLoop::runImpl(RunMode runMode)
 {
-    ASSERT(this == &RunLoop::current());
+    ASSERT(this == &RunLoop::currentSingleton());
 
     if constexpr (report) {
-        static NeverDestroyed<DispatchTimer> reporter { *this };
+        static LazyNeverDestroyed<Timer> reporter;
         static std::once_flag onceKey;
         std::call_once(onceKey, [&] {
-            reporter->setFunction([this] {
+            reporter.construct(*this, "RunLoop::runImpl::Reporter"_s, [this] {
                 unsigned count = 0;
                 unsigned active = 0;
                 for (auto task = m_schedules.first(); task; task = task->successor()) {
@@ -232,17 +233,12 @@ void RunLoop::runImpl(RunMode runMode)
 
 void RunLoop::run()
 {
-    RunLoop::current().runImpl(RunMode::Drain);
-}
-
-void RunLoop::iterate()
-{
-    RunLoop::current().runImpl(RunMode::Iterate);
+    RunLoop::currentSingleton().runImpl(RunMode::Drain);
 }
 
 void RunLoop::setWakeUpCallback(WTF::Function<void()>&& function)
 {
-    RunLoop::current().m_wakeUpCallback = WTFMove(function);
+    RunLoop::currentSingleton().m_wakeUpCallback = WTFMove(function);
 }
 
 // RunLoop operations are thread-safe. These operations can be called from outside of the RunLoop's thread.
@@ -279,7 +275,7 @@ void RunLoop::wakeUp()
 
 RunLoop::CycleResult RunLoop::cycle(RunLoopMode)
 {
-    iterate();
+    RunLoop::currentSingleton().runImpl(RunMode::Iterate);
     return CycleResult::Continue;
 }
 
@@ -301,8 +297,9 @@ void RunLoop::unscheduleWithLock(TimerBase::ScheduledTask& task)
 
 // Since RunLoop does not own the registered TimerBase,
 // TimerBase and its owner should manage these lifetime.
-RunLoop::TimerBase::TimerBase(RunLoop& runLoop)
-    : m_runLoop(runLoop)
+RunLoop::TimerBase::TimerBase(Ref<RunLoop>&& runLoop, ASCIILiteral description)
+    : m_runLoop(WTFMove(runLoop))
+    , m_description(description)
     , m_scheduledTask(ScheduledTask::create(*this))
 {
 }

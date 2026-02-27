@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2010 Google, Inc. All Rights Reserved.
+ * Copyright (C) 2010 Google, Inc. All rights reserved.
  * Copyright (C) 2011 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -30,6 +30,7 @@
 #include <wtf/Forward.h>
 #include <wtf/Noncopyable.h>
 #include <wtf/Ref.h>
+#include <wtf/TZoneMalloc.h>
 
 namespace WebCore {
 
@@ -40,20 +41,23 @@ class QualifiedName;
 // NOTE: The HTML5 spec uses a backwards (grows downward) stack.  We're using
 // more standard (grows upwards) stack terminology here.
 class HTMLElementStack {
-    WTF_MAKE_NONCOPYABLE(HTMLElementStack); WTF_MAKE_FAST_ALLOCATED;
+    WTF_MAKE_TZONE_ALLOCATED(HTMLElementStack);
+    WTF_MAKE_NONCOPYABLE(HTMLElementStack);
 public:
     HTMLElementStack() = default;
     ~HTMLElementStack();
 
     class ElementRecord {
-        WTF_MAKE_NONCOPYABLE(ElementRecord); WTF_MAKE_FAST_ALLOCATED;
+        WTF_MAKE_TZONE_ALLOCATED(ElementRecord);
+        WTF_MAKE_NONCOPYABLE(ElementRecord);
     public:
         ElementRecord(HTMLStackItem&&, std::unique_ptr<ElementRecord>);
         ~ElementRecord();
 
         Element& element() const { return m_item.element(); }
+        Ref<Element> protectedElement() const { return m_item.element(); }
         ContainerNode& node() const { return m_item.node(); }
-        const AtomString& namespaceURI() const { return m_item.namespaceURI(); }
+        ElementName elementName() const { return m_item.elementName(); }
         HTMLStackItem& stackItem() { return m_item; }
         const HTMLStackItem& stackItem() const { return m_item; }
 
@@ -77,26 +81,18 @@ public:
 
     // Inlining this function is a (small) performance win on the parsing
     // benchmark.
-    Element& top() const
-    {
-        return m_top->element();
-    }
-
-    ContainerNode& topNode() const
-    {
-        return m_top->node();
-    }
-
-    HTMLStackItem& topStackItem() const
-    {
-        return m_top->stackItem();
-    }
+    Element& top() const { return m_top->element(); }
+    ContainerNode& topNode() const { return m_top->node(); }
+    ElementName topElementName() const { return m_top->elementName(); }
+    HTMLStackItem& topStackItem() const { return m_top->stackItem(); }
 
     HTMLStackItem* oneBelowTop() const;
     ElementRecord& topRecord() const;
     ElementRecord* find(Element&) const;
     ElementRecord* furthestBlockForFormattingElement(Element&) const;
-    ElementRecord* topmost(const AtomString& tagName) const;
+    ElementRecord* topmost(ElementName) const;
+
+    bool containsTemplateElement() const { return m_templateElementCount; }
 
     void insertAbove(HTMLStackItem&&, ElementRecord&);
 
@@ -107,11 +103,9 @@ public:
     void pushHTMLBodyElement(HTMLStackItem&&);
 
     void pop();
-    void popUntil(const AtomString& tagName);
+    void popUntil(ElementName);
     void popUntil(Element&);
-    void popUntilPopped(const AtomString& tagName);
-    void popUntilPopped(const QualifiedName& tagName) { popUntilPopped(tagName.localName()); }
-
+    void popUntilPopped(ElementName);
     void popUntilPopped(Element&);
     void popUntilNumberedHeaderElementPopped();
     void popUntilTableScopeMarker(); // "clear the stack back to a table context" in the spec.
@@ -129,19 +123,13 @@ public:
     void removeHTMLHeadElement(Element&);
 
     bool contains(Element&) const;
-    bool contains(const AtomString& tagName) const;
 
     bool inScope(Element&) const;
-    bool inScope(const AtomString& tagName) const;
-    bool inScope(const QualifiedName&) const;
-    bool inListItemScope(const AtomString& tagName) const;
-    bool inListItemScope(const QualifiedName&) const;
-    bool inTableScope(const AtomString& tagName) const;
-    bool inTableScope(const QualifiedName&) const;
-    bool inButtonScope(const AtomString& tagName) const;
-    bool inButtonScope(const QualifiedName&) const;
-    bool inSelectScope(const AtomString& tagName) const;
-    bool inSelectScope(const QualifiedName&) const;
+    bool inScope(ElementName) const;
+    bool inListItemScope(ElementName) const;
+    bool inTableScope(ElementName) const;
+    bool inButtonScope(ElementName) const;
+    bool inSelectScope(ElementName) const;
 
     bool hasNumberedHeaderElementInScope() const;
 
@@ -171,10 +159,11 @@ private:
     // FIXME: We don't currently require type-specific information about
     // these elements so we haven't yet bothered to plumb the types all the
     // way down through createElement, etc.
-    ContainerNode* m_rootNode { nullptr };
-    Element* m_headElement { nullptr };
-    Element* m_bodyElement { nullptr };
+    CheckedPtr<ContainerNode> m_rootNode;
+    CheckedPtr<Element> m_headElement;
+    CheckedPtr<Element> m_bodyElement;
     unsigned m_stackDepth { 0 };
+    unsigned m_templateElementCount { 0 };
 };
 
 } // namespace WebCore

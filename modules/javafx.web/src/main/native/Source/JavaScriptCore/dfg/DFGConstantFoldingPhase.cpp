@@ -46,7 +46,7 @@ namespace JSC { namespace DFG {
 class ConstantFoldingPhase : public Phase {
 public:
     ConstantFoldingPhase(Graph& graph)
-        : Phase(graph, "constant folding")
+        : Phase(graph, "constant folding"_s)
         , m_state(graph)
         , m_interpreter(graph, m_state)
         , m_insertionSet(graph)
@@ -57,10 +57,8 @@ public:
     {
         bool changed = false;
 
-        for (BasicBlock* block : m_graph.blocksInNaturalOrder()) {
-            if (block->cfaThinksShouldTryConstantFolding)
-                changed |= foldConstants(block);
-        }
+        for (BasicBlock* block : m_graph.blocksInNaturalOrder())
+            changed |= foldConstants(block);
 
         if (changed && m_graph.m_form == SSA) {
             // It's now possible that we have Upsilons pointed at JSConstants. Fix that.
@@ -116,6 +114,10 @@ public:
 private:
     bool foldConstants(BasicBlock* block)
     {
+        // CFAUnreachable, skip
+        if (!block->cfaHasVisited)
+            return false;
+
         bool changed = false;
         m_state.beginBasicBlock(block);
         for (unsigned indexInBlock = 0; indexInBlock < block->size(); ++indexInBlock) {
@@ -135,9 +137,65 @@ private:
                 break;
             }
 
+            case CompareLess:
+            case CompareLessEq:
+            case CompareGreater:
+            case CompareGreaterEq:
             case CompareEq: {
                 // FIXME: We should add back the broken folding phase here for comparisions where we prove at least one side has type SpecOther.
                 // See: https://bugs.webkit.org/show_bug.cgi?id=174844
+                if (node->isBinaryUseKind(DoubleRepUse)) {
+                    auto isInt32ConvertedToDouble = [&](Edge& edge) {
+                        if (edge->op() == DoubleConstant)
+                            return edge->constant()->value().isInt32AsAnyInt();
+                        if (edge->op() == DoubleRep)
+                            return edge->child1().useKind() == Int32Use;
+                        return false;
+                    };
+
+                    auto convertToInt32 = [&](Edge& edge) -> Node* {
+                        if (edge->op() == DoubleConstant)
+                            return m_insertionSet.insertConstant(indexInBlock, node->origin, jsNumber(edge->constant()->value().asInt32AsAnyInt()));
+                        ASSERT(edge->op() == DoubleRep);
+                        return edge->child1().node();
+                    };
+
+                    if (isInt32ConvertedToDouble(node->child1()) && isInt32ConvertedToDouble(node->child2())) {
+                        m_interpreter.execute(indexInBlock); // Push CFA over this node after we get the state before.
+                        alreadyHandled = true; // Don't allow the default constant folder to do things to this.
+                        node->child1() = Edge(convertToInt32(node->child1()), Int32Use);
+                        node->child2() = Edge(convertToInt32(node->child2()), Int32Use);
+                        changed = true;
+                break;
+            }
+                }
+
+                if (node->isBinaryUseKind(Int52RepUse)) {
+                    auto isInt32ConvertedToInt52 = [&](Edge& edge) {
+                        if (edge->op() == Int52Constant)
+                            return edge->constant()->value().isInt32AsAnyInt();
+                        if (edge->op() == Int52Rep)
+                            return edge->child1().useKind() == Int32Use;
+                        return false;
+                    };
+
+                    auto convertToInt32 = [&](Edge& edge) -> Node* {
+                        if (edge->op() == Int52Constant)
+                            return m_insertionSet.insertConstant(indexInBlock, node->origin, jsNumber(edge->constant()->value().asInt32AsAnyInt()));
+                        ASSERT(edge->op() == Int52Rep);
+                        return edge->child1().node();
+                    };
+
+                    if (isInt32ConvertedToInt52(node->child1()) && isInt32ConvertedToInt52(node->child2())) {
+                        m_interpreter.execute(indexInBlock); // Push CFA over this node after we get the state before.
+                        alreadyHandled = true; // Don't allow the default constant folder to do things to this.
+                        node->child1() = Edge(convertToInt32(node->child1()), Int32Use);
+                        node->child2() = Edge(convertToInt32(node->child2()), Int32Use);
+                        changed = true;
+                        break;
+                    }
+                }
+
                 break;
             }
 
@@ -168,7 +226,7 @@ private:
                     break;
                 node->convertCheckStructureOrEmptyToCheckStructure();
                 changed = true;
-                FALLTHROUGH;
+                [[fallthrough]];
             }
             case CheckStructure:
             case ArrayifyToStructure: {
@@ -177,20 +235,46 @@ private:
                 if (node->op() == ArrayifyToStructure) {
                     set = node->structure();
                     ASSERT(!isCopyOnWrite(node->structure()->indexingMode()));
-                }
-                else {
+                } else {
                     set = node->structureSet();
                     if ((SpecCellCheck & SpecEmpty) && node->child1().useKind() == CellUse && m_state.forNode(node->child1()).m_type & SpecEmpty) {
                         m_insertionSet.insertNode(
                             indexInBlock, SpecNone, AssertNotEmpty, node->origin, Edge(node->child1().node(), UntypedUse));
                     }
                 }
+
                 if (value.m_structure.isSubsetOf(set)) {
                     m_interpreter.execute(indexInBlock); // Catch the fact that we may filter on cell.
                     node->remove(m_graph);
                     eliminated = true;
                     break;
                 }
+
+                if (node->op() == CheckStructure) {
+                    Edge incoming = node->child1();
+                    if (set.onlyStructure().get() == m_graph.m_vm.stringStructure.get()) {
+                        m_interpreter.execute(indexInBlock); // Catch the fact that we may filter on cell.
+                        node->remove(m_graph);
+                        m_insertionSet.insertCheck(indexInBlock + 1, node->origin, Edge(incoming.node(), StringUse));
+                        eliminated = true;
+                        break;
+                    }
+                    if (set.onlyStructure().get() == m_graph.m_vm.symbolStructure.get()) {
+                        m_interpreter.execute(indexInBlock); // Catch the fact that we may filter on cell.
+                        node->remove(m_graph);
+                        m_insertionSet.insertCheck(indexInBlock + 1, node->origin, Edge(incoming.node(), SymbolUse));
+                        eliminated = true;
+                        break;
+                    }
+                    if (set.onlyStructure().get() == m_graph.m_vm.bigIntStructure.get()) {
+                        m_interpreter.execute(indexInBlock); // Catch the fact that we may filter on cell.
+                        node->remove(m_graph);
+                        m_insertionSet.insertCheck(indexInBlock + 1, node->origin, Edge(incoming.node(), HeapBigIntUse));
+                        eliminated = true;
+                        break;
+                    }
+                }
+
                 break;
             }
 
@@ -307,7 +391,7 @@ private:
                 // CheckArrayOrEmpty can be removed when arrayMode meets the requirement. In that case, CellUse's
                 // check just remains, and it works as CheckArrayOrEmpty without ArrayMode checking.
                 ASSERT(typeFilterFor(node->child1().useKind()) & SpecEmpty);
-                FALLTHROUGH;
+                [[fallthrough]];
             }
 
             case CheckArray:
@@ -389,6 +473,63 @@ private:
             }
             case CheckInBoundsInt52:
                 break;
+
+            case GetArrayLength: {
+                ArrayMode arrayMode = node->arrayMode();
+                AbstractValue& abstractValue = m_state.forNode(node->child1());
+                if (arrayMode.type() != Array::AnyTypedArray && arrayMode.isSomeTypedArrayView() && !arrayMode.mayBeResizableOrGrowableSharedTypedArray()) {
+                    if (abstractValue.m_type && abstractValue.isType(SpecObject) && abstractValue.m_structure.isFinite()) {
+                        bool canFold = !abstractValue.m_structure.isClear();
+                        JSGlobalObject* globalObject = m_graph.globalObjectFor(node->origin.semantic);
+                        abstractValue.m_structure.forEach([&](RegisteredStructure structure) {
+                            if (!arrayMode.structureWouldPassArrayModeFiltering(structure.get())) {
+                                canFold = false;
+                                return;
+                            }
+
+                            if (structure->globalObject() != globalObject) {
+                                canFold = false;
+                                return;
+                            }
+                        });
+
+                        if (canFold) {
+                            if (m_graph.isWatchingArrayBufferDetachWatchpoint(node)) {
+                                node->setOp(GetUndetachedTypeArrayLength);
+                                node->setArrayMode(arrayMode.withArrayClass(Array::NonArray));
+                                changed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+
+            case CheckDetached: {
+                AbstractValue& abstractValue = m_state.forNode(node->child1());
+                if (abstractValue.m_type && abstractValue.isType(SpecObject) && abstractValue.m_structure.isFinite()) {
+                    bool canFold = !abstractValue.m_structure.isClear();
+                    JSGlobalObject* globalObject = m_graph.globalObjectFor(node->origin.semantic);
+                    abstractValue.m_structure.forEach([&](RegisteredStructure structure) {
+                        if (structure->globalObject() != globalObject) {
+                            canFold = false;
+                            return;
+                        }
+                    });
+
+                    if (canFold) {
+                        if (m_graph.isWatchingArrayBufferDetachWatchpoint(node)) {
+                            m_interpreter.execute(indexInBlock); // Catch the fact that we may filter on cell.
+                            node->remove(m_graph);
+                            eliminated = true;
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+
 
             case GetMyArgumentByVal:
             case GetMyArgumentByValOutOfBounds: {
@@ -517,7 +658,7 @@ private:
 
                     if (variant.kind() == PutByVariant::Transition
                         && variant.oldStructure().onlyStructure() == variant.newStructure()) {
-                        variant = PutByVariant::replace(variant.identifier(), variant.oldStructure(), variant.offset());
+                        variant = PutByVariant::replace(variant.identifier(), variant.oldStructure(), variant.offset(), variant.viaGlobalProxy());
                         changed = true;
                     }
                 }
@@ -600,10 +741,11 @@ private:
             case GetByIdDirectFlush:
             case GetById:
             case GetByIdFlush:
+            case GetByIdMegamorphic:
             case GetPrivateNameById: {
                 Edge childEdge = node->child1();
                 Node* child = childEdge.node();
-                UniquedStringImpl* uid = node->cacheableIdentifier().uid();
+                CacheableIdentifier identifier = node->cacheableIdentifier();
 
                 AbstractValue baseValue = m_state.forNode(child);
 
@@ -617,17 +759,10 @@ private:
                     || (node->child1().useKind() == UntypedUse || (baseValue.m_type & ~SpecCell)))
                     break;
 
-                GetByStatus status = GetByStatus::computeFor(baseValue.m_structure.toStructureSet(), uid);
+                GetByStatus status = GetByStatus::computeFor(m_graph.globalObjectFor(node->origin.semantic), baseValue.m_structure.toStructureSet(), identifier);
                 if (!status.isSimple())
                     break;
 
-                for (unsigned i = status.numVariants(); i--;) {
-                    if (!status[i].conditionSet().isEmpty()) {
-                        // FIXME: We could handle prototype cases.
-                        // https://bugs.webkit.org/show_bug.cgi?id=110386
-                        break;
-                    }
-                }
 
                 auto addFilterStatus = [&] () {
                     m_insertionSet.insertNode(
@@ -636,8 +771,27 @@ private:
                         Edge(child));
                 };
 
+                // AI already concluded this was a constant so we're safe to do so as well.
+                if (AbstractValue constantResult = m_state.forNode(node); constantResult.value()) {
+                    addFilterStatus();
+                    m_graph.convertToConstant(node, constantResult.value());
+                    changed = true;
+                    break;
+                }
+
                 if (status.numVariants() == 1) {
-                    unsigned identifierNumber = m_graph.identifiers().ensure(uid);
+                    auto variant = status[0];
+                    if (!variant.conditionSet().isEmpty())
+                        break;
+                }
+
+                for (unsigned i = status.numVariants(); i--;) {
+                    if (!status[i].conditionSet().isEmpty())
+                        break;
+                }
+
+                if (status.numVariants() == 1) {
+                    unsigned identifierNumber = m_graph.identifiers().ensure(identifier.uid());
                     addFilterStatus();
                     emitGetByOffset(indexInBlock, node, baseValue, status[0], identifierNumber);
                     changed = true;
@@ -647,7 +801,7 @@ private:
                 if (!m_graph.m_plan.isFTL())
                     break;
 
-                unsigned identifierNumber = m_graph.identifiers().ensure(uid);
+                unsigned identifierNumber = m_graph.identifiers().ensure(identifier.uid());
                 addFilterStatus();
                 MultiGetByOffsetData* data = m_graph.m_multiGetByOffsetData.add();
                 for (const GetByVariant& variant : status.variants()) {
@@ -670,13 +824,15 @@ private:
 
             case PutById:
             case PutByIdDirect:
-            case PutByIdFlush: {
+            case PutByIdFlush:
+            case PutByIdMegamorphic: {
                 bool isDirect = node->op() == PutByIdDirect;
                 tryFoldAsPutByOffset(node, indexInBlock, node->child1(), node->child2(), isDirect, PrivateFieldPutKind::none(), changed, alreadyHandled);
                 break;
             }
 
-            case InByVal: {
+            case InByVal:
+            case InByValMegamorphic: {
                 AbstractValue& property = m_state.forNode(node->child2());
                 if (JSValue constant = property.value()) {
                     if (constant.isString()) {
@@ -686,9 +842,57 @@ private:
                             RELEASE_ASSERT(impl);
                             m_graph.freezeStrong(string);
                             m_graph.identifiers().ensure(const_cast<UniquedStringImpl*>(static_cast<const UniquedStringImpl*>(impl)));
-                            node->convertToInById(CacheableIdentifier::createFromCell(string));
+                            m_insertionSet.insertCheck(indexInBlock, node->origin, m_graph.child(node, 0));
+                            node->convertToInByIdMaybeMegamorphic(m_graph, CacheableIdentifier::createFromCell(string));
                             changed = true;
                             break;
+                        }
+                    }
+                }
+                break;
+            }
+
+            case GetByVal:
+            case GetByValMegamorphic: {
+                if (m_graph.child(node, 0).useKind() == ObjectUse && node->arrayMode().type() == Array::Generic) {
+                    AbstractValue& property = m_state.forNode(m_graph.child(node, 1));
+                    if (JSValue constant = property.value()) {
+                        if (constant.isString()) {
+                            JSString* string = asString(constant);
+                            if (CacheableIdentifier::isCacheableIdentifierCell(string) && !parseIndex(CacheableIdentifier::createFromCell(string).uid())) {
+                                const StringImpl* impl = string->tryGetValueImpl();
+                                RELEASE_ASSERT(impl);
+                                m_graph.freezeStrong(string);
+                                m_graph.identifiers().ensure(const_cast<UniquedStringImpl*>(static_cast<const UniquedStringImpl*>(impl)));
+                                m_insertionSet.insertCheck(indexInBlock, node->origin, m_graph.child(node, 0));
+                                node->convertToGetByIdMaybeMegamorphic(m_graph, CacheableIdentifier::createFromCell(string));
+                                changed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+
+            case PutByVal:
+            case PutByValMegamorphic: {
+                if ((m_graph.child(node, 0).useKind() == CellUse && m_graph.child(node, 1).useKind() == StringUse) && node->arrayMode().modeForPut().type() == Array::Generic) {
+                    AbstractValue& property = m_state.forNode(m_graph.child(node, 1));
+                    if (JSValue constant = property.value()) {
+                        if (constant.isString()) {
+                            JSString* string = asString(constant);
+                            if (CacheableIdentifier::isCacheableIdentifierCell(string) && !parseIndex(CacheableIdentifier::createFromCell(string).uid())) {
+                                const StringImpl* impl = string->tryGetValueImpl();
+                                RELEASE_ASSERT(impl);
+                                m_graph.freezeStrong(string);
+                                m_graph.identifiers().ensure(const_cast<UniquedStringImpl*>(static_cast<const UniquedStringImpl*>(impl)));
+                                m_insertionSet.insertCheck(indexInBlock, node->origin, m_graph.child(node, 0));
+                                m_insertionSet.insertCheck(indexInBlock, node->origin, m_graph.child(node, 1));
+                                node->convertToPutByIdMaybeMegamorphic(m_graph, CacheableIdentifier::createFromCell(string));
+                                changed = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -706,6 +910,15 @@ private:
 
             case ToPropertyKey: {
                 if (m_state.forNode(node->child1()).m_type & ~(SpecString | SpecSymbol))
+                    break;
+
+                node->convertToIdentity();
+                changed = true;
+                break;
+            }
+
+            case ToPropertyKeyOrNumber: {
+                if (m_state.forNode(node->child1()).m_type & ~(SpecFullNumber | SpecString | SpecSymbol))
                     break;
 
                 node->convertToIdentity();
@@ -732,8 +945,7 @@ private:
                 if (JSValue base = m_state.forNode(node->child1()).m_value) {
                     if (auto* function = jsDynamicCast<JSFunction*>(base)) {
                         if (FunctionRareData* rareData = function->rareData()) {
-                            JSGlobalObject* globalObject = m_graph.globalObjectFor(node->origin.semantic);
-                            if (rareData->allocationProfileWatchpointSet().isStillValid() && m_graph.isWatchingStructureCacheClearedWatchpoint(globalObject)) {
+                            if (rareData->allocationProfileWatchpointSet().isStillValid() && m_graph.isWatchingStructureCacheClearedWatchpoint(node)) {
                                 Structure* structure = rareData->objectAllocationStructure();
                                 JSObject* prototype = rareData->objectAllocationPrototype();
                                 if (structure
@@ -775,7 +987,7 @@ private:
                     }
                     if (auto* function = jsDynamicCast<JSFunction*>(base)) {
                         if (FunctionRareData* rareData = function->rareData()) {
-                            if (rareData->allocationProfileWatchpointSet().isStillValid() && m_graph.isWatchingStructureCacheClearedWatchpoint(globalObject)) {
+                            if (rareData->allocationProfileWatchpointSet().isStillValid() && m_graph.isWatchingStructureCacheClearedWatchpoint(node)) {
                                 Structure* structure = rareData->internalFunctionAllocationStructure();
                                 if (structure
                                     && structure->classInfoForCells() == (node->isInternalPromise() ? JSInternalPromise::info() : JSPromise::info())
@@ -800,7 +1012,7 @@ private:
                     if (JSValue base = m_state.forNode(node->child1()).m_value) {
                         if (auto* function = jsDynamicCast<JSFunction*>(base)) {
                             if (FunctionRareData* rareData = function->rareData()) {
-                                if (rareData->allocationProfileWatchpointSet().isStillValid() && m_graph.isWatchingStructureCacheClearedWatchpoint(globalObject)) {
+                                if (rareData->allocationProfileWatchpointSet().isStillValid() && m_graph.isWatchingStructureCacheClearedWatchpoint(node)) {
                                     Structure* structure = rareData->internalFunctionAllocationStructure();
                                     if (structure
                                         && structure->classInfoForCells() == classInfo
@@ -839,7 +1051,7 @@ private:
                         structure = globalObject->nullPrototypeObjectStructure();
                     else if (base.isObject()) {
                         // Having a bad time clears the structureCache, and so it should invalidate this structure.
-                        if (m_graph.isWatchingStructureCacheClearedWatchpoint(globalObject))
+                        if (m_graph.isWatchingStructureCacheClearedWatchpoint(node))
                             structure = globalObject->structureCache().emptyObjectStructureConcurrently(base.getObject(), JSFinalObject::defaultInlineCapacity);
                     }
 
@@ -852,14 +1064,16 @@ private:
                 break;
             }
 
+            case ObjectKeys:
             case ObjectGetOwnPropertyNames:
-            case ObjectKeys: {
+            case ObjectGetOwnPropertySymbols:
+            case ReflectOwnKeys: {
                 if (node->child1().useKind() == ObjectUse) {
                     auto& structureSet = m_state.forNode(node->child1()).m_structure;
                     if (structureSet.isFinite() && structureSet.size() == 1) {
                         RegisteredStructure structure = structureSet.onlyStructure();
                         if (auto* rareData = structure->rareDataConcurrently()) {
-                            if (auto* immutableButterfly = rareData->cachedPropertyNamesConcurrently(node->op() == ObjectGetOwnPropertyNames ? CachedPropertyNamesKind::GetOwnPropertyNames : CachedPropertyNamesKind::Keys)) {
+                            if (auto* immutableButterfly = rareData->cachedPropertyNamesConcurrently(node->cachedPropertyNamesKind())) {
                                 if (m_graph.isWatchingHavingABadTimeWatchpoint(node)) {
                                     node->convertToNewArrayBuffer(m_graph.freeze(immutableButterfly));
                                     changed = true;
@@ -892,8 +1106,23 @@ private:
                 break;
             }
 
+            case NewArrayWithSize: {
+                if (m_graph.isWatchingHavingABadTimeWatchpoint(node)) {
+                    if (node->child1().useKind() == Int32Use && node->child1()->isInt32Constant()) {
+                        int32_t length = node->child1()->asInt32();
+                        if (length >= 0
+                            && length < MIN_ARRAY_STORAGE_CONSTRUCTION_LENGTH
+                            && isNewArrayWithConstantSizeIndexingType(node->indexingType())) {
+                                node->convertToNewArrayWithConstantSize(m_graph, length);
+                                changed = true;
+                        }
+                    }
+                }
+                break;
+            }
+
             case ResolveRope: {
-                if (m_state.forNode(node->child1()).m_type & ~SpecStringIdent)
+                if (!m_state.forNode(node->child1()).isType(SpecStringResolved))
                     break;
 
                 node->convertToIdentity();
@@ -903,6 +1132,8 @@ private:
 
             case ToNumber:
             case CallNumberConstructor: {
+                if (node->child1().useKind() != UntypedUse)
+                    break;
                 if (m_state.forNode(node->child1()).m_type & ~SpecBytecodeNumber)
                     break;
 
@@ -941,7 +1172,7 @@ private:
                 else
                     radix = m_state.forNode(node->child2()).m_value;
 
-                if (!radix.isNumber())
+                if (!radix.isInt32())
                     break;
 
                 if (radix.asNumber() == 0 || radix.asNumber() == 10) {
@@ -953,12 +1184,35 @@ private:
                 break;
             }
 
+            case FunctionBind: {
+                if (m_graph.m_plan.isUnlinked())
+                    break;
+
+                // Don't constant fold for tainted code
+                if (m_graph.m_profiledBlock->couldBeTainted())
+                    break;
+
+                JSGlobalObject* globalObject = m_graph.globalObjectFor(node->origin.semantic);
+                Edge target = m_graph.child(node, 0);
+                AbstractValue& targetValue = m_state.forNode(target);
+                auto& structureSet = targetValue.m_structure;
+                if (!(targetValue.m_type & ~SpecFunction) && structureSet.isFinite() && structureSet.size() == 1) {
+                    RegisteredStructure structure = structureSet.onlyStructure();
+                    if (JSBoundFunction::canSkipNameAndLengthMaterialization(globalObject, structure.get())) {
+                        node->convertToNewBoundFunction(m_graph.freeze(m_graph.m_vm.getBoundFunction(/* isJSFunction */ true, SourceTaintedOrigin::Untainted)));
+                        changed = true;
+                        break;
+                    }
+                }
+                break;
+            }
+
             case NumberToStringWithRadix: {
                 JSValue radixValue = m_state.forNode(node->child2()).m_value;
                 if (radixValue && radixValue.isInt32()) {
                     int32_t radix = radixValue.asInt32();
                     if (2 <= radix && radix <= 36) {
-                        if (radix == 10) {
+                        if (radix == 10 && node->child1()->shouldSpeculateNumber()) {
                             node->setOpAndDefaultFlags(ToString);
                             node->clearFlags(NodeMustGenerate);
                             node->child2() = Edge();
@@ -1006,7 +1260,30 @@ private:
                 break;
             }
 
-            case MakeRope: {
+            case StrCat: {
+                bool goodToGo = true;
+                m_graph.doToChildren(
+                    node,
+                    [&](Edge& edge) {
+                        if (m_state.forNode(edge).isType(SpecString))
+                            return;
+                        goodToGo = false;
+                    });
+                if (!goodToGo)
+                    break;
+
+                node->setOpAndDefaultFlags(MakeRope);
+                m_graph.doToChildren(
+                    node,
+                    [&] (Edge& edge) {
+                        edge.setUseKind(KnownStringUse);
+                    });
+                changed = true;
+                [[fallthrough]];
+            }
+
+            case MakeRope:
+            case MakeAtomString: {
                 for (unsigned i = 0; i < AdjacencyList::Size; ++i) {
                     Edge& edge = node->children.child(i);
                     if (!edge)
@@ -1029,8 +1306,10 @@ private:
 
                 if (!node->child2()) {
                     ASSERT(!node->child3());
+                    if (node->op() != MakeAtomString) {
                     node->convertToIdentity();
                     changed = true;
+                }
                 }
                 break;
             }
@@ -1039,13 +1318,6 @@ private:
                 const AbstractValue& abstractValue = m_state.forNode(node->child1());
                 unsigned bits = node->typeInfoOperand();
                 ASSERT(bits);
-                if (bits == ImplementsDefaultHasInstance) {
-                    if (abstractValue.m_type == SpecFunctionWithDefaultHasInstance) {
-                        eliminated = true;
-                        node->remove(m_graph);
-                        break;
-                    }
-                }
 
                 if (JSValue value = abstractValue.value()) {
                     if (value.isCell()) {
@@ -1075,7 +1347,340 @@ private:
                 break;
             }
 
+            case HasStructureWithFlags: {
+                const AbstractValue& child = m_state.forNode(node->child1());
+                unsigned flags = node->structureFlags();
+                ASSERT(flags);
+
+                if (Structure::bitFieldFlagsCantBeChangedWithoutTransition(flags) && child.m_type && !(child.m_type & ~SpecCell) && child.m_structure.isFinite()) {
+                    bool canFoldToTrue = true;
+                    bool canFoldToFalse = true;
+
+                    child.m_structure.forEach([&] (RegisteredStructure structure) {
+                        bool notDictionary = !structure->isDictionary();
+                        bool hasAnyOfBitFieldFlags = structure->hasAnyOfBitFieldFlags(flags);
+
+                        canFoldToTrue &= notDictionary && hasAnyOfBitFieldFlags;
+                        canFoldToFalse &= notDictionary && !hasAnyOfBitFieldFlags;
+                    });
+
+                    if (canFoldToTrue) {
+                        m_graph.convertToConstant(node, jsBoolean(true));
+                        changed = true;
+                    } else if (canFoldToFalse) {
+                        m_graph.convertToConstant(node, jsBoolean(false));
+                        changed = true;
+                    }
+                }
+
+                break;
+            }
+
+            case GetScope: {
+                if (JSValue base = m_state.forNode(node->child1()).m_value) {
+                    if (JSFunction* function = jsDynamicCast<JSFunction*>(base)) {
+                        m_graph.convertToConstant(node, function->scope());
+                        changed = true;
+                        break;
+                    }
+                }
+
+                switch (node->child1()->op()) {
+                case NewFunction:
+                case NewGeneratorFunction:
+                case NewAsyncGeneratorFunction:
+                case NewAsyncFunction: {
+                    node->convertToIdentityOn(node->child1()->child1().node());
+                    node->child1().setUseKind(KnownCellUse);
+                    eliminated = true;
+                    break;
+                }
+                default:
+                    break;
+                }
+                break;
+            }
+
+            case Construct: {
+                Edge calleeNode = m_graph.child(node, 0);
+                Edge newTargetNode = m_graph.child(node, 1);
+                JSValue calleeValue = m_state.forNode(calleeNode).m_value;
+                JSValue newTargetValue = m_state.forNode(newTargetNode).m_value;
+                if (calleeValue && newTargetValue) {
+                    auto* callee = jsDynamicCast<JSObject*>(calleeValue);
+                    auto* newTarget = jsDynamicCast<JSFunction*>(newTargetValue);
+                    if (callee && newTarget) {
+                        JSGlobalObject* globalObject = m_graph.globalObjectFor(node->origin.semantic);
+                        if (callee->globalObject() == globalObject) {
+                                if (FunctionRareData* rareData = newTarget->rareData()) {
+                                    if (rareData->allocationProfileWatchpointSet().isStillValid() && globalObject->structureCacheClearedWatchpointSet().isStillValid()) {
+                                        Structure* structure = rareData->internalFunctionAllocationStructure();
+                                    if (callee->classInfo() == ObjectConstructor::info() && node->numChildren() == 2) {
+                                        if (structure && structure->classInfoForCells() == JSFinalObject::info() && structure->hasMonoProto()) {
+                                            m_graph.freeze(rareData);
+                                            m_graph.watchpoints().addLazily(rareData->allocationProfileWatchpointSet());
+                                            m_graph.freeze(globalObject);
+                                            m_graph.watchpoints().addLazily(globalObject->structureCacheClearedWatchpointSet());
+                                            node->convertToNewObject(m_graph.registerStructure(structure));
+                                            changed = true;
+                                            break;
+                                        }
+                                    }
+
+                                    if (callee->classInfo() == ArrayConstructor::info() && node->numChildren() == 3 && !m_graph.hasExitSite(node->origin.semantic, BadType) && !m_graph.hasExitSite(node->origin.semantic, OutOfBounds)) {
+                                        if (structure && structure->classInfoForCells() == JSArray::info() && structure->hasMonoProto() && !hasAnyArrayStorage(structure->indexingType())) {
+                                            if (m_graph.isWatchingHavingABadTimeWatchpoint(node)) {
+                                                m_graph.freeze(rareData);
+                                                m_graph.watchpoints().addLazily(rareData->allocationProfileWatchpointSet());
+                                                m_graph.freeze(globalObject);
+                                                m_graph.watchpoints().addLazily(globalObject->structureCacheClearedWatchpointSet());
+                                                node->convertToNewArrayWithSizeAndStructure(m_graph, m_graph.registerStructure(structure));
+                                                changed = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+
+            case ArithBitAnd: {
+                if (node->child1().useKind() == UntypedUse || node->child2().useKind() == UntypedUse)
+                    break;
+
+                if ((node->child2()->isInt32Constant() && node->child2()->asInt32() == -1) || (node->child1() == node->child2())) {
+                    m_insertionSet.insertCheck(m_graph, indexInBlock, node);
+                    node->convertToIdentityOn(node->child1().node());
+                    changed = true;
+                    break;
+                }
+                break;
+            }
+
+            case ArithBitOr: {
+                if (node->child1().useKind() == UntypedUse || node->child2().useKind() == UntypedUse)
+                    break;
+
+                if ((node->child2()->isInt32Constant() && !node->child2()->asInt32()) || (node->child1() == node->child2())) {
+                    m_insertionSet.insertCheck(m_graph, indexInBlock, node);
+                    node->convertToIdentityOn(node->child1().node());
+                    changed = true;
+                    break;
+                }
+                break;
+            }
+
+            case ArithBitXor: {
+                if (node->child1().useKind() == UntypedUse || node->child2().useKind() == UntypedUse)
+                    break;
+
+                if (node->child2()->isInt32Constant() && !node->child2()->asInt32()) {
+                    m_insertionSet.insertCheck(m_graph, indexInBlock, node);
+                    node->convertToIdentityOn(node->child1().node());
+                    changed = true;
+                    break;
+                                }
+                break;
+                            }
+
+            case ValueBitXor:
+            case ValueBitAnd:
+            case ValueBitOr:
+            case ValueBitRShift:
+            case ValueBitLShift:
+            case ValueBitURShift: {
+                if (node->binaryUseKind() == UntypedUse) {
+                    auto& value1 = m_state.forNode(node->child1());
+                    auto& value2 = m_state.forNode(node->child2());
+                    if (value1.isType(SpecInt32Only) && value2.isType(SpecInt32Only)) {
+                        switch (node->op()) {
+                        case ValueBitXor:
+                            node->setOp(ArithBitXor);
+                            break;
+                        case ValueBitOr:
+                            node->setOp(ArithBitOr);
+                            break;
+                        case ValueBitAnd:
+                            node->setOp(ArithBitAnd);
+                            break;
+                        case ValueBitLShift:
+                            node->setOp(ArithBitLShift);
+                            break;
+                        case ValueBitRShift:
+                            node->setOp(ArithBitRShift);
+                            break;
+                        case ValueBitURShift:
+                            node->setOp(ArithBitURShift);
+                            break;
+                        default:
+                            DFG_CRASH(m_graph, node, "Unexpected node");
+                            break;
+                        }
+                        node->child1() = Edge(node->child1().node(), KnownInt32Use);
+                        node->child2() = Edge(node->child2().node(), KnownInt32Use);
+                        node->clearFlags(NodeMustGenerate);
+                        node->setResult(NodeResultInt32);
+                        changed = true;
+                        break;
+                    }
+                }
+                break;
+            }
+
+            case PurifyNaN: {
+                auto abstractValue = m_state.forNode(node->child1());
+                if (!abstractValue.couldBeType(SpecDoubleImpureNaN)) {
+                    node->convertToIdentityOn(node->child1().node());
+                    changed = true;
+                        }
+                break;
+                    }
+
+            case ValuePow: {
+                bool isBigIntBinaryUsedKind = node->isBinaryUseKind(HeapBigIntUse) || node->isBinaryUseKind(AnyBigIntUse) || node->isBinaryUseKind(BigInt32Use);
+                if (node->mustGenerate() && isBigIntBinaryUsedKind) {
+                    JSValue right = m_state.forNode(node->child2()).value();
+                    if (right && right.isBigInt() && !right.isNegativeBigInt()) {
+                        node->clearFlags(NodeMustGenerate);
+                        changed = true;
+                    }
+                }
+                break;
+            }
+
+            case ValueMod:
+            case ValueDiv: {
+                bool isBigIntBinaryUsedKind = node->isBinaryUseKind(HeapBigIntUse) || node->isBinaryUseKind(AnyBigIntUse) || node->isBinaryUseKind(BigInt32Use);
+                if (node->mustGenerate() && isBigIntBinaryUsedKind) {
+                    JSValue right = m_state.forNode(node->child2()).value();
+                    if (right && right.isBigInt() && !right.isZeroBigInt()) {
+                        node->clearFlags(NodeMustGenerate);
+                        changed = true;
+                    }
+                }
+                break;
+            }
+
+            case ArithSub: {
+                switch (node->binaryUseKind()) {
+                case Int52RepUse: {
+                    if (shouldCheckOverflow(node->arithMode())) {
+                        auto& leftValue = m_state.forNode(node->child1());
+                        auto& rightValue = m_state.forNode(node->child2());
+                        if (!leftValue.couldBeType(SpecNonInt32AsInt52) && !rightValue.couldBeType(SpecNonInt32AsInt52)) {
+                            node->setArithMode(Arith::Unchecked);
+                            changed = true;
+                            break;
+                        }
+                    }
+                    break;
+                }
+
+                default:
+                    break;
+                }
+                break;
+            }
+
+            case ArithAdd: {
+                JSValue left = m_state.forNode(node->child1()).value();
+                JSValue right = m_state.forNode(node->child2()).value();
+                switch (node->binaryUseKind()) {
+                case DoubleRepUse: {
+                    // Addition is subtle with doubles. Zero is not the neutral value, negative zero is:
+                    //    0 + 0 = 0
+                    //    0 + -0 = 0
+                    //    -0 + 0 = 0
+                    //    -0 + -0 = -0
+                    if (left && left.isNumber()) {
+                        if (isNegativeZero(left.asNumber())) {
+                            node->convertToPurifyNaN(node->child2().node());
+                            changed = true;
+                            break;
+                        }
+                    }
+
+                    if (right && right.isNumber()) {
+                        if (isNegativeZero(right.asNumber())) {
+                            node->convertToPurifyNaN(node->child1().node());
+                            changed = true;
+                            break;
+                        }
+                    }
+                    break;
+                }
+
+                case Int52RepUse: {
+                    if (shouldCheckOverflow(node->arithMode())) {
+                        auto& leftValue = m_state.forNode(node->child1());
+                        auto& rightValue = m_state.forNode(node->child2());
+                        if (!leftValue.couldBeType(SpecNonInt32AsInt52) && !rightValue.couldBeType(SpecNonInt32AsInt52)) {
+                            node->setArithMode(Arith::Unchecked);
+                            changed = true;
+                            break;
+                        }
+                    }
+                    break;
+                }
+
+                default:
+                    break;
+                }
+                break;
+            }
+
+            case ArithMul: {
+                JSValue left = m_state.forNode(node->child1()).value();
+                JSValue right = m_state.forNode(node->child2()).value();
+                switch (node->binaryUseKind()) {
+                case DoubleRepUse: {
+                    if (left && left.isNumber()) {
+                        if (left.asNumber() == 1) {
+                            node->convertToPurifyNaN(node->child2().node());
+                            changed = true;
+                            break;
+                        }
+                    }
+
+                    if (right && right.isNumber()) {
+                        if (right.asNumber() == 1) {
+                            node->convertToPurifyNaN(node->child1().node());
+                            changed = true;
+                            break;
+                        }
+                    }
+                    break;
+                }
+                default:
+                    break;
+                }
+                break;
+            }
+
+            case DoubleRep: {
+                switch (node->child1().useKind()) {
+                case NotCellNorBigIntUse:
+                case NumberUse: {
+                    auto& abstractValue = m_state.forNode(node->child1());
+                    if (abstractValue.isType(SpecInt32Only)) {
+                        node->child1() = Edge(node->child1().node(), Int32Use);
+                        changed = true;
+                        break;
+                    }
+                    break;
+                }
+                default:
+                    break;
+                }
+                break;
+            }
+
             case PhantomNewObject:
+            case PhantomNewArrayWithConstantSize:
             case PhantomNewFunction:
             case PhantomNewGeneratorFunction:
             case PhantomNewAsyncGeneratorFunction:
@@ -1088,7 +1693,7 @@ private:
             case PhantomSpread:
             case PhantomNewArrayWithSpread:
             case PhantomNewArrayBuffer:
-            case PhantomNewRegexp:
+            case PhantomNewRegExp:
             case BottomValue:
                 alreadyHandled = true;
                 break;
@@ -1143,6 +1748,8 @@ private:
 
             changed = true;
         }
+        if (m_graph.m_form == SSA || m_graph.m_form == ThreadedCPS)
+            m_state.endBasicBlock();
         m_state.reset();
         m_insertionSet.execute(block);
 
@@ -1393,6 +2000,7 @@ private:
             case JSConstant:
             case DoubleConstant:
             case Int52Constant:
+            case ConstantStoragePointer:
                 node->remove(m_graph);
                 break;
             default:

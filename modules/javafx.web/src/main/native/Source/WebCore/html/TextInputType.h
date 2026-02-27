@@ -31,18 +31,24 @@
 #pragma once
 
 #include "BaseTextInputType.h"
+#include <wtf/TZoneMalloc.h>
 
 namespace WebCore {
 
 class TextInputType final : public BaseTextInputType {
-    template<typename DowncastedType> friend bool isInvalidInputType(const InputType&, const String&);
+    WTF_MAKE_TZONE_ALLOCATED(TextInputType);
 public:
+    static Ref<TextInputType> create(HTMLInputElement& element)
+    {
+        return adoptRef(*new TextInputType(element));
+    }
+
+private:
     explicit TextInputType(HTMLInputElement& element)
         : BaseTextInputType(Type::Text, element)
     {
     }
 
-private:
     const AtomString& formControlType() const final;
 };
 

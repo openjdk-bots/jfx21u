@@ -26,6 +26,7 @@
 #pragma once
 
 #include <wtf/HashSet.h>
+#include <wtf/TZoneMalloc.h>
 #include <wtf/text/StringHash.h>
 
 namespace WebCore {
@@ -38,8 +39,8 @@ struct TypeExtensionPair {
 WEBCORE_EXPORT const std::initializer_list<TypeExtensionPair>& commonMediaTypes();
 
 struct MIMETypeRegistryThreadGlobalData {
+    WTF_MAKE_TZONE_ALLOCATED(MIMETypeRegistryThreadGlobalData);
     WTF_MAKE_NONCOPYABLE(MIMETypeRegistryThreadGlobalData);
-    WTF_MAKE_FAST_ALLOCATED;
 public:
     MIMETypeRegistryThreadGlobalData(HashSet<String, ASCIICaseInsensitiveHash>&& supportedImageMIMETypesForEncoding)
         : m_supportedImageMIMETypesForEncoding(WTFMove(supportedImageMIMETypesForEncoding))
@@ -98,16 +99,11 @@ public:
     // Check to see if a MIME type is suitable for being loaded using <track>>.
     WEBCORE_EXPORT static bool isSupportedTextTrackMIMEType(const String& mimeType);
 
-    // Check to see if a MIME type is a valid Java applet mime type.
-    WEBCORE_EXPORT static bool isJavaAppletMIMEType(const String& mimeType);
-
     // Check to see if a MIME type is a plugin implemented by the browser.
     static bool isApplicationPluginMIMEType(const String& mimeType);
 
     // Check to see if a MIME type is one of the common PDF/PS types.
     WEBCORE_EXPORT static bool isPDFMIMEType(const String& mimeType);
-    static bool isPostScriptMIMEType(const String& mimeType);
-    WEBCORE_EXPORT static bool isPDFOrPostScriptMIMEType(const String& mimeType);
 
     WEBCORE_EXPORT static bool isUSDMIMEType(const String& mimeType);
 
@@ -135,7 +131,7 @@ public:
     WEBCORE_EXPORT static FixedVector<ASCIILiteral> supportedImageMIMETypes();
     static HashSet<String, ASCIICaseInsensitiveHash>& additionalSupportedImageMIMETypes();
     WEBCORE_EXPORT static HashSet<String, ASCIICaseInsensitiveHash>& supportedNonImageMIMETypes();
-    WEBCORE_EXPORT static const HashSet<String, ASCIICaseInsensitiveHash>& supportedMediaMIMETypes();
+    WEBCORE_EXPORT static const HashSet<String>& supportedMediaMIMETypes();
     WEBCORE_EXPORT static FixedVector<ASCIILiteral> pdfMIMETypes();
     WEBCORE_EXPORT static FixedVector<ASCIILiteral> unsupportedTextMIMETypes();
     WEBCORE_EXPORT static FixedVector<ASCIILiteral> usdMIMETypes();
@@ -147,6 +143,7 @@ public:
     WEBCORE_EXPORT static Vector<String> allowedMIMETypes(const Vector<String>& mimeTypes, const Vector<String>& extensions);
     WEBCORE_EXPORT static Vector<String> allowedFileExtensions(const Vector<String>& mimeTypes, const Vector<String>& extensions);
     WEBCORE_EXPORT static bool isJPEGMIMEType(const String& mimeType);
+    WEBCORE_EXPORT static bool isWebArchiveMIMEType(const String& mimeType);
 private:
     // Check to see if the MIME type is not suitable for being loaded as a text
     // document in a frame. Only valid for MIME types begining with "text/".

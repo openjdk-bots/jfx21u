@@ -24,8 +24,7 @@
 */
 
 [
-    EnabledByDeprecatedGlobalSetting=CSSPaintingAPIEnabled,
-    Conditional=CSS_PAINTING_API,
+    EnabledBySetting=CSSPaintingAPIEnabled,
     Exposed=PaintWorklet,
 ] interface CSSPaintSize {
     readonly attribute double width;

@@ -29,7 +29,7 @@
 #include "pas_config.h"
 
 /* These need to be included first. */
-#include <pthread.h>
+#include "pas_thread.h"
 #if defined(__has_include)
 #if __has_include(<System/pthread_machdep.h>)
 #include <System/pthread_machdep.h>
@@ -46,10 +46,24 @@
 #include <stdint.h>
 #include <string.h>
 
+#if PAS_OS(WINDOWS)
+#include <intrin.h>
+#endif
+
+PAS_IGNORE_CLANG_WARNINGS_BEGIN("qualifier-requires-header")
+
 #include "pas_utils_prefix.h"
 
 #define PAS_BEGIN_EXTERN_C __PAS_BEGIN_EXTERN_C
 #define PAS_END_EXTERN_C __PAS_END_EXTERN_C
+
+#if defined(PAS_BMALLOC) && PAS_BMALLOC
+#if defined(__has_include)
+#if __has_include(<WebKitAdditions/pas_utils_additions.h>) && !PAS_ENABLE_TESTING
+#include <WebKitAdditions/pas_utils_additions.h>
+#endif // __has_include(<WebKitAdditions/pas_utils_additions.h>) && !PAS_ENABLE_TESTING
+#endif // defined(__has_include)
+#endif // defined(PAS_BMALLOC) && PAS_BMALLOC
 
 PAS_BEGIN_EXTERN_C;
 
@@ -58,6 +72,7 @@ PAS_BEGIN_EXTERN_C;
 #define PAS_NEVER_INLINE __PAS_NEVER_INLINE
 #define PAS_NO_RETURN __PAS_NO_RETURN
 #define PAS_USED __attribute__((used))
+#define PAS_WARN_UNUSED_RETURN __attribute__((__warn_unused_result__))
 
 #define PAS_COLD /* FIXME: Need some way of triggering cold CC. */
 
@@ -83,6 +98,19 @@ PAS_BEGIN_EXTERN_C;
 #define PAS_ABORT_FUNC_DECL(ID) __PAS_ABORT_FUNC_DECL(ID)
 
 #define PAS_UNUSED_PARAM(variable) __PAS_UNUSED_PARAM(variable)
+
+#define __PAS_UNUSED_1(x) PAS_UNUSED_PARAM(x)
+#define __PAS_UNUSED_2(x, ...) PAS_UNUSED_PARAM(x), __PAS_UNUSED_1(__VA_ARGS__)
+#define __PAS_UNUSED_3(x, ...) PAS_UNUSED_PARAM(x), __PAS_UNUSED_2(__VA_ARGS__)
+#define __PAS_UNUSED_4(x, ...) PAS_UNUSED_PARAM(x), __PAS_UNUSED_3(__VA_ARGS__)
+#define __PAS_UNUSED_5(x, ...) PAS_UNUSED_PARAM(x), __PAS_UNUSED_4(__VA_ARGS__)
+#define __PAS_UNUSED_6(x, ...) PAS_UNUSED_PARAM(x), __PAS_UNUSED_5(__VA_ARGS__)
+#define __PAS_UNUSED_V_ARITY_IMPL(_1, _2, _3, _4, _5, _6, N, ...) N
+#define __PAS_UNUSED_V_ARITY(...) __PAS_UNUSED_V_ARITY_IMPL(__VA_ARGS__, 6, 5, 4, 3, 2, 1)
+#define __PAS_UNUSED_V_IMPL2(nargs) __PAS_UNUSED_ ## nargs
+#define __PAS_UNUSED_V_IMPL(nargs) __PAS_UNUSED_V_IMPL2(nargs)
+
+#define PAS_UNUSED_V(...) __PAS_UNUSED_V_IMPL(__PAS_UNUSED_V_ARITY(__VA_ARGS__))(__VA_ARGS__)
 
 #define PAS_ARM64 __PAS_ARM64
 #define PAS_ARM64E __PAS_ARM64E
@@ -171,9 +199,16 @@ PAS_BEGIN_EXTERN_C;
 #define PAS_TYPEOF(a) typeof (a)
 #endif
 
+#ifndef PAS_PROFILE
+#define PAS_PROFILE(kind, ...) PAS_UNUSED_V(__VA_ARGS__)
+#endif
+
 static PAS_ALWAYS_INLINE void pas_zero_memory(void* memory, size_t size)
 {
+    PAS_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+    PAS_PROFILE(ZERO_MEMORY, memory, size);
     memset(memory, 0, size);
+    PAS_ALLOW_UNSAFE_BUFFER_USAGE_END
 }
 
 /* NOTE: panic format string must have \n at the end. */
@@ -248,6 +283,8 @@ static PAS_ALWAYS_INLINE void pas_assertion_failed_noreturn_silencer(
     pas_assertion_failed(filename, line, function, expression);
 }
 
+PAS_IGNORE_WARNINGS_END
+
 #if PAS_OS(DARWIN) && PAS_VA_OPT_SUPPORTED
 
 /* FIXME: Consider whether it makes sense to capture the filename, function, and expression
@@ -275,6 +312,8 @@ PAS_NEVER_INLINE void pas_report_assertion_failed(
 #define PAS_REPORT_ASSERTION_FAILED(filename, line, function, expression) \
     PAS_UNUSED_ASSERTION_FAILED_ARGS(filename, line, function, expression)
 #endif
+
+PAS_IGNORE_WARNINGS_BEGIN("missing-noreturn")
 
 static PAS_ALWAYS_INLINE void pas_assertion_failed_noreturn_silencer1(
     const char* filename, int line, const char* function, const char* expression, uint64_t misc1)
@@ -317,6 +356,8 @@ static PAS_ALWAYS_INLINE void pas_assertion_failed_noreturn_silencer6(
     PAS_REPORT_ASSERTION_FAILED(filename, line, function, expression);
     pas_crash_with_info_impl6((uint64_t)line, misc1, misc2, misc3, misc4, misc5, misc6);
 }
+
+PAS_IGNORE_WARNINGS_END
 
 /* The count argument will always be computed with PAS_VA_NUM_ARGS in the client.
    Hence, it is always a constant, and the following cascade of if statements will
@@ -381,8 +422,6 @@ static PAS_ALWAYS_INLINE void pas_assertion_failed_noreturn_silencer6(
 
 #endif /* PAS_OS(DARWIN) && PAS_VA_OPT_SUPPORTED */
 
-PAS_IGNORE_WARNINGS_END
-
 #define PAS_LIKELY(x) __PAS_LIKELY(x)
 #define PAS_UNLIKELY(x) __PAS_UNLIKELY(x)
 
@@ -441,6 +480,8 @@ PAS_IGNORE_WARNINGS_END
             break; \
         pas_assertion_failed_no_inline_with_extra_detail(__FILE__, __LINE__, __PRETTY_FUNCTION__, #exp, extra); \
     } while (0)
+
+#define PAS_ASSERT_NOT_REACHED(...) PAS_ASSERT(!"Should not be reached", __VA_ARGS__)
 
 static inline bool pas_is_power_of_2(uintptr_t value)
 {
@@ -534,7 +575,9 @@ static inline void pas_atomic_store_uint8(uint8_t* ptr, uint8_t value)
         /* clobbers */ : "memory"
     );
 #elif PAS_COMPILER(CLANG)
+PAS_IGNORE_WARNINGS_BEGIN("atomic-alignment")
     __c11_atomic_store((_Atomic uint8_t*)ptr, value, __ATOMIC_SEQ_CST);
+PAS_IGNORE_WARNINGS_END
 #else
     __atomic_store_n(ptr, value, __ATOMIC_SEQ_CST);
 #endif
@@ -913,7 +956,12 @@ static inline bool pas_compare_and_swap_pair_weak(void* raw_ptr,
     );
     return cond;
 #elif PAS_COMPILER(CLANG)
+PAS_IGNORE_WARNINGS_BEGIN("atomic-alignment")
+#if PAS_CPU(ADDRESS64)
+    PAS_TESTING_ASSERT(!((uintptr_t)raw_ptr % 16)); // CMPXCHG16B requires destination be 16-byte aligned
+#endif
     return __c11_atomic_compare_exchange_weak((_Atomic pas_pair*)raw_ptr, &old_value, new_value, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+PAS_IGNORE_WARNINGS_END
 #else
     return __atomic_compare_exchange_n((pas_pair*)raw_ptr, &old_value, new_value, true, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 #endif
@@ -951,7 +999,12 @@ static inline pas_pair pas_compare_and_swap_pair_strong(void* raw_ptr,
     );
     return pas_pair_create(low, high);
 #elif PAS_COMPILER(CLANG)
+PAS_IGNORE_WARNINGS_BEGIN("atomic-alignment")
+#if PAS_CPU(ADDRESS64)
+    PAS_TESTING_ASSERT(!((uintptr_t)raw_ptr % 16)); // CMPXCHG16B requires destination be 16-byte aligned
+#endif
     __c11_atomic_compare_exchange_strong((_Atomic pas_pair*)raw_ptr, &old_value, new_value, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+PAS_IGNORE_WARNINGS_END
     return old_value;
 #else
     __atomic_compare_exchange_n((pas_pair*)raw_ptr, &old_value, new_value, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
@@ -963,7 +1016,9 @@ static inline pas_pair pas_atomic_load_pair_relaxed(void* raw_ptr)
 {
 #if PAS_COMPILER(CLANG)
     /* Since it is __ATOMIC_RELAXED, we do not need to care about memory barrier even when the implementation uses LL/SC. */
+PAS_IGNORE_WARNINGS_BEGIN("atomic-alignment")
     return __c11_atomic_load((_Atomic pas_pair*)raw_ptr, __ATOMIC_RELAXED);
+PAS_IGNORE_WARNINGS_END
 #else
     return __atomic_load_n((pas_pair*)raw_ptr, __ATOMIC_RELAXED);
 #endif
@@ -986,7 +1041,9 @@ static inline void pas_atomic_store_pair(void* raw_ptr, pas_pair value)
         /* clobbers */ : "cc", "memory"
     );
 #elif PAS_COMPILER(CLANG)
+PAS_IGNORE_WARNINGS_BEGIN("atomic-alignment")
     __c11_atomic_store((_Atomic pas_pair*)raw_ptr, value, __ATOMIC_SEQ_CST);
+PAS_IGNORE_WARNINGS_END
 #else
     __atomic_store_n((pas_pair*)raw_ptr, value, __ATOMIC_SEQ_CST);
 #endif
@@ -996,7 +1053,9 @@ static inline void pas_atomic_store_pair_relaxed(void* raw_ptr, pas_pair value)
 {
     /* Since it is __ATOMIC_RELAXED, we do not need to care about memory barrier even when the implementation uses LL/SC. */
 #if PAS_COMPILER(CLANG)
+PAS_IGNORE_WARNINGS_BEGIN("atomic-alignment")
     __c11_atomic_store((_Atomic pas_pair*)raw_ptr, value, __ATOMIC_RELAXED);
+PAS_IGNORE_WARNINGS_END
 #else
     __atomic_store_n((pas_pair*)raw_ptr, value, __ATOMIC_RELAXED);
 #endif
@@ -1069,13 +1128,15 @@ static inline unsigned pas_hash_ptr(const void* ptr)
 /* Undefined for value == 0. */
 static inline unsigned pas_log2(uintptr_t value)
 {
-    return (sizeof(uintptr_t) * 8 - 1) - (unsigned)__builtin_clzl(value);
+    PAS_TESTING_ASSERT(sizeof(uintptr_t) == sizeof(unsigned long long));
+    return (sizeof(uintptr_t) * 8 - 1) - (unsigned)__builtin_clzll(value);
 }
 
 /* Undefined for value <= 1. */
 static inline unsigned pas_log2_rounded_up(uintptr_t value)
 {
-    return (sizeof(uintptr_t) * 8 - 1) - ((unsigned)__builtin_clzl(value - 1) - 1);
+    PAS_TESTING_ASSERT(sizeof(uintptr_t) == sizeof(unsigned long long));
+    return (sizeof(uintptr_t) * 8 - 1) - ((unsigned)__builtin_clzll(value - 1) - 1);
 }
 
 static inline unsigned pas_log2_rounded_up_safe(uintptr_t value)
@@ -1162,5 +1223,7 @@ enum cpp_initialization_t { cpp_initialization };
 } while (0)
 
 PAS_END_EXTERN_C;
+
+PAS_IGNORE_CLANG_WARNINGS_END // "qualifier-requires-header"
 
 #endif /* PAS_UTILS_H */

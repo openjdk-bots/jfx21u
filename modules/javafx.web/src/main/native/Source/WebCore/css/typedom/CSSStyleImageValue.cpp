@@ -30,25 +30,24 @@
 #include "config.h"
 #include "CSSStyleImageValue.h"
 
+#include "CSSSerializationContext.h"
 #include "Document.h"
 
-#if ENABLE(CSS_TYPED_OM)
-
-#include <wtf/IsoMallocInlines.h>
+#include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
 
-WTF_MAKE_ISO_ALLOCATED_IMPL(CSSStyleImageValue);
+WTF_MAKE_TZONE_OR_ISO_ALLOCATED_IMPL(CSSStyleImageValue);
 
-CSSStyleImageValue::CSSStyleImageValue(Ref<CSSImageValue>&& cssValue, Document* document)
+CSSStyleImageValue::CSSStyleImageValue(Ref<CSSImageValue>&& cssValue, Document& document)
     : m_cssValue(WTFMove(cssValue))
-    , m_document(document)
+    , m_document(&document)
 {
 }
 
 void CSSStyleImageValue::serialize(StringBuilder& builder, OptionSet<SerializationArguments>) const
 {
-    builder.append(m_cssValue->cssText());
+    builder.append(m_cssValue->cssText(CSS::defaultSerializationContext()));
 }
 
 Document* CSSStyleImageValue::document() const
@@ -56,6 +55,9 @@ Document* CSSStyleImageValue::document() const
     return m_document.get();
 }
 
-} // namespace WebCore
+RefPtr<CSSValue> CSSStyleImageValue::toCSSValue() const
+{
+    return m_cssValue.copyRef();
+}
 
-#endif
+} // namespace WebCore

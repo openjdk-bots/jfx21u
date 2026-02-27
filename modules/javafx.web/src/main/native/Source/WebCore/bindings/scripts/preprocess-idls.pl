@@ -183,7 +183,7 @@ using namespace JSC;
 
 class DOMIsoSubspaces {
     WTF_MAKE_NONCOPYABLE(DOMIsoSubspaces);
-    WTF_MAKE_FAST_ALLOCATED(DOMIsoSubspaces);
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(DOMIsoSubspaces);
 public:
     DOMIsoSubspaces() = default;
 END
@@ -199,7 +199,7 @@ using namespace JSC;
 
 class DOMClientIsoSubspaces {
     WTF_MAKE_NONCOPYABLE(DOMClientIsoSubspaces);
-    WTF_MAKE_FAST_ALLOCATED(DOMClientIsoSubspaces);
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(DOMClientIsoSubspaces);
 public:
     DOMClientIsoSubspaces() = default;
 END
@@ -222,7 +222,6 @@ my %idlFileNameHash = map { $_, 1 } @idlFileNames;
 
 # Populate $idlFilePathToInterfaceName and $interfaceNameToIdlFilePath.
 foreach my $idlFileName (sort keys %idlFileNameHash) {
-    $idlFileName =~ s/\s*$//g;
     my $fullPath = Cwd::realpath($idlFileName);
     my $interfaceName = fileparse(basename($idlFileName), ".idl");
     $idlFilePathToInterfaceName{$fullPath} = $interfaceName;
@@ -231,7 +230,6 @@ foreach my $idlFileName (sort keys %idlFileNameHash) {
 
 # Parse all IDL files.
 foreach my $idlFileName (sort keys %idlFileNameHash) {
-    $idlFileName =~ s/\s*$//g;
     my $fullPath = Cwd::realpath($idlFileName);
 
     my $idlFile = processIDL($idlFileName, $fullPath);
@@ -365,7 +363,7 @@ if ($constructorsHeaderFile) {
     $constructorsHeaderCode .= "\n";
     $constructorsHeaderCode .= "class DOMConstructors {\n";
     $constructorsHeaderCode .= "    WTF_MAKE_NONCOPYABLE(DOMConstructors);\n";
-    $constructorsHeaderCode .= "    WTF_MAKE_FAST_ALLOCATED(DOMConstructors);\n";
+    $constructorsHeaderCode .= "    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(DOMConstructors);\n";
     $constructorsHeaderCode .= "public:\n";
     $constructorsHeaderCode .= "    using ConstructorArray = std::array<JSC::WriteBarrier<JSC::JSObject>, numberOfDOMConstructors>;\n";
     $constructorsHeaderCode .= "    DOMConstructors() = default;\n";
@@ -492,7 +490,7 @@ sub GenerateConstructorAttributes
     my $globalContext = shift;
 
     # FIXME: Rather than being ConditionalForWorker=FOO, we need a syntax like ConditionalForContext=(Worker:FOO).
-    if ($extendedAttributes->{"ConditionalForWorker"} && $globalContext eq "Worker") {
+    if ($extendedAttributes->{"ConditionalForWorker"} && ($globalContext eq "Worker" || $globalContext eq "DedicatedWorker" )) {
       my $conditionalForWorker = $extendedAttributes->{"ConditionalForWorker"};
       my $existingConditional = $extendedAttributes->{"Conditional"};
       if ($existingConditional) {
@@ -761,7 +759,7 @@ sub containsIterableInterfaceFromIDL
 
         my $containsIterableInterfaceFromParsedDocument = 0;
         foreach my $interface (@{$idlFile->parsedDocument->interfaces}) {
-            if ($interface->iterable) {
+            if ($interface->iterable or $interface->asyncIterable) {
                 $containsIterableInterfaceFromParsedDocument = 1;
                 last;
             }

@@ -28,7 +28,6 @@
 #include "GraphicsTypes.h"
 #include "InlineIteratorInlineBox.h"
 #include "LayoutRect.h"
-#include "ShadowData.h"
 
 namespace WebCore {
 
@@ -39,12 +38,14 @@ class RenderBoxModelObject;
 class RenderStyle;
 struct PaintInfo;
 
+namespace Style {
+enum class ShadowStyle : bool;
+}
+
 class InlineBoxPainter {
 public:
     InlineBoxPainter(const LegacyInlineFlowBox&, PaintInfo&, const LayoutPoint& paintOffset);
-#if ENABLE(LAYOUT_FORMATTING_CONTEXT)
     InlineBoxPainter(const LayoutIntegration::InlineContent&, const InlineDisplay::Box&, PaintInfo&, const LayoutPoint& paintOffset);
-#endif
     ~InlineBoxPainter();
 
     void paint();
@@ -56,7 +57,7 @@ private:
     void paintDecorations();
     void paintFillLayers(const Color&, const FillLayer&, const LayoutRect& paintRect, CompositeOperator);
     void paintFillLayer(const Color&, const FillLayer&, const LayoutRect& paintRect, CompositeOperator);
-    void paintBoxShadow(ShadowStyle, const LayoutRect& paintRect);
+    void paintBoxShadow(Style::ShadowStyle, const LayoutRect& paintRect);
 
     const RenderStyle& style() const;
     // FIXME: Make RenderBoxModelObject functions const.

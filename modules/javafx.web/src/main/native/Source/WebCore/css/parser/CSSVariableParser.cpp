@@ -34,7 +34,12 @@
 #include "CSSParserContext.h"
 #include "CSSParserIdioms.h"
 #include "CSSParserTokenRange.h"
-#include "CSSPropertyParserHelpers.h"
+#include "CSSPropertyParser.h"
+#include "CSSPropertyParserConsumer+Primitives.h"
+#include "CSSTokenizer.h"
+#include "CSSValueKeywords.h"
+#include "StyleCustomProperty.h"
+#include <stack>
 
 namespace WebCore {
 
@@ -43,13 +48,7 @@ bool CSSVariableParser::isValidVariableName(const CSSParserToken& token)
     if (token.type() != IdentToken)
         return false;
 
-    StringView value = token.value();
-    return value.length() >= 2 && value[0] == '-' && value[1] == '-';
-}
-
-bool CSSVariableParser::isValidVariableName(const String& string)
-{
-    return string.length() >= 2 && string[0] == '-' && string[1] == '-';
+    return isCustomPropertyName(token.value());
 }
 
 static bool isValidConstantName(const CSSParserToken& token)
@@ -60,37 +59,75 @@ static bool isValidConstantName(const CSSParserToken& token)
 static bool isValidVariableReference(CSSParserTokenRange, const CSSParserContext&);
 static bool isValidConstantReference(CSSParserTokenRange, const CSSParserContext&);
 
-static bool classifyBlock(CSSParserTokenRange range, bool& hasReferences, const CSSParserContext& parserContext, bool isTopLevelBlock = true)
+static bool classifyBlock(CSSParserTokenRange range, bool& hasReferences, bool& hasTopLevelBraceBlockMixedWithOtherValues, const CSSParserContext& parserContext)
 {
-    while (!range.atEnd()) {
-        if (range.peek().getBlockType() == CSSParserToken::BlockStart) {
-            const CSSParserToken& token = range.peek();
-            CSSParserTokenRange block = range.consumeBlock();
+    struct ClassifyBlockState {
+        CSSParserTokenRange range;
+        bool isTopLevelBlock = true;
+        bool hasOtherValues = false;
+    unsigned topLevelBraceBlocks = 0;
+        bool doneWithThisRange = false;
+    };
+    ClassifyBlockState initialState { .range = range };
+
+    std::stack<ClassifyBlockState> stack;
+    stack.push(initialState);
+
+    while (!stack.empty()) {
+        auto& current = stack.top();
+        if (current.doneWithThisRange) {
+            // If there is a top level brace block, the value should contains only that.
+            if (current.topLevelBraceBlocks > 1 || (current.topLevelBraceBlocks == 1 && current.hasOtherValues))
+                hasTopLevelBraceBlockMixedWithOtherValues = true;
+            stack.pop();
+            continue;
+        }
+
+        if (current.range.atEnd()) {
+            current.doneWithThisRange = true;
+            continue;
+        }
+
+        if (current.isTopLevelBlock) {
+            auto tokenType = current.range.peek().type();
+            if (!CSSTokenizer::isWhitespace(tokenType)) {
+                if (tokenType == LeftBraceToken)
+                    current.topLevelBraceBlocks++;
+                else
+                    current.hasOtherValues = true;
+            }
+        }
+
+        if (current.range.peek().getBlockType() == CSSParserToken::BlockStart) {
+            const CSSParserToken& token = current.range.peek();
+            CSSParserTokenRange block = current.range.consumeBlock();
             if (token.functionId() == CSSValueVar) {
                 if (!isValidVariableReference(block, parserContext))
                     return false; // Bail if any references are invalid
                 hasReferences = true;
                 continue;
             }
-            if (token.functionId() == CSSValueEnv && parserContext.constantPropertiesEnabled) {
+            if (token.functionId() == CSSValueEnv) {
                 if (!isValidConstantReference(block, parserContext))
                     return false; // Bail if any references are invalid
                 hasReferences = true;
                 continue;
             }
-            if (!classifyBlock(block, hasReferences, parserContext, false))
-                return false;
+            stack.push(ClassifyBlockState {
+                .range = block,
+                .isTopLevelBlock = false, // Nested block, not top-level
+            });
             continue;
         }
 
-        ASSERT(range.peek().getBlockType() != CSSParserToken::BlockEnd);
+        ASSERT(current.range.peek().getBlockType() != CSSParserToken::BlockEnd);
 
-        const CSSParserToken& token = range.consume();
+        const CSSParserToken& token = current.range.consume();
         switch (token.type()) {
         case AtKeywordToken:
             break;
         case DelimiterToken: {
-            if (token.delimiter() == '!' && isTopLevelBlock)
+            if (token.delimiter() == '!' && current.isTopLevelBlock)
                 return false;
             break;
         }
@@ -101,13 +138,15 @@ static bool classifyBlock(CSSParserTokenRange range, bool& hasReferences, const 
         case BadUrlToken:
             return false;
         case SemicolonToken:
-            if (isTopLevelBlock)
+            if (current.isTopLevelBlock)
                 return false;
             break;
         default:
             break;
         }
+
     }
+
     return true;
 }
 
@@ -125,7 +164,8 @@ bool isValidVariableReference(CSSParserTokenRange range, const CSSParserContext&
         return true;
 
     bool hasReferences = false;
-    return classifyBlock(range, hasReferences, parserContext);
+    bool hasTopLevelBraceBlock = false;
+    return classifyBlock(range, hasReferences, hasTopLevelBraceBlock, parserContext);
 }
 
 bool isValidConstantReference(CSSParserTokenRange range, const CSSParserContext& parserContext)
@@ -142,30 +182,43 @@ bool isValidConstantReference(CSSParserTokenRange range, const CSSParserContext&
         return true;
 
     bool hasReferences = false;
-    return classifyBlock(range, hasReferences, parserContext);
+    bool hasTopLevelBraceBlock = false;
+    return classifyBlock(range, hasReferences, hasTopLevelBraceBlock, parserContext);
 }
 
-static CSSValueID classifyVariableRange(CSSParserTokenRange range, bool& hasReferences, const CSSParserContext& parserContext)
-{
-    hasReferences = false;
+struct VariableType {
+    std::optional<CSSWideKeyword> cssWideKeyword { };
+    bool hasReferences { false };
+    bool hasTopLevelBraceBlockWithOtherValues { false };
+};
 
+static std::optional<VariableType> classifyVariableRange(CSSParserTokenRange range, const CSSParserContext& parserContext)
+{
     range.consumeWhitespace();
+
     if (range.peek().type() == IdentToken) {
+        auto rangeCopy = range;
         CSSValueID id = range.consumeIncludingWhitespace().id();
-        if (range.atEnd() && isCSSWideKeyword(id))
-            return id;
+        if (auto keyword = parseCSSWideKeyword(id); range.atEnd() && keyword)
+            return VariableType { *keyword };
+        // No fast path, restart with the complete range.
+        range = rangeCopy;
     }
 
-    if (classifyBlock(range, hasReferences, parserContext))
-        return CSSValueInternalVariableValue;
-    return CSSValueInvalid;
+    VariableType type;
+    if (!classifyBlock(range, type.hasReferences, type.hasTopLevelBraceBlockWithOtherValues, parserContext))
+        return { };
+
+    return type;
 }
 
 bool CSSVariableParser::containsValidVariableReferences(CSSParserTokenRange range, const CSSParserContext& parserContext)
 {
-    bool hasReferences;
-    CSSValueID type = classifyVariableRange(range, hasReferences, parserContext);
-    return type == CSSValueInternalVariableValue && hasReferences;
+    auto type = classifyVariableRange(range, parserContext);
+    if (!type)
+        return false;
+
+    return type->hasReferences && !type->hasTopLevelBraceBlockWithOtherValues;
 }
 
 RefPtr<CSSCustomPropertyValue> CSSVariableParser::parseDeclarationValue(const AtomString& variableName, CSSParserTokenRange range, const CSSParserContext& parserContext)
@@ -173,14 +226,31 @@ RefPtr<CSSCustomPropertyValue> CSSVariableParser::parseDeclarationValue(const At
     if (range.atEnd())
         return nullptr;
 
-    bool hasReferences;
-    CSSValueID type = classifyVariableRange(range, hasReferences, parserContext);
+    auto type = classifyVariableRange(range, parserContext);
 
-    if (type == CSSValueInvalid)
+    if (!type)
         return nullptr;
-    if (type == CSSValueInternalVariableValue)
+
+    if (type->cssWideKeyword)
+        return CSSCustomPropertyValue::createWithCSSWideKeyword(variableName, *type->cssWideKeyword);
+
+    if (type->hasReferences)
         return CSSCustomPropertyValue::createUnresolved(variableName, CSSVariableReferenceValue::create(range, parserContext));
-    return CSSCustomPropertyValue::createUnresolved(variableName, type);
+
+    return CSSCustomPropertyValue::createSyntaxAll(variableName, CSSVariableData::create(range, parserContext));
+}
+
+RefPtr<const Style::CustomProperty> CSSVariableParser::parseInitialValueForUniversalSyntax(const AtomString& variableName, CSSParserTokenRange range)
+{
+    if (range.atEnd())
+        return nullptr;
+
+    auto type = classifyVariableRange(range, strictCSSParserContext());
+
+    if (!type || type->cssWideKeyword || type->hasReferences)
+        return nullptr;
+
+    return Style::CustomProperty::createForVariableData(variableName, CSSVariableData::create(range));
 }
 
 } // namespace WebCore

@@ -25,21 +25,25 @@
 
 #pragma once
 
-#if ENABLE(CSS_TYPED_OM)
-
+#include "CSSKeywordValue.h"
 #include "CSSNumericValue.h"
 #include "CSSTransformComponent.h"
 
 namespace WebCore {
 
 template<typename> class ExceptionOr;
-class CSSKeywordValue;
-using CSSPerspectiveValue = std::variant<RefPtr<CSSNumericValue>, String, RefPtr<CSSKeywordValue>>;
+class CSSFunctionValue;
+using CSSPerspectiveValue = Variant<RefPtr<CSSNumericValue>, String, RefPtr<CSSKeywordValue>>;
+class Document;
 
 class CSSPerspective : public CSSTransformComponent {
-    WTF_MAKE_ISO_ALLOCATED(CSSPerspective);
+    WTF_MAKE_TZONE_OR_ISO_ALLOCATED(CSSPerspective);
 public:
     static ExceptionOr<Ref<CSSPerspective>> create(CSSPerspectiveValue);
+    static ExceptionOr<Ref<CSSPerspective>> create(Ref<const CSSFunctionValue>, Document&);
+
+    virtual ~CSSPerspective();
+
 
     const CSSPerspectiveValue& length() const { return m_length; }
     ExceptionOr<void> setLength(CSSPerspectiveValue);
@@ -48,6 +52,8 @@ public:
     ExceptionOr<Ref<DOMMatrix>> toMatrix() final;
 
     CSSTransformType getType() const final { return CSSTransformType::Perspective; }
+
+    RefPtr<CSSValue> toCSSValue() const final;
 
 private:
     CSSPerspective(CSSPerspectiveValue);
@@ -62,5 +68,3 @@ private:
 SPECIALIZE_TYPE_TRAITS_BEGIN(WebCore::CSSPerspective)
     static bool isType(const WebCore::CSSTransformComponent& transform) { return transform.getType() == WebCore::CSSTransformType::Perspective; }
 SPECIALIZE_TYPE_TRAITS_END()
-
-#endif

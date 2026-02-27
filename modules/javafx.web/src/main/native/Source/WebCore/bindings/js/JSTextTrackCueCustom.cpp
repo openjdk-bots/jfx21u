@@ -33,20 +33,20 @@
 #include "JSTrackCustom.h"
 #include "JSVTTCue.h"
 #include "TextTrack.h"
-#include "WebCoreOpaqueRoot.h"
+#include "WebCoreOpaqueRootInlines.h"
 
 
 namespace WebCore {
 using namespace JSC;
 
-bool JSTextTrackCueOwner::isReachableFromOpaqueRoots(JSC::Handle<JSC::Unknown> handle, void*, AbstractSlotVisitor& visitor, const char** reason)
+bool JSTextTrackCueOwner::isReachableFromOpaqueRoots(JSC::Handle<JSC::Unknown> handle, void*, AbstractSlotVisitor& visitor, ASCIILiteral* reason)
 {
     JSTextTrackCue* jsTextTrackCue = jsCast<JSTextTrackCue*>(handle.slot()->asCell());
     TextTrackCue& textTrackCue = jsTextTrackCue->wrapped();
 
     if (!textTrackCue.isContextStopped() && textTrackCue.hasPendingActivity()) {
-        if (UNLIKELY(reason))
-            *reason = "TextTrackCue with pending activity";
+        if (reason) [[unlikely]]
+            *reason = "TextTrackCue with pending activity"_s;
         return true;
     }
 
@@ -54,8 +54,8 @@ bool JSTextTrackCueOwner::isReachableFromOpaqueRoots(JSC::Handle<JSC::Unknown> h
     if (!textTrackCue.track())
         return false;
 
-    if (UNLIKELY(reason))
-        *reason = "TextTrack is an opaque root";
+    if (reason) [[unlikely]]
+        *reason = "TextTrack is an opaque root"_s;
 
     return containsWebCoreOpaqueRoot(visitor, textTrackCue.track());
 }

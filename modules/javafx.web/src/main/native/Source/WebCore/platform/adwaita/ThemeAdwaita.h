@@ -25,42 +25,38 @@
 
 #pragma once
 
+#if USE(THEME_ADWAITA)
+
 #include "Color.h"
 #include "StyleColor.h"
 #include "Theme.h"
 
 namespace WebCore {
 
-class Path;
-
 class ThemeAdwaita : public Theme {
 public:
-    enum class PaintRounded : bool { No, Yes };
-
-    static void paintFocus(GraphicsContext&, const FloatRect&, int offset, const Color&, PaintRounded = PaintRounded::No);
-    static void paintFocus(GraphicsContext&, const Path&, const Color&);
-    static void paintFocus(GraphicsContext&, const Vector<FloatRect>&, const Color&, PaintRounded = PaintRounded::No);
-    enum class ArrowDirection { Up, Down };
-    static void paintArrow(GraphicsContext&, const FloatRect&, ArrowDirection, bool);
+    ThemeAdwaita();
 
     virtual void platformColorsDidChange() { };
+
+    bool userPrefersContrast() const final;
+    bool userPrefersReducedMotion() const final;
 
     void setAccentColor(const Color&);
     Color accentColor();
 private:
-    LengthSize controlSize(ControlPart, const FontCascade&, const LengthSize&, float) const final;
-    LengthSize minimumControlSize(ControlPart, const FontCascade&, const LengthSize&, float) const final;
-    LengthBox controlBorder(ControlPart, const FontCascade&, const LengthBox&, float) const final;
-    void paint(ControlPart, ControlStates&, GraphicsContext&, const FloatRect&, float, ScrollView*, float, float, bool, bool, const Color&) final;
-
-    void paintCheckbox(ControlStates&, GraphicsContext&, const FloatRect&, bool, const Color&);
-    void paintRadio(ControlStates&, GraphicsContext&, const FloatRect&, bool, const Color&);
-    void paintButton(ControlStates&, GraphicsContext&, const FloatRect&, bool);
-    void paintSpinButton(ControlStates&, GraphicsContext&, const FloatRect&, bool);
-
-    static Color focusColor(const Color&);
+#if PLATFORM(GTK) || PLATFORM(WPE)
+    void refreshSettings();
+#endif
 
     Color m_accentColor { SRGBA<uint8_t> { 52, 132, 228 } };
+
+    bool m_prefersReducedMotion { false };
+#if !USE(GTK4)
+    bool m_prefersContrast { false };
+#endif
 };
 
 } // namespace WebCore
+
+#endif // USE(THEME_ADWAITA)

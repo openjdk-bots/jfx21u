@@ -1,6 +1,6 @@
 /*
- * Copyright (C) 2008-2017 Apple Inc. All Rights Reserved.
- * Copyright (C) 2009 Google Inc. All Rights Reserved.
+ * Copyright (C) 2008-2025 Apple Inc. All rights reserved.
+ * Copyright (C) 2009-2022 Google Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -28,21 +28,26 @@
 #include "config.h"
 #include "WorkerMessagingProxy.h"
 
+#include "BadgeClient.h"
 #include "CacheStorageProvider.h"
+#include "Chrome.h"
 #include "ContentSecurityPolicy.h"
-#include "DOMWindow.h"
 #include "DedicatedWorkerGlobalScope.h"
 #include "DedicatedWorkerThread.h"
 #include "Document.h"
 #include "ErrorEvent.h"
 #include "EventNames.h"
 #include "FetchRequestCredentials.h"
+#include "IDBConnectionProxy.h"
 #include "LoaderStrategy.h"
+#include "LocalDOMWindow.h"
 #include "MessageEvent.h"
 #include "Page.h"
 #include "PlatformStrategies.h"
 #include "ScriptExecutionContext.h"
 #include "Settings.h"
+#include "SocketProvider.h"
+#include "UserGestureIndicator.h"
 #include "WebRTCProvider.h"
 #include "Worker.h"
 #include "WorkerInitializationData.h"
@@ -51,8 +56,11 @@
 #include <JavaScriptCore/ScriptCallStack.h>
 #include <wtf/MainThread.h>
 #include <wtf/RunLoop.h>
+#include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
+
+WTF_MAKE_TZONE_ALLOCATED_IMPL(WorkerMessagingProxy);
 
 // WorkerUserGestureForwarder is a ThreadSafeRefCounted utility class indended for
 // holding a non-thread-safe RefCounted UserGestureToken. Because UserGestureToken
@@ -94,13 +102,21 @@ WorkerGlobalScopeProxy& WorkerGlobalScopeProxy::create(Worker& worker)
     return *new WorkerMessagingProxy(worker);
 }
 
+static ScriptExecutionContextIdentifier loaderContextIdentifierFromContext(const ScriptExecutionContext& context)
+{
+    if (is<Document>(context))
+        return context.identifier();
+    return downcast<WorkerGlobalScope>(context).thread().workerLoaderProxy()->loaderContextIdentifier();
+}
+
 WorkerMessagingProxy::WorkerMessagingProxy(Worker& workerObject)
     : m_scriptExecutionContext(workerObject.scriptExecutionContext())
+    , m_loaderContextIdentifier(loaderContextIdentifierFromContext(*m_scriptExecutionContext))
     , m_inspectorProxy(WorkerInspectorProxy::create(workerObject.identifier()))
     , m_workerObject(&workerObject)
 {
     ASSERT((is<Document>(*m_scriptExecutionContext) && isMainThread())
-        || (is<WorkerGlobalScope>(*m_scriptExecutionContext) && downcast<WorkerGlobalScope>(*m_scriptExecutionContext).thread().thread() == &Thread::current()));
+        || (is<WorkerGlobalScope>(*m_scriptExecutionContext) && downcast<WorkerGlobalScope>(*m_scriptExecutionContext).thread().thread() == &Thread::currentSingleton()));
 
     // Nobody outside this class ref counts this object. The original ref
     // is balanced by the deref in workerGlobalScopeDestroyedInternal.
@@ -109,57 +125,102 @@ WorkerMessagingProxy::WorkerMessagingProxy(Worker& workerObject)
 WorkerMessagingProxy::~WorkerMessagingProxy()
 {
     ASSERT(!m_workerObject);
-    ASSERT((is<Document>(*m_scriptExecutionContext) && isMainThread())
-        || (is<WorkerGlobalScope>(*m_scriptExecutionContext) && downcast<WorkerGlobalScope>(*m_scriptExecutionContext).thread().thread() == &Thread::current()));
+    ASSERT(!m_scriptExecutionContext
+        || (is<Document>(*m_scriptExecutionContext) && isMainThread())
+        || (is<WorkerGlobalScope>(*m_scriptExecutionContext) && downcast<WorkerGlobalScope>(*m_scriptExecutionContext).thread().thread() == &Thread::currentSingleton()));
+
+    if (m_workerThread)
+        m_workerThread->clearProxies();
 }
 
 void WorkerMessagingProxy::startWorkerGlobalScope(const URL& scriptURL, PAL::SessionID sessionID, const String& name, WorkerInitializationData&& initializationData, const ScriptBuffer& sourceCode, const ContentSecurityPolicyResponseHeaders& contentSecurityPolicyResponseHeaders, bool shouldBypassMainWorldContentSecurityPolicy, const CrossOriginEmbedderPolicy& crossOriginEmbedderPolicy, MonotonicTime timeOrigin, ReferrerPolicy referrerPolicy, WorkerType workerType, FetchRequestCredentials credentials, JSC::RuntimeFlags runtimeFlags)
 {
-    // FIXME: This need to be revisited when we support nested worker one day
-    ASSERT(m_scriptExecutionContext);
-    Document& document = downcast<Document>(*m_scriptExecutionContext);
+    if (!m_scriptExecutionContext)
+        return;
+
+    if (m_askedToTerminate) {
+        // Worker.terminate() could be called from JS before the thread was created.
+        return;
+    }
+
+    RefPtr parentWorkerGlobalScope = dynamicDowncast<WorkerGlobalScope>(*m_scriptExecutionContext);
     WorkerThreadStartMode startMode = m_inspectorProxy->workerStartMode(*m_scriptExecutionContext.get());
     String identifier = m_inspectorProxy->identifier();
 
-    IDBClient::IDBConnectionProxy* proxy = document.idbConnectionProxy();
+    RefPtr proxy = m_scriptExecutionContext->idbConnectionProxy();
+    RefPtr socketProvider = m_scriptExecutionContext->socketProvider();
 
-    SocketProvider* socketProvider = document.socketProvider();
+    bool isOnline = parentWorkerGlobalScope ? parentWorkerGlobalScope->isOnline() : platformStrategies()->loaderStrategy()->isOnLine();
 
-    WorkerParameters params { scriptURL, document.url(), name, identifier, WTFMove(initializationData.userAgent), platformStrategies()->loaderStrategy()->isOnLine(), contentSecurityPolicyResponseHeaders, shouldBypassMainWorldContentSecurityPolicy, crossOriginEmbedderPolicy, timeOrigin, referrerPolicy, workerType, credentials, document.settingsValues(), WorkerThreadMode::CreateNewThread, sessionID,
-#if ENABLE(SERVICE_WORKER)
+    m_scriptURL = scriptURL;
+
+    WorkerParameters params { scriptURL, m_scriptExecutionContext->url(), name, identifier, WTFMove(initializationData.userAgent), isOnline, contentSecurityPolicyResponseHeaders, shouldBypassMainWorldContentSecurityPolicy, crossOriginEmbedderPolicy, timeOrigin, referrerPolicy, workerType, credentials, m_scriptExecutionContext->settingsValues(), WorkerThreadMode::CreateNewThread, sessionID,
         WTFMove(initializationData.serviceWorkerData),
-#endif
-        initializationData.clientIdentifier.value_or(ScriptExecutionContextIdentifier { })
+        initializationData.clientIdentifier,
+        m_scriptExecutionContext->advancedPrivacyProtections(),
+        m_scriptExecutionContext->noiseInjectionHashSalt()
     };
-    auto thread = DedicatedWorkerThread::create(params, sourceCode, *this, *this, *this, startMode, document.topOrigin(), proxy, socketProvider, runtimeFlags);
+    auto thread = DedicatedWorkerThread::create(params, sourceCode, *this, *this, *this, *this, startMode, m_scriptExecutionContext->topOrigin(), proxy.get(), socketProvider.get(), runtimeFlags);
+
+    if (parentWorkerGlobalScope) {
+        parentWorkerGlobalScope->thread().addChildThread(thread);
+        if (auto* parentWorkerClient = parentWorkerGlobalScope->workerClient())
+            thread->setWorkerClient(parentWorkerClient->createNestedWorkerClient(thread.get()).moveToUniquePtr());
+    } else if (RefPtr document = dynamicDowncast<Document>(m_scriptExecutionContext.get())) {
+        if (RefPtr page = document->page()) {
+            if (auto workerClient = page->chrome().createWorkerClient(thread.get()))
+                thread->setWorkerClient(WTFMove(workerClient));
+        }
+    }
 
     workerThreadCreated(thread.get());
     thread->start();
 
-    m_inspectorProxy->workerStarted(m_scriptExecutionContext.get(), thread.ptr(), scriptURL, name);
+    m_inspectorProxy->workerStarted(*m_scriptExecutionContext, thread.ptr(), scriptURL, name);
 }
 
 void WorkerMessagingProxy::postMessageToWorkerObject(MessageWithMessagePorts&& message)
 {
+    if (!m_scriptExecutionContext)
+        return;
+
     // Pass a RefPtr to the WorkerUserGestureForwarder, if present, into the main thread
     // task; the m_userGestureForwarder ivar may be cleared after this function returns.
     m_scriptExecutionContext->postTask([this, message = WTFMove(message), userGestureForwarder = m_userGestureForwarder] (auto& context) mutable {
-        Worker* workerObject = this->workerObject();
+        RefPtr workerObject = this->workerObject();
         if (!workerObject || askedToTerminate())
             return;
 
         auto ports = MessagePort::entanglePorts(context, WTFMove(message.transferredPorts));
-        ActiveDOMObject::queueTaskKeepingObjectAlive(*workerObject, TaskSource::PostedMessageQueue, [worker = Ref { *workerObject }, message = WTFMove(message), userGestureForwarder = WTFMove(userGestureForwarder), ports = WTFMove(ports)] () mutable {
+        ActiveDOMObject::queueTaskKeepingObjectAlive(*workerObject, TaskSource::PostedMessageQueue, [worker = Ref { *workerObject }, message = WTFMove(message), userGestureForwarder = WTFMove(userGestureForwarder), ports = WTFMove(ports)](auto&) mutable {
+            if (!worker->scriptExecutionContext())
+                return;
+
+            auto* globalObject = worker->scriptExecutionContext()->globalObject();
+            if (!globalObject)
+                return;
+
+            auto& vm = globalObject->vm();
+            auto scope = DECLARE_CATCH_SCOPE(vm);
             UserGestureIndicator userGestureIndicator(userGestureForwarder ? userGestureForwarder->userGestureToForward() : nullptr);
-            worker->dispatchEvent(MessageEvent::create(message.message.releaseNonNull(), { }, { }, std::nullopt, WTFMove(ports)));
+            auto event = MessageEvent::create(*globalObject, message.message.releaseNonNull(), { }, { }, { }, WTFMove(ports));
+            if (scope.exception()) [[unlikely]] {
+                // Currently, we assume that the only way we can get here is if we have a termination.
+                RELEASE_ASSERT(vm.hasPendingTerminationException());
+                return;
+            }
+            worker->dispatchEvent(event.event);
         });
     });
 }
 
 void WorkerMessagingProxy::postTaskToWorkerObject(Function<void(Worker&)>&& function)
 {
+    if (!m_scriptExecutionContext)
+        return;
+
     m_scriptExecutionContext->postTask([this, function = WTFMove(function)](auto&) mutable {
-        auto* workerObject = this->workerObject();
+        RefPtr workerObject = this->workerObject();
         if (!workerObject || askedToTerminate())
             return;
         function(*workerObject);
@@ -168,19 +229,32 @@ void WorkerMessagingProxy::postTaskToWorkerObject(Function<void(Worker&)>&& func
 
 void WorkerMessagingProxy::postMessageToWorkerGlobalScope(MessageWithMessagePorts&& message)
 {
-    auto userGestureForwarder = WorkerUserGestureForwarder::create(UserGestureIndicator::currentUserGesture());
+    RefPtr<WorkerUserGestureForwarder> userGestureForwarder;
+    if (isMainThread())
+        userGestureForwarder = WorkerUserGestureForwarder::create(UserGestureIndicator::currentUserGesture());
+
     postTaskToWorkerGlobalScope([this, protectedThis = Ref { *this }, message = WTFMove(message), userGestureForwarder = WTFMove(userGestureForwarder)](auto& scriptContext) mutable {
-        ASSERT_WITH_SECURITY_IMPLICATION(scriptContext.isWorkerGlobalScope());
-        auto& context = static_cast<DedicatedWorkerGlobalScope&>(scriptContext);
-        auto ports = MessagePort::entanglePorts(scriptContext, WTFMove(message.transferredPorts));
+        auto& context = downcast<DedicatedWorkerGlobalScope>(scriptContext);
+        auto* globalObject = context.globalObject();
+        if (!globalObject)
+            return;
+
+        auto& vm = globalObject->vm();
+        auto scope = DECLARE_CATCH_SCOPE(vm);
 
         // Setting m_userGestureForwarder here, before dispatching the MessageEvent, will allow all calls to
         // worker.postMessage() made during the handling of that MessageEvent to inherit the UserGestureToken
         // held by the forwarder; see postMessageToWorkerObject() above.
         m_userGestureForwarder = WTFMove(userGestureForwarder);
 
-        context.dispatchEvent(MessageEvent::create(message.message.releaseNonNull(), { }, { }, std::nullopt, WTFMove(ports)));
-        context.thread().workerObjectProxy().confirmMessageFromWorkerObject(context.hasPendingActivity());
+        auto ports = MessagePort::entanglePorts(scriptContext, WTFMove(message.transferredPorts));
+        auto event = MessageEvent::create(*globalObject, message.message.releaseNonNull(), { }, { }, std::nullopt, WTFMove(ports));
+        if (scope.exception()) [[unlikely]] {
+            // Currently, we assume that the only way we can get here is if we have a termination.
+            RELEASE_ASSERT(vm.hasPendingTerminationException());
+            return;
+        }
+        context.dispatchEvent(event.event);
 
         // Because WorkerUserGestureForwarder is defined as DestructionThread::Main, releasing this Ref
         // on the Worker thread will cause the forwarder to be destroyed on the main thread.
@@ -197,7 +271,6 @@ void WorkerMessagingProxy::postTaskToWorkerGlobalScope(Function<void(ScriptExecu
         m_queuedEarlyTasks.append(makeUnique<ScriptExecutionContext::Task>(WTFMove(task)));
         return;
     }
-    ++m_unconfirmedMessageCount;
     m_workerThread->runLoop().postTask(WTFMove(task));
 }
 
@@ -217,42 +290,46 @@ void WorkerMessagingProxy::resumeForBackForwardCache()
         m_askedToSuspend = false;
 }
 
+ScriptExecutionContextIdentifier WorkerMessagingProxy::loaderContextIdentifier() const
+{
+    return m_loaderContextIdentifier;
+}
+
 void WorkerMessagingProxy::postTaskToLoader(ScriptExecutionContext::Task&& task)
 {
-    // FIXME: In case of nested workers, this should go directly to the root Document context.
-    ASSERT(m_scriptExecutionContext->isDocument());
-    m_scriptExecutionContext->postTask(WTFMove(task));
+    ScriptExecutionContext::postTaskTo(m_loaderContextIdentifier, WTFMove(task));
 }
 
 RefPtr<CacheStorageConnection> WorkerMessagingProxy::createCacheStorageConnection()
 {
     ASSERT(isMainThread());
-    auto& document = downcast<Document>(*m_scriptExecutionContext);
-    if (!document.page())
+    if (!m_scriptExecutionContext)
         return nullptr;
-    return document.page()->cacheStorageProvider().createCacheStorageConnection();
-}
 
-StorageConnection* WorkerMessagingProxy::storageConnection()
-{
-    ASSERT(isMainThread());
-    auto& document = downcast<Document>(*m_scriptExecutionContext);
-    return document.storageConnection();
+    RefPtr document = dynamicDowncast<Document>(*m_scriptExecutionContext);
+    ASSERT(document);
+    if (!document || !document->page())
+        return nullptr;
+    return document->page()->cacheStorageProvider().createCacheStorageConnection();
 }
 
 RefPtr<RTCDataChannelRemoteHandlerConnection> WorkerMessagingProxy::createRTCDataChannelRemoteHandlerConnection()
 {
     ASSERT(isMainThread());
-    auto& document = downcast<Document>(*m_scriptExecutionContext);
-    if (!document.page())
+    RefPtr document = dynamicDowncast<Document>(*m_scriptExecutionContext);
+    ASSERT(document);
+    if (!document || !document->page())
         return nullptr;
-    return document.page()->webRTCProvider().createRTCDataChannelRemoteHandlerConnection();
+    return document->page()->webRTCProvider().createRTCDataChannelRemoteHandlerConnection();
 }
 
 void WorkerMessagingProxy::postExceptionToWorkerObject(const String& errorMessage, int lineNumber, int columnNumber, const String& sourceURL)
 {
+    if (!m_scriptExecutionContext)
+        return;
+
     m_scriptExecutionContext->postTask([this, errorMessage = errorMessage.isolatedCopy(), sourceURL = sourceURL.isolatedCopy(), lineNumber, columnNumber] (ScriptExecutionContext&) {
-        Worker* workerObject = this->workerObject();
+        RefPtr workerObject = this->workerObject();
         if (!workerObject)
             return;
 
@@ -262,9 +339,20 @@ void WorkerMessagingProxy::postExceptionToWorkerObject(const String& errorMessag
     });
 }
 
+void WorkerMessagingProxy::reportErrorToWorkerObject(const String& errorMessage)
+{
+    if (!m_scriptExecutionContext)
+        return;
+
+    m_scriptExecutionContext->postTask([this,  errorMessage =  errorMessage.isolatedCopy()] (auto&) {
+        if (RefPtr workerObject = this->workerObject())
+            workerObject->reportError(errorMessage);
+    });
+}
+
 void WorkerMessagingProxy::postMessageToDebugger(const String& message)
 {
-    RunLoop::main().dispatch([this, protectedThis = Ref { *this }, message = message.isolatedCopy()]() mutable {
+    RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, message = message.isolatedCopy()]() mutable {
         if (!m_mayBeDestroyed)
             m_inspectorProxy->sendMessageFromWorkerToFrontend(WTFMove(message));
     });
@@ -281,30 +369,25 @@ void WorkerMessagingProxy::setResourceCachingDisabledByWebInspector(bool disable
 
 void WorkerMessagingProxy::workerThreadCreated(DedicatedWorkerThread& workerThread)
 {
-    m_workerThread = &workerThread;
+    ASSERT(!m_askedToTerminate);
+    m_workerThread = workerThread;
 
-    if (m_askedToTerminate) {
-        // Worker.terminate() could be called from JS before the thread was created.
-        m_workerThread->stop(nullptr);
-    } else {
         if (m_askedToSuspend) {
             m_askedToSuspend = false;
             m_workerThread->suspend();
         }
 
-        ASSERT(!m_unconfirmedMessageCount);
-        m_unconfirmedMessageCount = m_queuedEarlyTasks.size();
-        m_workerThreadHadPendingActivity = true; // Worker initialization means a pending activity.
-
-        auto queuedEarlyTasks = WTFMove(m_queuedEarlyTasks);
+    auto queuedEarlyTasks = std::exchange(m_queuedEarlyTasks, { });
         for (auto& task : queuedEarlyTasks)
             m_workerThread->runLoop().postTask(WTFMove(*task));
-    }
 }
 
 void WorkerMessagingProxy::workerObjectDestroyed()
 {
     m_workerObject = nullptr;
+    if (!m_scriptExecutionContext)
+        return;
+
     m_scriptExecutionContext->postTask([this] (ScriptExecutionContext&) {
         m_mayBeDestroyed = true;
         if (m_workerThread)
@@ -331,6 +414,9 @@ void WorkerMessagingProxy::notifyNetworkStateChange(bool isOnline)
 
 void WorkerMessagingProxy::workerGlobalScopeDestroyed()
 {
+    if (!m_scriptExecutionContext)
+        return;
+
     m_scriptExecutionContext->postTask([this] (ScriptExecutionContext&) {
         workerGlobalScopeDestroyedInternal();
     });
@@ -338,6 +424,9 @@ void WorkerMessagingProxy::workerGlobalScopeDestroyed()
 
 void WorkerMessagingProxy::workerGlobalScopeClosed()
 {
+    if (!m_scriptExecutionContext)
+        return;
+
     m_scriptExecutionContext->postTask([this] (ScriptExecutionContext&) {
         terminateWorkerGlobalScope();
     });
@@ -348,9 +437,16 @@ void WorkerMessagingProxy::workerGlobalScopeDestroyedInternal()
     // This is always the last task to be performed, so the proxy is not needed for communication
     // in either side any more. However, the Worker object may still exist, and it assumes that the proxy exists, too.
     m_askedToTerminate = true;
-    m_workerThread = nullptr;
 
     m_inspectorProxy->workerTerminated();
+
+    if (RefPtr workerGlobalScope = dynamicDowncast<WorkerGlobalScope>(m_scriptExecutionContext); workerGlobalScope && m_workerThread)
+        workerGlobalScope->thread().removeChildThread(*m_workerThread);
+
+    if (RefPtr workerThread = std::exchange(m_workerThread, nullptr))
+        workerThread->clearProxies();
+
+    m_scriptExecutionContext = nullptr;
 
     // This balances the original ref in construction.
     if (m_mayBeDestroyed)
@@ -367,35 +463,29 @@ void WorkerMessagingProxy::terminateWorkerGlobalScope()
 
     if (m_workerThread)
         m_workerThread->stop(nullptr);
+    else
+        m_scriptExecutionContext = nullptr;
 }
 
-void WorkerMessagingProxy::confirmMessageFromWorkerObject(bool hasPendingActivity)
+void WorkerMessagingProxy::setAppBadge(std::optional<uint64_t> badge)
 {
-    m_scriptExecutionContext->postTask([this, hasPendingActivity] (ScriptExecutionContext&) {
-        reportPendingActivityInternal(true, hasPendingActivity);
+    ASSERT(!isMainThread());
+
+    if (!m_scriptExecutionContext)
+        return;
+
+    postTaskToLoader([badge = WTFMove(badge), this, protectedThis = Ref { *this }] (auto& context) {
+        ASSERT(isMainThread());
+
+        if (m_scriptURL.isEmpty())
+            return;
+
+        auto* document = downcast<Document>(&context);
+        if (!document || !document->page())
+            return;
+
+        document->page()->badgeClient().setAppBadge(nullptr, SecurityOriginData::fromURL(m_scriptURL), badge);
     });
-}
-
-void WorkerMessagingProxy::reportPendingActivity(bool hasPendingActivity)
-{
-    m_scriptExecutionContext->postTask([this, hasPendingActivity] (ScriptExecutionContext&) {
-        reportPendingActivityInternal(false, hasPendingActivity);
-    });
-}
-
-void WorkerMessagingProxy::reportPendingActivityInternal(bool confirmingMessage, bool hasPendingActivity)
-{
-    if (confirmingMessage && !m_askedToTerminate) {
-        ASSERT(m_unconfirmedMessageCount);
-        --m_unconfirmedMessageCount;
-    }
-
-    m_workerThreadHadPendingActivity = hasPendingActivity;
-}
-
-bool WorkerMessagingProxy::hasPendingActivity() const
-{
-    return (m_unconfirmedMessageCount || m_workerThreadHadPendingActivity) && !m_askedToTerminate;
 }
 
 } // namespace WebCore

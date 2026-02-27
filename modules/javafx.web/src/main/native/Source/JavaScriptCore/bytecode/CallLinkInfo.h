@@ -26,7 +26,9 @@
 #pragma once
 
 #include "BaselineJITRegisters.h"
+#include "CallFrame.h"
 #include "CallFrameShuffleData.h"
+#include "CallLinkInfoBase.h"
 #include "CallMode.h"
 #include "CodeLocation.h"
 #include "CodeOrigin.h"
@@ -37,37 +39,40 @@
 #include <wtf/SentinelLinkedList.h>
 
 namespace JSC {
+namespace DFG {
+struct UnlinkedCallLinkInfo;
+}
 
 class CCallHelpers;
 class ExecutableBase;
 class FunctionCodeBlock;
 class JSFunction;
+class OptimizingCallLinkInfo;
 class PolymorphicCallStubRoutine;
 enum OpcodeID : unsigned;
 
 struct CallFrameShuffleData;
 struct UnlinkedCallLinkInfo;
+struct BaselineUnlinkedCallLinkInfo;
 
-class CallLinkInfo : public PackedRawSentinelNode<CallLinkInfo> {
+using CompileTimeCallLinkInfo = Variant<OptimizingCallLinkInfo*, BaselineUnlinkedCallLinkInfo*, DFG::UnlinkedCallLinkInfo*>;
+
+class CallLinkInfo : public CallLinkInfoBase {
 public:
     friend class LLIntOffsetsExtractor;
 
+    static constexpr uint8_t maxProfiledArgumentCountIncludingThisForVarargs = UINT8_MAX;
+
     enum class Type : uint8_t {
-        Baseline,
+        DataOnly,
         Optimizing,
     };
 
-    enum CallType : uint8_t {
-        None,
-        Call,
-        CallVarargs,
-        Construct,
-        ConstructVarargs,
-        TailCall,
-        TailCallVarargs,
-        DirectCall,
-        DirectConstruct,
-        DirectTailCall
+    enum class Mode : uint8_t {
+        Init,
+        Monomorphic,
+        Polymorphic,
+        Virtual,
     };
 
     static constexpr uintptr_t polymorphicCalleeMask = 1;
@@ -98,59 +103,9 @@ public:
         return specializationKindFor(static_cast<CallType>(m_callType));
     }
 
-    static CallMode callModeFor(CallType callType)
-    {
-        switch (callType) {
-        case Call:
-        case CallVarargs:
-        case DirectCall:
-            return CallMode::Regular;
-        case TailCall:
-        case TailCallVarargs:
-        case DirectTailCall:
-            return CallMode::Tail;
-        case Construct:
-        case ConstructVarargs:
-        case DirectConstruct:
-            return CallMode::Construct;
-        case None:
-            RELEASE_ASSERT_NOT_REACHED();
-        }
-
-        RELEASE_ASSERT_NOT_REACHED();
-    }
-
-    static bool isDirect(CallType callType)
-    {
-        switch (callType) {
-        case DirectCall:
-        case DirectTailCall:
-        case DirectConstruct:
-            return true;
-        case Call:
-        case CallVarargs:
-        case TailCall:
-        case TailCallVarargs:
-        case Construct:
-        case ConstructVarargs:
-            return false;
-        case None:
-            RELEASE_ASSERT_NOT_REACHED();
-            return false;
-        }
-
-        RELEASE_ASSERT_NOT_REACHED();
-        return false;
-    }
-
     CallMode callMode() const
     {
         return callModeFor(static_cast<CallType>(m_callType));
-    }
-
-    bool isDirect() const
-    {
-        return isDirect(static_cast<CallType>(m_callType));
     }
 
     bool isTailCall() const
@@ -168,66 +123,43 @@ public:
         return isVarargsCallType(static_cast<CallType>(m_callType));
     }
 
-    bool isLinked() const { return stub() || m_calleeOrCodeBlock; }
-    void unlink(VM&);
-
-    enum class UseDataIC : uint8_t {
-        Yes,
-        No
-    };
+    bool isLinked() const { return mode() != Mode::Init && mode() != Mode::Virtual; }
+    void unlinkOrUpgradeImpl(VM&, CodeBlock* oldCodeBlock, CodeBlock* newCodeBlock);
 
 #if ENABLE(JIT)
 protected:
-    static MacroAssembler::JumpList emitFastPathImpl(CallLinkInfo*, CCallHelpers&, GPRReg calleeGPR, GPRReg callLinkInfoGPR, UseDataIC, bool isTailCall, ScopedLambda<void()>&& prepareForTailCall) WARN_UNUSED_RETURN;
+    static void emitFastPathImpl(CallLinkInfo*, CCallHelpers&, bool isTailCall, ScopedLambda<void()>&& prepareForTailCall);
 public:
-    static MacroAssembler::JumpList emitDataICFastPath(CCallHelpers&, GPRReg calleeGPR, GPRReg callLinkInfoGPR) WARN_UNUSED_RETURN;
-    static MacroAssembler::JumpList emitTailCallDataICFastPath(CCallHelpers&, GPRReg calleeGPR, GPRReg callLinkInfoGPR, ScopedLambda<void()>&& prepareForTailCall) WARN_UNUSED_RETURN;
-    static void emitDataICSlowPath(VM&, CCallHelpers&, GPRReg callLinkInfoGPR);
+    static void emitDataICFastPath(CCallHelpers&);
+    static void emitTailCallDataICFastPath(CCallHelpers&, ScopedLambda<void()>&& prepareForTailCall);
+
+    static void emitFastPath(CCallHelpers&, CompileTimeCallLinkInfo);
+    static void emitTailCallFastPath(CCallHelpers&, CompileTimeCallLinkInfo, ScopedLambda<void()>&& prepareForTailCall);
 #endif
 
     void revertCallToStub();
 
-    bool isDataIC() const { return useDataIC() == UseDataIC::Yes; }
-    UseDataIC useDataIC() const { return static_cast<UseDataIC>(m_useDataIC); }
-
-    bool allowStubs() const { return m_allowStubs; }
-
-    void disallowStubs()
-    {
-        m_allowStubs = false;
-    }
-
-    CodeLocationLabel<JSInternalPtrTag> doneLocation();
-
-    void setMonomorphicCallee(VM&, JSCell*, JSObject* callee, CodeBlock*, MacroAssemblerCodePtr<JSEntryPtrTag>);
-    void setSlowPathCallDestination(MacroAssemblerCodePtr<JSEntryPtrTag>);
+    void setMonomorphicCallee(VM&, JSCell*, JSObject* callee, CodeBlock*, CodePtr<JSEntryPtrTag>);
     void clearCallee();
     JSObject* callee();
 
-    void setCodeBlock(VM&, JSCell*, FunctionCodeBlock*);
-    void clearCodeBlock();
-    FunctionCodeBlock* codeBlock();
-
     void setLastSeenCallee(VM&, const JSCell* owner, JSObject* callee);
-    void clearLastSeenCallee();
     JSObject* lastSeenCallee() const;
     bool haveLastSeenCallee() const;
 
     void setExecutableDuringCompilation(ExecutableBase*);
     ExecutableBase* executable();
 
-#if ENABLE(JIT)
     void setStub(Ref<PolymorphicCallStubRoutine>&&);
-#endif
     void clearStub();
+
+    void setVirtualCall(VM&);
+
+    void revertCall(VM&);
 
     PolymorphicCallStubRoutine* stub() const
     {
-#if ENABLE(JIT)
         return m_stub.get();
-#else
-        return nullptr;
-#endif
     }
 
     bool seenOnce()
@@ -280,80 +212,64 @@ public:
         return static_cast<CallType>(m_callType);
     }
 
-    static ptrdiff_t offsetOfMaxArgumentCountIncludingThis()
+    static constexpr ptrdiff_t offsetOfMaxArgumentCountIncludingThisForVarargs()
     {
-        return OBJECT_OFFSETOF(CallLinkInfo, m_maxArgumentCountIncludingThis);
+        return OBJECT_OFFSETOF(CallLinkInfo, m_maxArgumentCountIncludingThisForVarargs);
     }
 
-    uint32_t maxArgumentCountIncludingThis()
+    uint32_t maxArgumentCountIncludingThisForVarargs()
     {
-        return m_maxArgumentCountIncludingThis;
+        return m_maxArgumentCountIncludingThisForVarargs;
     }
 
-    void setMaxArgumentCountIncludingThis(unsigned);
-    void updateMaxArgumentCountIncludingThis(unsigned argumentCountIncludingThis)
+    void updateMaxArgumentCountIncludingThisForVarargs(unsigned argumentCountIncludingThisForVarargs)
     {
-        if (m_maxArgumentCountIncludingThis < argumentCountIncludingThis)
-            m_maxArgumentCountIncludingThis = argumentCountIncludingThis;
+        if (m_maxArgumentCountIncludingThisForVarargs < argumentCountIncludingThisForVarargs)
+            m_maxArgumentCountIncludingThisForVarargs = std::min<unsigned>(argumentCountIncludingThisForVarargs, maxProfiledArgumentCountIncludingThisForVarargs);
     }
 
-    static ptrdiff_t offsetOfSlowPathCount()
+    static constexpr ptrdiff_t offsetOfSlowPathCount()
     {
         return OBJECT_OFFSETOF(CallLinkInfo, m_slowPathCount);
     }
 
-    static ptrdiff_t offsetOfCallee()
+    static constexpr ptrdiff_t offsetOfCallee()
     {
-        return OBJECT_OFFSETOF(CallLinkInfo, m_calleeOrCodeBlock);
+        return OBJECT_OFFSETOF(CallLinkInfo, m_callee);
     }
 
-    static ptrdiff_t offsetOfCodeBlock()
+    static constexpr ptrdiff_t offsetOfCodeBlock()
     {
-        return OBJECT_OFFSETOF(CallLinkInfo, u) + OBJECT_OFFSETOF(UnionType, dataIC.m_codeBlock);
+        return OBJECT_OFFSETOF(CallLinkInfo, m_codeBlock);
     }
 
-    static ptrdiff_t offsetOfMonomorphicCallDestination()
+    static constexpr ptrdiff_t offsetOfMonomorphicCallDestination()
     {
-        return OBJECT_OFFSETOF(CallLinkInfo, u) + OBJECT_OFFSETOF(UnionType, dataIC.m_monomorphicCallDestination);
+        return OBJECT_OFFSETOF(CallLinkInfo, m_monomorphicCallDestination);
     }
 
-    static ptrdiff_t offsetOfSlowPathCallDestination()
+    static constexpr ptrdiff_t offsetOfStub()
     {
-        return OBJECT_OFFSETOF(CallLinkInfo, m_slowPathCallDestination);
+        return OBJECT_OFFSETOF(CallLinkInfo, m_stub);
     }
-
-#if ENABLE(JIT)
-    GPRReg calleeGPR() const;
-    GPRReg callLinkInfoGPR() const;
-#endif
 
     uint32_t slowPathCount()
     {
         return m_slowPathCount;
     }
 
-    CodeOrigin codeOrigin()
-    {
-        return m_codeOrigin;
-    }
+    CodeOrigin codeOrigin() const { return m_codeOrigin; }
 
     template<typename Functor>
     void forEachDependentCell(const Functor& functor) const
     {
         if (isLinked()) {
-            if (stub()) {
-#if ENABLE(JIT)
+            if (stub())
                 stub()->forEachDependentCell(functor);
-#else
-                RELEASE_ASSERT_NOT_REACHED();
-#endif
-            } else {
-                functor(m_calleeOrCodeBlock.get());
-                if (isDirect())
-                    functor(m_lastSeenCalleeOrExecutable.get());
+            else
+                functor(m_callee.get());
             }
-        }
-        if (!isDirect() && haveLastSeenCallee())
+        if (haveLastSeenCallee())
             functor(lastSeenCallee());
     }
 
@@ -361,185 +277,204 @@ public:
 
     Type type() const { return static_cast<Type>(m_type); }
 
+    Mode mode() const { return static_cast<Mode>(m_mode); }
+
+    JSCell* owner() const { return m_owner; }
+
+    JSCell* ownerForSlowPath(CallFrame* calleeFrame);
+
+    JSGlobalObject* globalObjectForSlowPath(JSCell* owner);
+
+    std::tuple<CodeBlock*, BytecodeIndex> retrieveCaller(JSCell* owner);
+
 protected:
-    CallLinkInfo(Type type, CodeOrigin codeOrigin, UseDataIC useDataIC)
-        : m_codeOrigin(codeOrigin)
-        , m_hasSeenShouldRepatch(false)
-        , m_hasSeenClosure(false)
-        , m_clearedByGC(false)
-        , m_clearedByVirtual(false)
-        , m_allowStubs(true)
-        , m_callType(None)
-        , m_useDataIC(static_cast<unsigned>(useDataIC))
+    CallLinkInfo(Type type, JSCell* owner, CodeOrigin codeOrigin)
+        : CallLinkInfoBase(CallSiteType::CallLinkInfo)
         , m_type(static_cast<unsigned>(type))
+        , m_owner(owner)
+        , m_codeOrigin(codeOrigin)
     {
         ASSERT(type == this->type());
-        ASSERT(useDataIC == this->useDataIC());
     }
 
-#if ENABLE(JIT)
-    void setCallLinkInfoGPR(GPRReg);
-#endif
+    void reset(VM&);
 
-    uint32_t m_maxArgumentCountIncludingThis { 0 }; // For varargs: the profiled maximum number of arguments. For direct: the number of stack slots allocated for arguments.
-    CodeLocationLabel<JSInternalPtrTag> m_doneLocation;
-    MacroAssemblerCodePtr<JSEntryPtrTag> m_slowPathCallDestination;
-    union UnionType {
-        UnionType()
-            : dataIC { nullptr, nullptr }
-        { }
-
-        struct DataIC {
-            CodeBlock* m_codeBlock; // This is weekly held. And cleared whenever m_monomorphicCallDestination is changed.
-            MacroAssemblerCodePtr<JSEntryPtrTag> m_monomorphicCallDestination;
-        } dataIC;
-
-        struct {
-            CodeLocationDataLabelPtr<JSInternalPtrTag> m_codeBlockLocation;
-            CodeLocationDataLabelPtr<JSInternalPtrTag> m_calleeLocation;
-        } codeIC;
-    } u;
-
-    WriteBarrier<JSCell> m_calleeOrCodeBlock;
-    WriteBarrier<JSCell> m_lastSeenCalleeOrExecutable;
-#if ENABLE(JIT)
-    RefPtr<PolymorphicCallStubRoutine> m_stub;
-#endif
-    CodeOrigin m_codeOrigin;
-    bool m_hasSeenShouldRepatch : 1;
-    bool m_hasSeenClosure : 1;
-    bool m_clearedByGC : 1;
-    bool m_clearedByVirtual : 1;
-    bool m_allowStubs : 1;
-    unsigned m_callType : 4; // CallType
-    unsigned m_useDataIC : 1; // UseDataIC
+    bool m_hasSeenShouldRepatch : 1 { false };
+    bool m_hasSeenClosure : 1 { false };
+    bool m_clearedByGC : 1 { false };
+    bool m_clearedByVirtual : 1 { false };
+    unsigned m_callType : 4 { CallType::None }; // CallType
     unsigned m_type : 1; // Type
-#if ENABLE(JIT)
-    GPRReg m_calleeGPR { InvalidGPRReg };
-    GPRReg m_callLinkInfoGPR { InvalidGPRReg };
-#endif
+    unsigned m_mode : 3 { static_cast<unsigned>(Mode::Init) }; // Mode
+    uint8_t m_maxArgumentCountIncludingThisForVarargs { 0 }; // For varargs: the profiled maximum number of arguments. For direct: the number of stack slots allocated for arguments.
     uint32_t m_slowPathCount { 0 };
+
+    CodeBlock* m_codeBlock { nullptr }; // This is weakly held. And cleared whenever m_monomorphicCallDestination is changed.
+    CodePtr<JSEntryPtrTag> m_monomorphicCallDestination { nullptr };
+    WriteBarrier<JSObject> m_callee;
+    WriteBarrier<JSObject> m_lastSeenCallee;
+    RefPtr<PolymorphicCallStubRoutine> m_stub;
+    JSCell* m_owner { nullptr };
+    CodeOrigin m_codeOrigin { };
 };
 
-class BaselineCallLinkInfo final : public CallLinkInfo {
+class DataOnlyCallLinkInfo final : public CallLinkInfo {
 public:
-    BaselineCallLinkInfo()
-        : CallLinkInfo(Type::Baseline, CodeOrigin { }, UseDataIC::Yes)
+    DataOnlyCallLinkInfo()
+        : CallLinkInfo(Type::DataOnly, nullptr, CodeOrigin { })
     {
     }
 
-    void initialize(VM&, CallType, BytecodeIndex);
-
-    void setCodeLocations(CodeLocationLabel<JSInternalPtrTag> doneLocation)
-    {
-        m_doneLocation = doneLocation;
-    }
-
-#if ENABLE(JIT)
-    static constexpr GPRReg calleeGPR() { return BaselineJITRegisters::Call::calleeGPR; }
-    static constexpr GPRReg callLinkInfoGPR() { return BaselineJITRegisters::Call::callLinkInfoGPR; }
-    void setCallLinkInfoGPR(GPRReg callLinkInfoGPR) { RELEASE_ASSERT(callLinkInfoGPR == BaselineJITRegisters::Call::callLinkInfoGPR); }
-#endif
+    void initialize(VM&, CodeBlock*, CallType, CodeOrigin);
 };
 
-inline CodeOrigin getCallLinkInfoCodeOrigin(CallLinkInfo& callLinkInfo)
-{
-    return callLinkInfo.codeOrigin();
-}
+struct UnlinkedCallLinkInfo { };
 
-struct UnlinkedCallLinkInfo {
+struct BaselineUnlinkedCallLinkInfo : public JSC::UnlinkedCallLinkInfo {
     BytecodeIndex bytecodeIndex; // Currently, only used by baseline, so this can trivially produce a CodeOrigin.
     CodeLocationLabel<JSInternalPtrTag> doneLocation;
+
+#if ENABLE(JIT)
+    void setUpCall(CallLinkInfo::CallType) { }
+#endif
 };
 
 #if ENABLE(JIT)
+
+class DirectCallLinkInfo final : public CallLinkInfoBase {
+    WTF_MAKE_NONCOPYABLE(DirectCallLinkInfo);
+public:
+    DirectCallLinkInfo(CodeOrigin codeOrigin, UseDataIC useDataIC, JSCell* owner, ExecutableBase* executable)
+        : CallLinkInfoBase(CallSiteType::DirectCall)
+        , m_useDataIC(useDataIC)
+        , m_codeOrigin(codeOrigin)
+        , m_owner(owner)
+        , m_executable(executable)
+    { }
+
+    ~DirectCallLinkInfo()
+    {
+        m_target = { };
+        m_codeBlock = nullptr;
+    }
+
+    void setCallType(CallType callType)
+    {
+        m_callType = callType;
+    }
+
+    CallType callType()
+    {
+        return static_cast<CallType>(m_callType);
+    }
+
+    CallMode callMode() const
+    {
+        return callModeFor(static_cast<CallType>(m_callType));
+    }
+
+    bool isTailCall() const
+    {
+        return callMode() == CallMode::Tail;
+    }
+
+    CodeSpecializationKind specializationKind() const
+    {
+        auto callType = static_cast<CallType>(m_callType);
+        return specializationFromIsConstruct(callType == DirectConstruct);
+    }
+
+    void setSlowPathStart(CodeLocationLabel<JSInternalPtrTag> slowPathStart)
+    {
+        m_slowPathStart = slowPathStart;
+    }
+
+    static constexpr ptrdiff_t offsetOfTarget() { return OBJECT_OFFSETOF(DirectCallLinkInfo, m_target); };
+    static constexpr ptrdiff_t offsetOfCodeBlock() { return OBJECT_OFFSETOF(DirectCallLinkInfo, m_codeBlock); };
+
+    JSCell* owner() const { return m_owner; }
+
+    void unlinkOrUpgradeImpl(VM&, CodeBlock* oldCodeBlock, CodeBlock* newCodeBlock);
+
+    void visitWeak(VM&);
+
+    CodeOrigin codeOrigin() const { return m_codeOrigin; }
+    bool isDataIC() const { return m_useDataIC == UseDataIC::Yes; }
+
+    MacroAssembler::JumpList emitDirectFastPath(CCallHelpers&);
+    MacroAssembler::JumpList emitDirectTailCallFastPath(CCallHelpers&, ScopedLambda<void()>&& prepareForTailCall);
+    void setCallTarget(CodeBlock*, CodeLocationLabel<JSEntryPtrTag>);
+    void setMaxArgumentCountIncludingThis(unsigned);
+    unsigned maxArgumentCountIncludingThis() const { return m_maxArgumentCountIncludingThis; }
+
+    void reset();
+
+    void validateSpeculativeRepatchOnMainThread(VM&);
+
+private:
+    CodeLocationLabel<JSInternalPtrTag> slowPathStart() const { return m_slowPathStart; }
+    CodeLocationLabel<JSInternalPtrTag> fastPathStart() const { return m_fastPathStart; }
+
+    void initialize();
+    void repatchSpeculatively();
+
+    CodeBlock* retrieveCodeBlock(FunctionExecutable*);
+    CodePtr<JSEntryPtrTag> retrieveCodePtr(const ConcurrentJSLocker&, CodeBlock*);
+
+    CallType m_callType : 4;
+    UseDataIC m_useDataIC : 1;
+    unsigned m_maxArgumentCountIncludingThis { 0 };
+    CodePtr<JSEntryPtrTag> m_target;
+    CodeBlock* m_codeBlock { nullptr }; // This is weakly held. And cleared whenever m_target is changed.
+    CodeOrigin m_codeOrigin { };
+    CodeLocationLabel<JSInternalPtrTag> m_slowPathStart;
+    CodeLocationLabel<JSInternalPtrTag> m_fastPathStart;
+    CodeLocationDataLabelPtr<JSInternalPtrTag> m_codeBlockLocation;
+    CodeLocationNearCall<JSInternalPtrTag> m_callLocation NO_UNIQUE_ADDRESS;
+    JSCell* m_owner;
+    ExecutableBase* m_executable { nullptr }; // This is weakly held. DFG / FTL CommonData already ensures this.
+};
 
 class OptimizingCallLinkInfo final : public CallLinkInfo {
 public:
     friend class CallLinkInfo;
 
-    OptimizingCallLinkInfo(CodeOrigin codeOrigin, UseDataIC useDataIC)
-        : CallLinkInfo(Type::Optimizing, codeOrigin, useDataIC)
+    OptimizingCallLinkInfo()
+        : CallLinkInfo(Type::Optimizing, nullptr, CodeOrigin { })
     {
     }
 
-    void setUpCall(CallType callType, GPRReg calleeGPR)
+    OptimizingCallLinkInfo(CodeOrigin codeOrigin, JSCell* owner)
+        : CallLinkInfo(Type::Optimizing, owner, codeOrigin)
+    {
+    }
+
+    void setUpCall(CallType callType)
     {
         m_callType = callType;
-        m_calleeGPR = calleeGPR;
     }
 
-    void setCodeLocations(
-        CodeLocationLabel<JSInternalPtrTag> slowPathStart,
-        CodeLocationLabel<JSInternalPtrTag> doneLocation)
-    {
-        if (!isDataIC())
-            m_slowPathStart = slowPathStart;
-        m_doneLocation = doneLocation;
-    }
-
-    CodeLocationLabel<JSInternalPtrTag> fastPathStart();
-    CodeLocationLabel<JSInternalPtrTag> slowPathStart();
-
-    GPRReg calleeGPR() const { return m_calleeGPR; }
-    GPRReg callLinkInfoGPR() const { return m_callLinkInfoGPR; }
-    void setCallLinkInfoGPR(GPRReg callLinkInfoGPR) { m_callLinkInfoGPR = callLinkInfoGPR; }
-
-    void emitDirectFastPath(CCallHelpers&);
-    void emitDirectTailCallFastPath(CCallHelpers&, ScopedLambda<void()>&& prepareForTailCall);
-    void initializeDirectCall();
-    void setDirectCallTarget(CodeBlock*, CodeLocationLabel<JSEntryPtrTag>);
-    void emitSlowPath(VM&, CCallHelpers&);
-
-    MacroAssembler::JumpList emitFastPath(CCallHelpers&, GPRReg calleeGPR, GPRReg callLinkInfoGPR) WARN_UNUSED_RETURN;
-    MacroAssembler::JumpList emitTailCallFastPath(CCallHelpers&, GPRReg calleeGPR, GPRReg callLinkInfoGPR, ScopedLambda<void()>&& prepareForTailCall) WARN_UNUSED_RETURN;
-
-    void setFrameShuffleData(const CallFrameShuffleData&);
-
-    const CallFrameShuffleData* frameShuffleData()
-    {
-        return m_frameShuffleData.get();
-    }
+    void initializeFromDFGUnlinkedCallLinkInfo(VM&, const DFG::UnlinkedCallLinkInfo&, CodeBlock*);
 
 private:
-    CodeLocationNearCall<JSInternalPtrTag> m_callLocation;
-    CodeLocationLabel<JSInternalPtrTag> m_slowPathStart;
-    CodeLocationLabel<JSInternalPtrTag> m_fastPathStart;
-    std::unique_ptr<CallFrameShuffleData> m_frameShuffleData;
+    void emitFastPath(CCallHelpers&);
+    void emitTailCallFastPath(CCallHelpers&, ScopedLambda<void()>&& prepareForTailCall);
+
+    CodeLocationNearCall<JSInternalPtrTag> m_callLocation NO_UNIQUE_ADDRESS;
 };
 
-inline GPRReg CallLinkInfo::calleeGPR() const
-{
-    switch (type()) {
-    case Type::Baseline:
-        return static_cast<const BaselineCallLinkInfo*>(this)->calleeGPR();
-    case Type::Optimizing:
-        return static_cast<const OptimizingCallLinkInfo*>(this)->calleeGPR();
-    }
-    return InvalidGPRReg;
-}
-
-inline GPRReg CallLinkInfo::callLinkInfoGPR() const
-{
-    switch (type()) {
-    case Type::Baseline:
-        return static_cast<const BaselineCallLinkInfo*>(this)->callLinkInfoGPR();
-    case Type::Optimizing:
-        return static_cast<const OptimizingCallLinkInfo*>(this)->callLinkInfoGPR();
-    }
-    return InvalidGPRReg;
-}
-
-inline void CallLinkInfo::setCallLinkInfoGPR(GPRReg callLinkInfoGPR)
-{
-    switch (type()) {
-    case Type::Baseline:
-        return static_cast<BaselineCallLinkInfo*>(this)->setCallLinkInfoGPR(callLinkInfoGPR);
-    case Type::Optimizing:
-        return static_cast<OptimizingCallLinkInfo*>(this)->setCallLinkInfoGPR(callLinkInfoGPR);
-    }
-}
-
 #endif
+
+inline JSCell* CallLinkInfo::ownerForSlowPath(CallFrame* calleeFrame)
+{
+    if (m_owner)
+        return m_owner;
+
+    // Right now, IC (Getter, Setter, Proxy IC etc.) / WasmToJS sets nullptr intentionally since we would like to share IC / WasmToJS thunk eventually.
+    // However, in that case, each IC's data side will have CallLinkInfo.
+    // At that time, they should have appropriate owner. So this is a hack only for now.
+    // This should always works since IC only performs regular-calls and it never does tail-calls.
+    return calleeFrame->callerFrame()->codeOwnerCell();
+}
 
 } // namespace JSC

@@ -25,10 +25,12 @@
 
 #include "config.h"
 #include "InlineIteratorLineBox.h"
+#include "InlineIteratorLineBoxInlines.h"
 
-#include "InlineIteratorBox.h"
+#include "InlineIteratorBoxInlines.h"
 #include "LayoutIntegrationLineLayout.h"
 #include "RenderBlockFlow.h"
+#include "RenderStyleInlines.h"
 #include "RenderView.h"
 
 namespace WebCore {
@@ -79,23 +81,25 @@ bool LineBoxIterator::operator==(const LineBoxIterator& other) const
 
 LineBoxIterator firstLineBoxFor(const RenderBlockFlow& flow)
 {
-#if ENABLE(LAYOUT_FORMATTING_CONTEXT)
-    if (auto* lineLayout = flow.modernLineLayout())
+    if (auto* lineLayout = flow.inlineLayout())
         return lineLayout->firstLineBox();
-#endif
 
-    return { LineBoxIteratorLegacyPath { flow.firstRootBox() } };
+    return { LineBoxIteratorLegacyPath { flow.legacyRootBox() } };
 }
 
 LineBoxIterator lastLineBoxFor(const RenderBlockFlow& flow)
 {
-#if ENABLE(LAYOUT_FORMATTING_CONTEXT)
-    if (auto* lineLayout = flow.modernLineLayout())
+    if (auto* lineLayout = flow.inlineLayout())
         return lineLayout->lastLineBox();
-#endif
 
-    return { LineBoxIteratorLegacyPath { flow.lastRootBox() } };
+    return { LineBoxIteratorLegacyPath { flow.legacyRootBox() } };
 }
+
+LineBoxIterator lineBoxFor(const LayoutIntegration::InlineContent& inlineContent, size_t lineIndex)
+{
+    return { LineBoxIteratorModernPath { inlineContent, lineIndex } };
+}
+
 
 LineBoxIterator LineBox::next() const
 {
@@ -107,14 +111,14 @@ LineBoxIterator LineBox::previous() const
     return LineBoxIterator(*this).traversePrevious();
 }
 
-LeafBoxIterator LineBox::firstLeafBox() const
+LeafBoxIterator LineBox::lineLeftmostLeafBox() const
 {
     return WTF::switchOn(m_pathVariant, [](auto& path) -> LeafBoxIterator {
         return { path.firstLeafBox() };
     });
 }
 
-LeafBoxIterator LineBox::lastLeafBox() const
+LeafBoxIterator LineBox::lineRightmostLeafBox() const
 {
     return WTF::switchOn(m_pathVariant, [](auto& path) -> LeafBoxIterator {
         return { path.lastLeafBox() };
@@ -127,28 +131,28 @@ LeafBoxIterator closestBoxForHorizontalPosition(const LineBox& lineBox, float ho
         return box && box->renderer().node() && box->renderer().node()->hasEditableStyle();
     };
 
-    auto firstBox = lineBox.firstLeafBox();
-    auto lastBox = lineBox.lastLeafBox();
+    auto firstBox = lineBox.logicalLeftmostLeafBox();
+    auto lastBox = lineBox.logicalRightmostLeafBox();
 
     if (firstBox != lastBox) {
         if (firstBox->isLineBreak())
-            firstBox = firstBox->nextOnLineIgnoringLineBreak();
+            firstBox = firstBox->nextLogicalRightwardOnLineIgnoringLineBreak();
         else if (lastBox->isLineBreak())
-            lastBox = lastBox->previousOnLineIgnoringLineBreak();
+            lastBox = lastBox->nextLogicalLeftwardOnLineIgnoringLineBreak();
     }
 
     if (firstBox == lastBox && (!editableOnly || isEditable(firstBox)))
         return firstBox;
 
-    if (firstBox && horizontalPosition <= firstBox->logicalLeft() && !firstBox->renderer().isListMarker() && (!editableOnly || isEditable(firstBox)))
+    if (firstBox && horizontalPosition <= firstBox->logicalLeft() && !firstBox->renderer().isRenderListMarker() && (!editableOnly || isEditable(firstBox)))
         return firstBox;
 
-    if (lastBox && horizontalPosition >= lastBox->logicalRight() && !lastBox->renderer().isListMarker() && (!editableOnly || isEditable(lastBox)))
+    if (lastBox && horizontalPosition >= lastBox->logicalRight() && !lastBox->renderer().isRenderListMarker() && (!editableOnly || isEditable(lastBox)))
         return lastBox;
 
     auto closestBox = lastBox;
-    for (auto box = firstBox; box; box = box.traverseNextOnLineIgnoringLineBreak()) {
-        if (!box->renderer().isListMarker() && (!editableOnly || isEditable(box))) {
+    for (auto box = firstBox; box; box = box.traverseLogicalRightwardOnLineIgnoringLineBreak()) {
+        if (!box->renderer().isRenderListMarker() && (!editableOnly || isEditable(box))) {
             if (horizontalPosition < box->logicalRight())
                 return box;
             closestBox = box;
@@ -156,6 +160,24 @@ LeafBoxIterator closestBoxForHorizontalPosition(const LineBox& lineBox, float ho
     }
 
     return closestBox;
+}
+
+RenderObject::HighlightState LineBox::ellipsisSelectionState() const
+{
+    auto lastLeafBox = this->lineRightmostLeafBox();
+    if (!lastLeafBox)
+        return RenderObject::HighlightState::None;
+
+    auto* text = dynamicDowncast<InlineIterator::TextBox>(*lastLeafBox);
+    if (!text || text->selectionState() == RenderObject::HighlightState::None)
+        return RenderObject::HighlightState::None;
+
+    auto selectionRange = text->selectableRange();
+    if (!selectionRange.truncation)
+        return RenderObject::HighlightState::None;
+
+    auto [selectionStart, selectionEnd] = formattingContextRoot().view().selection().rangeForTextBox(text->renderer(), selectionRange);
+    return selectionStart <= *selectionRange.truncation && selectionEnd >= *selectionRange.truncation ? RenderObject::HighlightState::Inside : RenderObject::HighlightState::None;
 }
 
 }

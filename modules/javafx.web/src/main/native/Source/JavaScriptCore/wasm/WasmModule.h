@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2017 Apple Inc. All rights reserved.
+ * Copyright (C) 2017-2025 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -27,8 +27,12 @@
 
 #if ENABLE(WEBASSEMBLY)
 
+#include <wtf/Compiler.h>
+
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+
 #include "WasmCalleeGroup.h"
-#include "WasmEmbedder.h"
+#include "WasmJS.h"
 #include "WasmMemory.h"
 #include "WasmOps.h"
 #include <wtf/Expected.h>
@@ -39,15 +43,18 @@
 namespace JSC {
 
 class VM;
+class JSWebAssemblyInstance;
 
 namespace Wasm {
 
 class LLIntPlan;
+class IPIntPlan;
 struct ModuleInformation;
+enum class BindingFailure;
 
 class Module : public ThreadSafeRefCounted<Module> {
 public:
-    using ValidationResult = Expected<RefPtr<Module>, String>;
+    using ValidationResult = Expected<Ref<Module>, String>;
     typedef void CallbackType(ValidationResult&&);
     using AsyncValidationCallback = RefPtr<SharedTask<CallbackType>>;
 
@@ -58,8 +65,12 @@ public:
     {
         return adoptRef(*new Module(plan));
     }
+    static Ref<Module> create(IPIntPlan& plan)
+    {
+        return adoptRef(*new Module(plan));
+    }
 
-    Wasm::TypeIndex typeIndexFromFunctionIndexSpace(unsigned functionIndexSpace) const;
+    Wasm::TypeIndex typeIndexFromFunctionIndexSpace(FunctionSpaceIndex functionIndexSpace) const;
     const Wasm::ModuleInformation& moduleInformation() const { return m_moduleInformation.get(); }
 
     Ref<CalleeGroup> compileSync(VM&, MemoryMode);
@@ -71,17 +82,23 @@ public:
 
     void copyInitialCalleeGroupToAllMemoryModes(MemoryMode);
 
+    CodePtr<WasmEntryPtrTag> importFunctionStub(FunctionSpaceIndex importFunctionNum) { return m_wasmToJSExitStubs[importFunctionNum].code(); }
+
 private:
     Ref<CalleeGroup> getOrCreateCalleeGroup(VM&, MemoryMode);
 
     Module(LLIntPlan&);
-    Ref<ModuleInformation> m_moduleInformation;
-    RefPtr<CalleeGroup> m_calleeGroups[Wasm::NumberOfMemoryModes];
-    Ref<LLIntCallees> m_llintCallees;
-    MacroAssemblerCodeRef<JITCompilationPtrTag> m_llintEntryThunks;
+    Module(IPIntPlan&);
+    const Ref<ModuleInformation> m_moduleInformation;
+    RefPtr<CalleeGroup> m_calleeGroups[numberOfMemoryModes];
+    const Ref<LLIntCallees> m_llintCallees;
+    const Ref<IPIntCallees> m_ipintCallees;
+    FixedVector<MacroAssemblerCodeRef<WasmEntryPtrTag>> m_wasmToJSExitStubs;
     Lock m_lock;
 };
 
 } } // namespace JSC::Wasm
+
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 
 #endif // ENABLE(WEBASSEMBLY)

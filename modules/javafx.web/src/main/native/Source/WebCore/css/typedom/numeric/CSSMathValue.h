@@ -25,8 +25,6 @@
 
 #pragma once
 
-#if ENABLE(CSS_TYPED_OM)
-
 #include "CSSMathOperator.h"
 #include "CSSNumericArray.h"
 #include "CSSNumericValue.h"
@@ -37,12 +35,19 @@ namespace WebCore {
 class CSSMathValue : public CSSNumericValue {
 public:
     CSSMathValue(CSSNumericType type)
-        : CSSNumericValue(WTFMove(type)) { }
+        : CSSNumericValue(WTFMove(type))
+    {
+    }
+
     virtual CSSMathOperator getOperator() const = 0;
 
-    template <typename T>
-    bool equalsImpl(const CSSNumericValue& other) const
-    {
+    template<typename T> bool equalsImpl(const CSSNumericValue&) const;
+
+    RefPtr<CSSValue> toCSSValue() const final;
+};
+
+template<typename T> bool CSSMathValue::equalsImpl(const CSSNumericValue& other) const
+{
         // https://drafts.css-houdini.org/css-typed-om/#equal-numeric-value
         auto* otherT = dynamicDowncast<T>(other);
         if (!otherT)
@@ -61,10 +66,10 @@ public:
         }
 
         return true;
-
-    }
-};
+}
 
 } // namespace WebCore
 
-#endif
+SPECIALIZE_TYPE_TRAITS_BEGIN(WebCore::CSSMathValue)
+static bool isType(const WebCore::CSSStyleValue& styleValue) { return WebCore::isCSSMathValue(styleValue.getType()); }
+SPECIALIZE_TYPE_TRAITS_END()

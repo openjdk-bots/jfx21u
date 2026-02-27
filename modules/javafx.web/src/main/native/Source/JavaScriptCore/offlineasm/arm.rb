@@ -62,7 +62,7 @@ require "risc"
 # d11 => csfr3
 # d12 => csfr4
 # d13 => csfr5
-# d14 => csfr6
+# d14 => scratch
 # d15 => scratch
 
 class Node
@@ -176,8 +176,6 @@ class FPRegisterID
             "d12"
         when "csfr5"
             "d13"
-        when "csfr6"
-            "d14"
         else
             raise "Bad register #{name} for ARM at #{codeOriginString}"
         end
@@ -335,6 +333,7 @@ class Sequence
 
     def getModifiedListARMCommon
         result = @list
+        result = riscDropTags(result)
         result = riscLowerSimpleBranchOps(result)
         result = riscLowerHardBranchOps(result)
         result = riscLowerShiftOps(result)
@@ -577,6 +576,14 @@ class Instruction
             $asm.puts "ldrsh.w #{armFlippedOperands(operands)}"
         when "storeh"
             $asm.puts "strh #{armOperands(operands)}"
+        when "transferi", "transferp"
+            tmp = ARM_EXTRA_GPRS[-1]
+            $asm.puts "ldr #{tmp.armOperand}, #{operands[0].armOperand}"
+            $asm.puts "str #{tmp.armOperand}, #{operands[1].armOperand}"
+        when "transferq"
+            tmp1, tmp2 = ARM_EXTRA_GPRS[-2..-1]
+            $asm.puts "ldp #{tmp1.armOperand}, #{tmp2.armOperand}, #{operands[0].armOperand}"
+            $asm.puts "stp #{tmp1.armOperand}, #{tmp2.armOperand}, #{operands[1].armOperand}"
         when "loadlinkb"
             $asm.puts "ldrexb #{armFlippedOperands(operands)}"
         when "loadlinkh"
@@ -689,7 +696,7 @@ class Instruction
         when "bdneq"
             $asm.puts "vcmpe.f64 #{armOperands(operands[0..1])}"
             $asm.puts "vmrs apsr_nzcv, fpscr"
-            isUnordered = LocalLabel.unique("bdneq")
+            isUnordered = LocalLabel.unique(codeOrigin, "bdneq")
             $asm.puts "bvs #{LocalLabelReference.new(codeOrigin, isUnordered).asmLabel}"
             $asm.puts "bne #{operands[2].asmLabel}"
             isUnordered.lower("ARM")
@@ -832,7 +839,7 @@ class Instruction
                 $asm.puts "blx #{operands[0].armOperand}"
             end
         when "break"
-            $asm.puts "bkpt #0"
+            $asm.puts "udf #0"
         when "ret"
             $asm.puts "bx lr"
         when "cieq", "cpeq", "cbeq"
@@ -940,12 +947,15 @@ class Instruction
             $asm.puts "dmb sy"
         when "fence"
             $asm.puts "dmb ish"
+        when "writefence"
+            $asm.puts "dmb ishst"
         when "clrbp"
             $asm.puts "bic #{operands[2].armOperand}, #{operands[0].armOperand}, #{operands[1].armOperand}"
         when "globaladdr"
             labelRef = operands[0]
             dest = operands[1]
             temp = operands[2]
+            raise "Destination interferes with scratch in #{self.inspect} at #{codeOriginString}" unless dest.armOperand != temp.armOperand
 
             uid = $asm.newUID
 
@@ -983,7 +993,7 @@ class Instruction
                 $asm.puts ".indirect_symbol #{operands[0].asmLabel}"
                 $asm.puts ".long 0"
                 
-                $asm.puts ".text"
+                $asm.puts "OFFLINE_ASM_TEXT_SECTION"
                 $asm.puts ".align 4"
 
                 $asm.putStr("#elif OS(LINUX)")

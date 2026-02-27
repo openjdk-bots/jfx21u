@@ -27,8 +27,11 @@
 #include "FilterResults.h"
 
 #include "ImageBuffer.h"
+#include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
+
+WTF_MAKE_TZONE_ALLOCATED_IMPL(FilterResults);
 
 FilterResults::FilterResults(std::unique_ptr<ImageBufferAllocator>&& allocator)
     : m_allocator(allocator ? WTFMove(allocator) : makeUnique<ImageBufferAllocator>())
@@ -40,8 +43,33 @@ FilterImage* FilterResults::effectResult(FilterEffect& effect) const
     return m_results.get(effect);
 }
 
-void FilterResults::setEffectResult(FilterEffect& effect, const FilterImageVector& inputs, Ref<FilterImage>&& result)
+size_t FilterResults::memoryCost() const
 {
+    CheckedSize memoryCost;
+
+    for (auto& result : m_results.values())
+        memoryCost += result->memoryCost();
+
+    return memoryCost;
+}
+
+bool FilterResults::canCacheResult(const FilterImage& result) const
+{
+    static constexpr size_t maxAllowedMemoryCost = 100 * MB;
+    CheckedSize totalMemoryCost = memoryCost();
+
+    totalMemoryCost += result.memoryCost();
+    if (totalMemoryCost.hasOverflowed())
+        return false;
+
+    return totalMemoryCost <= maxAllowedMemoryCost;
+}
+
+void FilterResults::setEffectResult(FilterEffect& effect, std::span<const Ref<FilterImage>> inputs, Ref<FilterImage>&& result)
+{
+    if (!canCacheResult(result))
+        return;
+
     m_results.set({ effect }, WTFMove(result));
 
     for (auto& input : inputs)

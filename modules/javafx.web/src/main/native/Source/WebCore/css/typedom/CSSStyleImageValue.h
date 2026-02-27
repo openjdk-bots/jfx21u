@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2018 Apple Inc. All rights reserved.
+ * Copyright (C) 2018-2025 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -25,23 +25,21 @@
 
 #pragma once
 
-#if ENABLE(CSS_TYPED_OM)
-
 #include "CSSImageValue.h"
 #include "CSSStyleValue.h"
 #include <wtf/RefCounted.h>
 #include <wtf/WeakPtr.h>
-#include <wtf/text/StringConcatenateNumbers.h>
 #include <wtf/text/WTFString.h>
 
 namespace WebCore {
 
 class Document;
+class WeakPtrImplWithEventTargetData;
 
 class CSSStyleImageValue final : public CSSStyleValue {
-    WTF_MAKE_ISO_ALLOCATED(CSSStyleImageValue);
+    WTF_MAKE_TZONE_OR_ISO_ALLOCATED(CSSStyleImageValue);
 public:
-    static Ref<CSSStyleImageValue> create(Ref<CSSImageValue>&& cssValue, Document* document)
+    static Ref<CSSStyleImageValue> create(Ref<CSSImageValue>&& cssValue, Document& document)
     {
         return adoptRef(*new CSSStyleImageValue(WTFMove(cssValue), document));
     }
@@ -49,15 +47,18 @@ public:
     void serialize(StringBuilder&, OptionSet<SerializationArguments>) const final;
 
     CachedImage* image() { return m_cssValue->cachedImage(); }
+    bool isLoadedFromOpaqueSource() const { return m_cssValue->isLoadedFromOpaqueSource(); }
     Document* document() const;
 
     CSSStyleValueType getType() const final { return CSSStyleValueType::CSSStyleImageValue; }
 
-private:
-    CSSStyleImageValue(Ref<CSSImageValue>&&, Document*);
+    RefPtr<CSSValue> toCSSValue() const final;
 
-    Ref<CSSImageValue> m_cssValue;
-    WeakPtr<Document> m_document;
+private:
+    CSSStyleImageValue(Ref<CSSImageValue>&&, Document&);
+
+    const Ref<CSSImageValue> m_cssValue;
+    WeakPtr<Document, WeakPtrImplWithEventTargetData> m_document;
 };
 
 } // namespace WebCore
@@ -65,5 +66,3 @@ private:
 SPECIALIZE_TYPE_TRAITS_BEGIN(WebCore::CSSStyleImageValue)
     static bool isType(const WebCore::CSSStyleValue& styleValue) { return styleValue.getType() == WebCore::CSSStyleValueType::CSSStyleImageValue; }
 SPECIALIZE_TYPE_TRAITS_END()
-
-#endif

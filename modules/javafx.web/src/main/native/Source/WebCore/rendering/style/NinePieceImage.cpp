@@ -26,8 +26,9 @@
 
 #include "GraphicsContext.h"
 #include "ImageQualityController.h"
+#include "LayoutRect.h"
 #include "LengthFunctions.h"
-#include "RenderStyle.h"
+#include "RenderStyleInlines.h"
 #include <wtf/NeverDestroyed.h>
 #include <wtf/PointerComparison.h>
 #include <wtf/text/TextStream.h>
@@ -45,7 +46,7 @@ inline DataRef<NinePieceImage::Data>& NinePieceImage::defaultMaskData()
     static NeverDestroyed<DataRef<Data>> maskData { Data::create() };
     auto& data = maskData.get().access();
     data.imageSlices = LengthBox(0);
-    data.fill = true;
+    data.fill = false;
     data.borderSlices = LengthBox();
     return maskData.get();
 }
@@ -198,14 +199,14 @@ Vector<FloatSize> NinePieceImage::computeTileScales(const Vector<FloatRect>& des
     return scales;
 }
 
-void NinePieceImage::paint(GraphicsContext& graphicsContext, RenderElement* renderer, const RenderStyle& style, const LayoutRect& destination, const LayoutSize& source, float deviceScaleFactor, CompositeOperator op) const
+void NinePieceImage::paint(GraphicsContext& graphicsContext, const RenderElement* renderer, const RenderStyle& style, const LayoutRect& destination, const LayoutSize& source, float deviceScaleFactor, CompositeOperator op) const
 {
     StyleImage* styleImage = image();
     ASSERT(styleImage);
-    ASSERT(styleImage->isLoaded());
+    ASSERT(styleImage->isLoaded(renderer));
 
     LayoutBoxExtent sourceSlices = computeSlices(source, imageSlices(), styleImage->imageScaleFactor());
-    LayoutBoxExtent destinationSlices = computeSlices(destination.size(), borderSlices(), style.borderWidth(), sourceSlices);
+    LayoutBoxExtent destinationSlices = computeSlices(destination.size(), borderSlices(), Style::evaluate(style.borderWidth()), sourceSlices);
 
     scaleSlicesIfNeeded(destination.size(), destinationSlices, deviceScaleFactor);
 
@@ -223,13 +224,13 @@ void NinePieceImage::paint(GraphicsContext& graphicsContext, RenderElement* rend
             continue;
 
         if (isCornerPiece(piece)) {
-            graphicsContext.drawImage(*image, destinationRects[piece], sourceRects[piece], { op, ImageOrientation::FromImage });
+            graphicsContext.drawImage(*image, destinationRects[piece], sourceRects[piece], { op, ImageOrientation::Orientation::FromImage });
             continue;
         }
 
         Image::TileRule hRule = isHorizontalPiece(piece) ? static_cast<Image::TileRule>(horizontalRule()) : Image::StretchTile;
         Image::TileRule vRule = isVerticalPiece(piece) ? static_cast<Image::TileRule>(verticalRule()) : Image::StretchTile;
-        graphicsContext.drawTiledImage(*image, destinationRects[piece], sourceRects[piece], tileScales[piece], hRule, vRule, { op, ImageOrientation::FromImage });
+        graphicsContext.drawTiledImage(*image, destinationRects[piece], sourceRects[piece], tileScales[piece], hRule, vRule, { op, ImageOrientation::Orientation::FromImage });
     }
 }
 
@@ -289,17 +290,17 @@ bool NinePieceImage::Data::operator==(const Data& other) const
 
 TextStream& operator<<(TextStream& ts, const NinePieceImage& image)
 {
-    ts << "style-image " << image.image() << " slices " << image.imageSlices();
+    ts << "style-image "_s << image.image() << " slices "_s << image.imageSlices();
     return ts;
 }
 
 TextStream& operator<<(TextStream& ts, NinePieceImageRule rule)
 {
     switch (rule) {
-    case NinePieceImageRule::Stretch: ts << "stretch"; break;
-    case NinePieceImageRule::Round: ts << "round"; break;
-    case NinePieceImageRule::Space: ts << "space"; break;
-    case NinePieceImageRule::Repeat: ts << "repeat"; break;
+    case NinePieceImageRule::Stretch: ts << "stretch"_s; break;
+    case NinePieceImageRule::Round: ts << "round"_s; break;
+    case NinePieceImageRule::Space: ts << "space"_s; break;
+    case NinePieceImageRule::Repeat: ts << "repeat"_s; break;
     }
     return ts;
 }

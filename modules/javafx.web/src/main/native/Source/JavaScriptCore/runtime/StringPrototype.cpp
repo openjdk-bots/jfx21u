@@ -1,6 +1,6 @@
 /*
  *  Copyright (C) 1999-2001 Harri Porten (porten@kde.org)
- *  Copyright (C) 2004-2021 Apple Inc. All rights reserved.
+ *  Copyright (C) 2004-2024 Apple Inc. All rights reserved.
  *  Copyright (C) 2009 Torch Mobile, Inc.
  *  Copyright (C) 2015 Jordan Harband (ljharb@gmail.com)
  *
@@ -31,7 +31,6 @@
 #include "InterpreterInlines.h"
 #include "IntlCollator.h"
 #include "IntlObjectInlines.h"
-#include "JITCodeInlines.h"
 #include "JSArray.h"
 #include "JSCInlines.h"
 #include "JSStringIterator.h"
@@ -40,7 +39,9 @@
 #include "RegExpConstructor.h"
 #include "RegExpGlobalDataInlines.h"
 #include "StringPrototypeInlines.h"
+#include "StringSplitCacheInlines.h"
 #include "SuperSampler.h"
+#include "VMEntryScopeInlines.h"
 #include <algorithm>
 #include <unicode/unorm2.h>
 #include <unicode/ustring.h>
@@ -48,6 +49,8 @@
 #include <wtf/text/StringBuilder.h>
 #include <wtf/text/StringView.h>
 #include <wtf/unicode/icu/ICUHelpers.h>
+
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 namespace JSC {
 
@@ -64,7 +67,6 @@ static JSC_DECLARE_HOST_FUNCTION(stringProtoFuncReplaceUsingStringSearch);
 static JSC_DECLARE_HOST_FUNCTION(stringProtoFuncReplaceAllUsingStringSearch);
 static JSC_DECLARE_HOST_FUNCTION(stringProtoFuncSlice);
 static JSC_DECLARE_HOST_FUNCTION(stringProtoFuncSubstr);
-static JSC_DECLARE_HOST_FUNCTION(stringProtoFuncSubstring);
 static JSC_DECLARE_HOST_FUNCTION(stringProtoFuncToLowerCase);
 static JSC_DECLARE_HOST_FUNCTION(stringProtoFuncToUpperCase);
 static JSC_DECLARE_HOST_FUNCTION(stringProtoFuncLocaleCompare);
@@ -78,6 +80,9 @@ static JSC_DECLARE_HOST_FUNCTION(stringProtoFuncEndsWith);
 static JSC_DECLARE_HOST_FUNCTION(stringProtoFuncIncludes);
 static JSC_DECLARE_HOST_FUNCTION(stringProtoFuncNormalize);
 static JSC_DECLARE_HOST_FUNCTION(stringProtoFuncIterator);
+static JSC_DECLARE_HOST_FUNCTION(stringProtoFuncIsWellFormed);
+static JSC_DECLARE_HOST_FUNCTION(stringProtoFuncToWellFormed);
+static JSC_DECLARE_HOST_FUNCTION(stringProtoFuncAt);
 
 }
 
@@ -131,17 +136,18 @@ void StringPrototype::finishCreation(VM& vm, JSGlobalObject* globalObject)
     JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("charAt"_s, stringProtoFuncCharAt, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, CharAtIntrinsic);
     JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("charCodeAt"_s, stringProtoFuncCharCodeAt, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, CharCodeAtIntrinsic);
     JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("codePointAt"_s, stringProtoFuncCodePointAt, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, StringPrototypeCodePointAtIntrinsic);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("indexOf"_s, stringProtoFuncIndexOf, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().indexOfPublicName(), stringProtoFuncIndexOf, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, StringPrototypeIndexOfIntrinsic);
     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("lastIndexOf"_s, stringProtoFuncLastIndexOf, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
     JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().replaceUsingRegExpPrivateName(), stringProtoFuncReplaceUsingRegExp, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public, StringPrototypeReplaceRegExpIntrinsic);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().replaceUsingStringSearchPrivateName(), stringProtoFuncReplaceUsingStringSearch, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public);
+    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().replaceUsingStringSearchPrivateName(), stringProtoFuncReplaceUsingStringSearch, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public, StringPrototypeReplaceStringIntrinsic);
     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().replaceAllUsingStringSearchPrivateName(), stringProtoFuncReplaceAllUsingStringSearch, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public);
     JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("slice"_s, stringProtoFuncSlice, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public, StringPrototypeSliceIntrinsic);
     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("substr"_s, stringProtoFuncSubstr, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("substring"_s, stringProtoFuncSubstring, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public);
+    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("at"_s, stringProtoFuncAt, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, StringPrototypeAtIntrinsic);
+    putDirectWithoutTransition(vm, Identifier::fromString(vm, "substring"_s), globalObject->stringProtoSubstringFunction(), static_cast<unsigned>(PropertyAttribute::DontEnum));
     JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("toLowerCase"_s, stringProtoFuncToLowerCase, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public, StringPrototypeToLowerCaseIntrinsic);
     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("toUpperCase"_s, stringProtoFuncToUpperCase, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("localeCompare"_s, stringProtoFuncLocaleCompare, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("localeCompare"_s, stringProtoFuncLocaleCompare, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, StringPrototypeLocaleCompareIntrinsic);
     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("toLocaleLowerCase"_s, stringProtoFuncToLocaleLowerCase, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public);
     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("toLocaleUpperCase"_s, stringProtoFuncToLocaleUpperCase, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public);
     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("trim"_s, stringProtoFuncTrim, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public);
@@ -150,9 +156,6 @@ void StringPrototype::finishCreation(VM& vm, JSGlobalObject* globalObject)
     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("includes"_s, stringProtoFuncIncludes, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("normalize"_s, stringProtoFuncNormalize, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public);
     JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().charCodeAtPrivateName(), stringProtoFuncCharCodeAt, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, CharCodeAtIntrinsic);
-
-    if (Options::useAtMethod())
-        JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().atPublicName(), stringPrototypeAtCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
 
     JSFunction* trimStartFunction = JSFunction::create(vm, globalObject, 0, "trimStart"_s, stringProtoFuncTrimStart, ImplementationVisibility::Public);
     JSFunction* trimEndFunction = JSFunction::create(vm, globalObject, 0, "trimEnd"_s, stringProtoFuncTrimEnd, ImplementationVisibility::Public);
@@ -166,6 +169,8 @@ void StringPrototype::finishCreation(VM& vm, JSGlobalObject* globalObject)
 
     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().substrPrivateName(), stringProtoFuncSubstr, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public);
     JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().endsWithPrivateName(), stringProtoFuncEndsWith, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public);
+    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->isWellFormed, stringProtoFuncIsWellFormed, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public);
+    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->toWellFormed, stringProtoFuncToWellFormed, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public);
 
     // The constructor will be added later, after StringConstructor has been built
 }
@@ -179,7 +184,7 @@ StringPrototype* StringPrototype::create(VM& vm, JSGlobalObject* globalObject, S
 
 // ------------------------------ Functions --------------------------
 
-static NEVER_INLINE void substituteBackreferencesSlow(StringBuilder& result, StringView replacement, StringView source, const int* ovector, RegExp* reg, size_t i)
+NEVER_INLINE void substituteBackreferencesSlow(StringBuilder& result, StringView replacement, StringView source, const int* ovector, RegExp* reg, size_t i)
 {
     bool hasNamedCaptures = reg && reg->hasNamedCaptures();
     int offset = 0;
@@ -187,7 +192,7 @@ static NEVER_INLINE void substituteBackreferencesSlow(StringBuilder& result, Str
         if (i + 1 == replacement.length())
             break;
 
-        UChar ref = replacement[i + 1];
+        char16_t ref = replacement[i + 1];
         if (ref == '$') {
             // "$$" -> "$"
             ++i;
@@ -218,7 +223,7 @@ static NEVER_INLINE void substituteBackreferencesSlow(StringBuilder& result, Str
                 continue;
 
             unsigned nameLength = closingBracket - i - 2;
-            unsigned backrefIndex = reg->subpatternForName(replacement.substring(i + 2, nameLength));
+            unsigned backrefIndex = reg->subpatternIdForGroupName(replacement.substring(i + 2, nameLength), ovector);
 
             if (!backrefIndex || backrefIndex > reg->numSubpatterns()) {
                 backrefStart = 0;
@@ -265,7 +270,7 @@ static NEVER_INLINE void substituteBackreferencesSlow(StringBuilder& result, Str
 inline void substituteBackreferencesInline(StringBuilder& result, const String& replacement, StringView source, const int* ovector, RegExp* reg)
 {
     size_t i = replacement.find('$');
-    if (UNLIKELY(i != notFound))
+    if (i != notFound) [[unlikely]]
         return substituteBackreferencesSlow(result, replacement, source, ovector, reg, i);
 
     result.append(replacement);
@@ -273,579 +278,7 @@ inline void substituteBackreferencesInline(StringBuilder& result, const String& 
 
 void substituteBackreferences(StringBuilder& result, const String& replacement, StringView source, const int* ovector, RegExp* reg)
 {
-    substituteBackreferencesInline(result, replacement, source, ovector, reg);
-}
-
-struct StringRange {
-    StringRange(int pos, int len)
-        : position(pos)
-        , length(len)
-    {
-    }
-
-    StringRange()
-    {
-    }
-
-    int position;
-    int length;
-};
-
-static ALWAYS_INLINE JSString* jsSpliceSubstrings(JSGlobalObject* globalObject, JSString* sourceVal, const String& source, const StringRange* substringRanges, int rangeCount)
-{
-    VM& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-
-    if (rangeCount == 1) {
-        int sourceSize = source.length();
-        int position = substringRanges[0].position;
-        int length = substringRanges[0].length;
-        if (position <= 0 && length >= sourceSize)
-            return sourceVal;
-        // We could call String::substringSharingImpl(), but this would result in redundant checks.
-        RELEASE_AND_RETURN(scope, jsString(vm, StringImpl::createSubstringSharingImpl(*source.impl(), std::max(0, position), std::min(sourceSize, length))));
-    }
-
-    // We know that the sum of substringRanges lengths cannot exceed length of
-    // source because the substringRanges were computed from the source string
-    // in removeUsingRegExpSearch(). Hence, totalLength cannot exceed
-    // String::MaxLength, and therefore, cannot overflow.
-    Checked<int, AssertNoOverflow> totalLength = 0;
-    for (int i = 0; i < rangeCount; i++)
-        totalLength += substringRanges[i].length;
-    ASSERT(totalLength <= static_cast<int>(String::MaxLength));
-
-    if (!totalLength)
-        return jsEmptyString(vm);
-
-    if (source.is8Bit()) {
-        LChar* buffer;
-        const LChar* sourceData = source.characters8();
-        auto impl = StringImpl::tryCreateUninitialized(totalLength, buffer);
-        if (!impl) {
-            throwOutOfMemoryError(globalObject, scope);
-            return nullptr;
-        }
-
-        Checked<int, AssertNoOverflow> bufferPos = 0;
-        for (int i = 0; i < rangeCount; i++) {
-            if (int srcLen = substringRanges[i].length) {
-                StringImpl::copyCharacters(buffer + bufferPos.value(), sourceData + substringRanges[i].position, srcLen);
-                bufferPos += srcLen;
-            }
-        }
-
-        RELEASE_AND_RETURN(scope, jsString(vm, impl.releaseNonNull()));
-    }
-
-    UChar* buffer;
-    const UChar* sourceData = source.characters16();
-
-    auto impl = StringImpl::tryCreateUninitialized(totalLength, buffer);
-    if (!impl) {
-        throwOutOfMemoryError(globalObject, scope);
-        return nullptr;
-    }
-
-    Checked<int, AssertNoOverflow> bufferPos = 0;
-    for (int i = 0; i < rangeCount; i++) {
-        if (int srcLen = substringRanges[i].length) {
-            StringImpl::copyCharacters(buffer + bufferPos.value(), sourceData + substringRanges[i].position, srcLen);
-            bufferPos += srcLen;
-        }
-    }
-
-    RELEASE_AND_RETURN(scope, jsString(vm, impl.releaseNonNull()));
-}
-
-static ALWAYS_INLINE JSString* jsSpliceSubstringsWithSeparators(JSGlobalObject* globalObject, JSString* sourceVal, const String& source, const StringRange* substringRanges, int rangeCount, const String* separators, int separatorCount)
-{
-    VM& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-
-    if (rangeCount == 1 && separatorCount == 0) {
-        int sourceSize = source.length();
-        int position = substringRanges[0].position;
-        int length = substringRanges[0].length;
-        if (position <= 0 && length >= sourceSize)
-            return sourceVal;
-        // We could call String::substringSharingImpl(), but this would result in redundant checks.
-        RELEASE_AND_RETURN(scope, jsString(vm, StringImpl::createSubstringSharingImpl(*source.impl(), std::max(0, position), std::min(sourceSize, length))));
-    }
-
-    if (rangeCount == 2 && separatorCount == 1) {
-        String leftPart(StringImpl::createSubstringSharingImpl(*source.impl(), substringRanges[0].position, substringRanges[0].length));
-        String rightPart(StringImpl::createSubstringSharingImpl(*source.impl(), substringRanges[1].position, substringRanges[1].length));
-        RELEASE_AND_RETURN(scope, jsString(globalObject, leftPart, separators[0], rightPart));
-    }
-
-    CheckedInt32 totalLength = 0;
-    bool allSeparators8Bit = true;
-    for (int i = 0; i < rangeCount; i++)
-        totalLength += substringRanges[i].length;
-    for (int i = 0; i < separatorCount; i++) {
-        totalLength += separators[i].length();
-        if (separators[i].length() && !separators[i].is8Bit())
-            allSeparators8Bit = false;
-    }
-    if (totalLength.hasOverflowed()) {
-        throwOutOfMemoryError(globalObject, scope);
-        return nullptr;
-    }
-
-    if (!totalLength)
-        return jsEmptyString(vm);
-
-    if (source.is8Bit() && allSeparators8Bit) {
-        LChar* buffer;
-        const LChar* sourceData = source.characters8();
-
-        auto impl = StringImpl::tryCreateUninitialized(totalLength, buffer);
-        if (!impl) {
-            throwOutOfMemoryError(globalObject, scope);
-            return nullptr;
-        }
-
-        int maxCount = std::max(rangeCount, separatorCount);
-        Checked<int, AssertNoOverflow> bufferPos = 0;
-        for (int i = 0; i < maxCount; i++) {
-            if (i < rangeCount) {
-                if (int srcLen = substringRanges[i].length) {
-                    StringImpl::copyCharacters(buffer + bufferPos.value(), sourceData + substringRanges[i].position, srcLen);
-                    bufferPos += srcLen;
-                }
-            }
-            if (i < separatorCount) {
-                if (int sepLen = separators[i].length()) {
-                    StringImpl::copyCharacters(buffer + bufferPos.value(), separators[i].characters8(), sepLen);
-                    bufferPos += sepLen;
-                }
-            }
-        }
-
-        RELEASE_AND_RETURN(scope, jsString(vm, impl.releaseNonNull()));
-    }
-
-    UChar* buffer;
-    auto impl = StringImpl::tryCreateUninitialized(totalLength, buffer);
-    if (!impl) {
-        throwOutOfMemoryError(globalObject, scope);
-        return nullptr;
-    }
-
-    int maxCount = std::max(rangeCount, separatorCount);
-    Checked<int, AssertNoOverflow> bufferPos = 0;
-    for (int i = 0; i < maxCount; i++) {
-        if (i < rangeCount) {
-            if (int srcLen = substringRanges[i].length) {
-                if (source.is8Bit())
-                    StringImpl::copyCharacters(buffer + bufferPos.value(), source.characters8() + substringRanges[i].position, srcLen);
-                else
-                    StringImpl::copyCharacters(buffer + bufferPos.value(), source.characters16() + substringRanges[i].position, srcLen);
-                bufferPos += srcLen;
-            }
-        }
-        if (i < separatorCount) {
-            if (int sepLen = separators[i].length()) {
-                if (separators[i].is8Bit())
-                    StringImpl::copyCharacters(buffer + bufferPos.value(), separators[i].characters8(), sepLen);
-                else
-                    StringImpl::copyCharacters(buffer + bufferPos.value(), separators[i].characters16(), sepLen);
-                bufferPos += sepLen;
-            }
-        }
-    }
-
-    RELEASE_AND_RETURN(scope, jsString(vm, impl.releaseNonNull()));
-}
-
-#define OUT_OF_MEMORY(exec__, scope__) \
-    do { \
-        throwOutOfMemoryError(exec__, scope__); \
-        return nullptr; \
-    } while (false)
-
-static ALWAYS_INLINE JSString* removeUsingRegExpSearch(VM& vm, JSGlobalObject* globalObject, JSString* string, const String& source, RegExp* regExp)
-{
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    SuperSamplerScope superSamplerScope(false);
-
-    size_t lastIndex = 0;
-    unsigned startPosition = 0;
-
-    Vector<StringRange, 16> sourceRanges;
-    unsigned sourceLen = source.length();
-
-    while (true) {
-        MatchResult result = globalObject->regExpGlobalData().performMatch(globalObject, regExp, string, source, startPosition);
-        RETURN_IF_EXCEPTION(scope, nullptr);
-        if (!result)
-            break;
-
-        if (lastIndex < result.start) {
-            if (UNLIKELY(!sourceRanges.tryConstructAndAppend(lastIndex, result.start - lastIndex)))
-                OUT_OF_MEMORY(globalObject, scope);
-        }
-        lastIndex = result.end;
-        startPosition = lastIndex;
-
-        // special case of empty match
-        if (result.empty()) {
-            startPosition++;
-            if (startPosition > sourceLen)
-                break;
-        }
-    }
-
-    if (!lastIndex)
-        return string;
-
-    if (static_cast<unsigned>(lastIndex) < sourceLen) {
-        if (UNLIKELY(!sourceRanges.tryConstructAndAppend(lastIndex, sourceLen - lastIndex)))
-            OUT_OF_MEMORY(globalObject, scope);
-    }
-    RELEASE_AND_RETURN(scope, jsSpliceSubstrings(globalObject, string, source, sourceRanges.data(), sourceRanges.size()));
-}
-
-static ALWAYS_INLINE JSString* replaceUsingRegExpSearch(
-    VM& vm, JSGlobalObject* globalObject, CallFrame* callFrame, JSString* string, JSValue searchValue, const CallData& callData,
-    String& replacementString, JSValue replaceValue)
-{
-    auto scope = DECLARE_THROW_SCOPE(vm);
-
-    String source = string->value(globalObject);
-    RETURN_IF_EXCEPTION(scope, nullptr);
-    unsigned sourceLen = source.length();
-    RETURN_IF_EXCEPTION(scope, nullptr);
-    RegExpObject* regExpObject = jsCast<RegExpObject*>(searchValue);
-    RegExp* regExp = regExpObject->regExp();
-    bool global = regExp->global();
-    bool hasNamedCaptures = regExp->hasNamedCaptures();
-
-    if (global) {
-        // ES5.1 15.5.4.10 step 8.a.
-        regExpObject->setLastIndex(globalObject, 0);
-        RETURN_IF_EXCEPTION(scope, nullptr);
-
-        if (callData.type == CallData::Type::None && !replacementString.length())
-            RELEASE_AND_RETURN(scope, removeUsingRegExpSearch(vm, globalObject, string, source, regExp));
-    }
-
-    size_t lastIndex = 0;
-    unsigned startPosition = 0;
-
-    Vector<StringRange, 16> sourceRanges;
-    Vector<String, 16> replacements;
-
-    // This is either a loop (if global is set) or a one-way (if not).
-    if (global && callData.type == CallData::Type::JS) {
-        // regExp->numSubpatterns() + 1 for pattern args, + 2 for match start and string
-        int argCount = regExp->numSubpatterns() + 1 + 2;
-        if (hasNamedCaptures)
-            ++argCount;
-        JSFunction* func = jsCast<JSFunction*>(replaceValue);
-        CachedCall cachedCall(globalObject, callFrame, func, argCount);
-        RETURN_IF_EXCEPTION(scope, nullptr);
-        while (true) {
-            int* ovector;
-            MatchResult result = globalObject->regExpGlobalData().performMatch(globalObject, regExp, string, source, startPosition, &ovector);
-            RETURN_IF_EXCEPTION(scope, nullptr);
-            if (!result)
-                break;
-
-            if (UNLIKELY(!sourceRanges.tryConstructAndAppend(lastIndex, result.start - lastIndex)))
-                OUT_OF_MEMORY(globalObject, scope);
-
-            cachedCall.clearArguments();
-            JSObject* groups = hasNamedCaptures ? constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure()) : nullptr;
-
-            for (unsigned i = 0; i < regExp->numSubpatterns() + 1; ++i) {
-                int matchStart = ovector[i * 2];
-                int matchLen = ovector[i * 2 + 1] - matchStart;
-
-                JSValue patternValue;
-
-                if (matchStart < 0)
-                    patternValue = jsUndefined();
-                else
-                    patternValue = jsSubstring(vm, source, matchStart, matchLen);
-
-                cachedCall.appendArgument(patternValue);
-
-                if (i && hasNamedCaptures) {
-                    String groupName = regExp->getCaptureGroupName(i);
-                    if (!groupName.isEmpty())
-                        groups->putDirect(vm, Identifier::fromString(vm, groupName), patternValue);
-                }
-            }
-
-            cachedCall.appendArgument(jsNumber(result.start));
-            cachedCall.appendArgument(string);
-            if (hasNamedCaptures)
-                cachedCall.appendArgument(groups);
-
-            cachedCall.setThis(jsUndefined());
-            if (UNLIKELY(cachedCall.hasOverflowedArguments())) {
-                throwOutOfMemoryError(globalObject, scope);
-                return nullptr;
-            }
-
-            JSValue jsResult = cachedCall.call();
-            RETURN_IF_EXCEPTION(scope, nullptr);
-            replacements.append(jsResult.toWTFString(globalObject));
-            RETURN_IF_EXCEPTION(scope, nullptr);
-
-            lastIndex = result.end;
-            startPosition = lastIndex;
-
-            // special case of empty match
-            if (result.empty()) {
-                startPosition++;
-                if (startPosition > sourceLen)
-                    break;
-            }
-        }
-    } else {
-        do {
-            int* ovector;
-            MatchResult result = globalObject->regExpGlobalData().performMatch(globalObject, regExp, string, source, startPosition, &ovector);
-            RETURN_IF_EXCEPTION(scope, nullptr);
-            if (!result)
-                break;
-
-            if (callData.type != CallData::Type::None) {
-                if (UNLIKELY(!sourceRanges.tryConstructAndAppend(lastIndex, result.start - lastIndex)))
-                    OUT_OF_MEMORY(globalObject, scope);
-
-                MarkedArgumentBuffer args;
-                JSObject* groups = hasNamedCaptures ? constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure()) : nullptr;
-
-                for (unsigned i = 0; i < regExp->numSubpatterns() + 1; ++i) {
-                    int matchStart = ovector[i * 2];
-                    int matchLen = ovector[i * 2 + 1] - matchStart;
-
-                    JSValue patternValue;
-
-                    if (matchStart < 0)
-                        patternValue = jsUndefined();
-                    else {
-                        patternValue = jsSubstring(vm, source, matchStart, matchLen);
-                        RETURN_IF_EXCEPTION(scope, nullptr);
-                    }
-
-                    args.append(patternValue);
-
-                    if (i && hasNamedCaptures) {
-                        String groupName = regExp->getCaptureGroupName(i);
-                        if (!groupName.isEmpty())
-                            groups->putDirect(vm, Identifier::fromString(vm, groupName), patternValue);
-                    }
-                }
-
-                args.append(jsNumber(result.start));
-                args.append(string);
-                if (hasNamedCaptures)
-                    args.append(groups);
-                if (UNLIKELY(args.hasOverflowed())) {
-                    throwOutOfMemoryError(globalObject, scope);
-                    return nullptr;
-                }
-
-                JSValue replacement = call(globalObject, replaceValue, callData, jsUndefined(), args);
-                RETURN_IF_EXCEPTION(scope, nullptr);
-                String replacementString = replacement.toWTFString(globalObject);
-                RETURN_IF_EXCEPTION(scope, nullptr);
-                replacements.append(replacementString);
-                RETURN_IF_EXCEPTION(scope, nullptr);
-            } else {
-                int replLen = replacementString.length();
-                if (lastIndex < result.start || replLen) {
-                    if (UNLIKELY(!sourceRanges.tryConstructAndAppend(lastIndex, result.start - lastIndex)))
-                        OUT_OF_MEMORY(globalObject, scope);
-
-                    if (replLen) {
-                        StringBuilder replacement(StringBuilder::OverflowHandler::RecordOverflow);
-                        substituteBackreferences(replacement, replacementString, source, ovector, regExp);
-                        if (UNLIKELY(replacement.hasOverflowed()))
-                            OUT_OF_MEMORY(globalObject, scope);
-                        replacements.append(replacement.toString());
-                    } else
-                        replacements.append(String());
-                }
-            }
-
-            lastIndex = result.end;
-            startPosition = lastIndex;
-
-            // special case of empty match
-            if (result.empty()) {
-                startPosition++;
-                if (startPosition > sourceLen)
-                    break;
-            }
-        } while (global);
-    }
-
-    if (!lastIndex && replacements.isEmpty())
-        return string;
-
-    if (static_cast<unsigned>(lastIndex) < sourceLen) {
-        if (UNLIKELY(!sourceRanges.tryConstructAndAppend(lastIndex, sourceLen - lastIndex)))
-            OUT_OF_MEMORY(globalObject, scope);
-    }
-    RELEASE_AND_RETURN(scope, jsSpliceSubstringsWithSeparators(globalObject, string, source, sourceRanges.data(), sourceRanges.size(), replacements.data(), replacements.size()));
-}
-
-IGNORE_WARNINGS_BEGIN("frame-address")
-
-JSC_DEFINE_JIT_OPERATION(operationStringProtoFuncReplaceRegExpEmptyStr, JSCell*, (JSGlobalObject* globalObject, JSString* thisValue, RegExpObject* searchValue))
-{
-    VM& vm = globalObject->vm();
-    CallFrame* callFrame = DECLARE_CALL_FRAME(vm);
-    JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-
-    RegExp* regExp = searchValue->regExp();
-    if (regExp->global()) {
-        // ES5.1 15.5.4.10 step 8.a.
-        searchValue->setLastIndex(globalObject, 0);
-        RETURN_IF_EXCEPTION(scope, nullptr);
-        String source = thisValue->value(globalObject);
-        RETURN_IF_EXCEPTION(scope, nullptr);
-        RELEASE_AND_RETURN(scope, removeUsingRegExpSearch(vm, globalObject, thisValue, WTFMove(source), regExp));
-    }
-
-    CallData callData;
-    String replacementString = emptyString();
-    RELEASE_AND_RETURN(scope, replaceUsingRegExpSearch(
-        vm, globalObject, callFrame, thisValue, searchValue, callData, replacementString, JSValue()));
-}
-
-JSC_DEFINE_JIT_OPERATION(operationStringProtoFuncReplaceRegExpString, JSCell*, (JSGlobalObject* globalObject, JSString* thisValue, RegExpObject* searchValue, JSString* replaceString))
-{
-    VM& vm = globalObject->vm();
-    CallFrame* callFrame = DECLARE_CALL_FRAME(vm);
-    JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-
-    CallData callData;
-    String replacementString = replaceString->value(globalObject);
-    RETURN_IF_EXCEPTION(scope, nullptr);
-    RELEASE_AND_RETURN(scope, replaceUsingRegExpSearch(
-        vm, globalObject, callFrame, thisValue, searchValue, callData, replacementString, replaceString));
-}
-
-static ALWAYS_INLINE JSString* replaceUsingRegExpSearch(VM& vm, JSGlobalObject* globalObject, CallFrame* callFrame, JSString* string, JSValue searchValue, JSValue replaceValue)
-{
-    auto scope = DECLARE_THROW_SCOPE(vm);
-
-    String replacementString;
-    auto callData = JSC::getCallData(replaceValue);
-    if (callData.type == CallData::Type::None) {
-        replacementString = replaceValue.toWTFString(globalObject);
-        RETURN_IF_EXCEPTION(scope, nullptr);
-    }
-
-    RELEASE_AND_RETURN(scope, replaceUsingRegExpSearch(
-        vm, globalObject, callFrame, string, searchValue, callData, replacementString, replaceValue));
-}
-
-enum class ReplaceMode : bool { Single, Global };
-
-static ALWAYS_INLINE JSString* replaceUsingStringSearch(VM& vm, JSGlobalObject* globalObject, CallFrame* callFrame, JSString* jsString, JSValue searchValue, JSValue replaceValue, ReplaceMode mode)
-{
-    auto scope = DECLARE_THROW_SCOPE(vm);
-
-    String string = jsString->value(globalObject);
-    RETURN_IF_EXCEPTION(scope, nullptr);
-    String searchString = searchValue.toWTFString(globalObject);
-    RETURN_IF_EXCEPTION(scope, nullptr);
-
-    auto callData = JSC::getCallData(replaceValue);
-    std::optional<CachedCall> cachedCall;
-    String replaceString;
-    if (callData.type == CallData::Type::None) {
-        replaceString = replaceValue.toWTFString(globalObject);
-        RETURN_IF_EXCEPTION(scope, nullptr);
-    } else if (callData.type == CallData::Type::JS) {
-        cachedCall.emplace(globalObject, callFrame, jsCast<JSFunction*>(replaceValue), 3);
-        RETURN_IF_EXCEPTION(scope, nullptr);
-        cachedCall->setThis(jsUndefined());
-    }
-
-    size_t matchStart = string.find(searchString);
-    if (matchStart == notFound)
-        return jsString;
-
-    size_t endOfLastMatch = 0;
-    size_t searchStringLength = searchString.length();
-    Vector<StringRange, 16> sourceRanges;
-    Vector<String, 16> replacements;
-    do {
-        if (callData.type != CallData::Type::None) {
-            JSValue replacement;
-            if (cachedCall) {
-                auto* substring = jsSubstring(vm, string, matchStart, searchStringLength);
-                RETURN_IF_EXCEPTION(scope, nullptr);
-                cachedCall->clearArguments();
-                cachedCall->appendArgument(substring);
-                cachedCall->appendArgument(jsNumber(matchStart));
-                cachedCall->appendArgument(jsString);
-                ASSERT(!cachedCall->hasOverflowedArguments());
-                replacement = cachedCall->call();
-            } else {
-                MarkedArgumentBuffer args;
-                auto* substring = jsSubstring(vm, string, matchStart, searchString.impl()->length());
-                RETURN_IF_EXCEPTION(scope, nullptr);
-                args.append(substring);
-                args.append(jsNumber(matchStart));
-                args.append(jsString);
-                ASSERT(!args.hasOverflowed());
-                replacement = call(globalObject, replaceValue, callData, jsUndefined(), args);
-            }
-            RETURN_IF_EXCEPTION(scope, nullptr);
-            replaceString = replacement.toWTFString(globalObject);
-            RETURN_IF_EXCEPTION(scope, nullptr);
-        }
-
-        if (UNLIKELY(!sourceRanges.tryConstructAndAppend(endOfLastMatch, matchStart - endOfLastMatch)))
-            OUT_OF_MEMORY(globalObject, scope);
-
-        size_t matchEnd = matchStart + searchStringLength;
-        if (callData.type != CallData::Type::None)
-            replacements.append(replaceString);
-        else {
-            StringBuilder replacement(StringBuilder::OverflowHandler::RecordOverflow);
-            int ovector[2] = { static_cast<int>(matchStart),  static_cast<int>(matchEnd) };
-            substituteBackreferences(replacement, replaceString, string, ovector, nullptr);
-            if (UNLIKELY(replacement.hasOverflowed()))
-                OUT_OF_MEMORY(globalObject, scope);
-            replacements.append(replacement.toString());
-        }
-
-        endOfLastMatch = matchEnd;
-        if (mode == ReplaceMode::Single)
-            break;
-        matchStart = string.find(searchString, !searchStringLength ? endOfLastMatch + 1 : endOfLastMatch);
-    } while (matchStart != notFound);
-
-    if (UNLIKELY(!sourceRanges.tryConstructAndAppend(endOfLastMatch, string.length() - endOfLastMatch)))
-        OUT_OF_MEMORY(globalObject, scope);
-    RELEASE_AND_RETURN(scope, jsSpliceSubstringsWithSeparators(globalObject, jsString, string, sourceRanges.data(), sourceRanges.size(), replacements.data(), replacements.size()));
-}
-
-static inline bool checkObjectCoercible(JSValue thisValue)
-{
-    if (thisValue.isString())
-        return true;
-
-    if (thisValue.isUndefinedOrNull())
-        return false;
-
-    if (thisValue.isObject() && asObject(thisValue)->isEnvironment())
-        return false;
-
-    return true;
+    return substituteBackreferencesInline(result, replacement, source, ovector, reg);
 }
 
 JSC_DEFINE_HOST_FUNCTION(stringProtoFuncRepeatCharacter, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -871,37 +304,14 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncRepeatCharacter, (JSGlobalObject* global
     ASSERT(repeatCount >= 0);
     ASSERT(!repeatCountValue.isDouble() || repeatCountValue.asDouble() == repeatCount);
 
-    auto viewWithString = string->viewWithUnderlyingString(globalObject);
-    StringView view = viewWithString.view;
-    ASSERT(view.length() == 1);
+    auto view = string->view(globalObject);
+    ASSERT(view->length() == 1);
     scope.assertNoException();
-    UChar character = view[0];
+    char16_t character = view[0];
     scope.release();
     if (isLatin1(character))
         return JSValue::encode(repeatCharacter(globalObject, static_cast<LChar>(character), repeatCount));
     return JSValue::encode(repeatCharacter(globalObject, character, repeatCount));
-}
-
-ALWAYS_INLINE JSString* replace(
-    VM& vm, JSGlobalObject* globalObject, CallFrame* callFrame, JSString* string, JSValue searchValue, JSValue replaceValue)
-{
-    if (searchValue.inherits<RegExpObject>())
-        return replaceUsingRegExpSearch(vm, globalObject, callFrame, string, searchValue, replaceValue);
-    return replaceUsingStringSearch(vm, globalObject, callFrame, string, searchValue, replaceValue, ReplaceMode::Single);
-}
-
-ALWAYS_INLINE JSString* replace(
-    VM& vm, JSGlobalObject* globalObject, CallFrame* callFrame, JSValue thisValue, JSValue searchValue, JSValue replaceValue)
-{
-    auto scope = DECLARE_THROW_SCOPE(vm);
-
-    if (!checkObjectCoercible(thisValue)) {
-        throwVMTypeError(globalObject, scope);
-        return nullptr;
-    }
-    JSString* string = thisValue.toString(globalObject);
-    RETURN_IF_EXCEPTION(scope, nullptr);
-    RELEASE_AND_RETURN(scope, replace(vm, globalObject, callFrame, string, searchValue, replaceValue));
 }
 
 JSC_DEFINE_HOST_FUNCTION(stringProtoFuncReplaceUsingRegExp, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -913,10 +323,11 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncReplaceUsingRegExp, (JSGlobalObject* glo
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
 
     JSValue searchValue = callFrame->argument(0);
-    if (!searchValue.inherits<RegExpObject>())
+    RegExpObject* regExpObject = jsDynamicCast<RegExpObject*>(searchValue);
+    if (!regExpObject)
         return JSValue::encode(jsUndefined());
 
-    RELEASE_AND_RETURN(scope, JSValue::encode(replaceUsingRegExpSearch(vm, globalObject, callFrame, string, searchValue, callFrame->argument(1))));
+    RELEASE_AND_RETURN(scope, JSValue::encode(replaceUsingRegExpSearch(vm, globalObject, string, regExpObject, callFrame->argument(1))));
 }
 
 JSC_DEFINE_HOST_FUNCTION(stringProtoFuncReplaceUsingStringSearch, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -924,10 +335,23 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncReplaceUsingStringSearch, (JSGlobalObjec
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    JSString* string = callFrame->thisValue().toString(globalObject);
-    RETURN_IF_EXCEPTION(scope, encodedJSValue());
+    JSString* string = asString(callFrame->thisValue());
 
-    RELEASE_AND_RETURN(scope, JSValue::encode(replaceUsingStringSearch(vm, globalObject, callFrame, string, callFrame->argument(0), callFrame->argument(1), ReplaceMode::Single)));
+    JSString* searchJSString = asString(callFrame->uncheckedArgument(0));
+    JSValue replaceValue = callFrame->uncheckedArgument(1);
+    if (replaceValue.isString()) {
+        if (JSString* result = tryReplaceOneCharUsingString<DollarCheck::Yes>(globalObject, string, searchJSString, asString(replaceValue)))
+            RELEASE_AND_RETURN(scope, JSValue::encode(result));
+        RETURN_IF_EXCEPTION(scope, { });
+    }
+
+    auto thisString = string->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, { });
+
+    auto searchString = searchJSString->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, { });
+
+    RELEASE_AND_RETURN(scope, JSValue::encode(replaceUsingStringSearch<StringReplaceMode::Single>(vm, globalObject, string, thisString, searchString, callFrame->uncheckedArgument(1))));
 }
 
 JSC_DEFINE_HOST_FUNCTION(stringProtoFuncReplaceAllUsingStringSearch, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -935,24 +359,16 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncReplaceAllUsingStringSearch, (JSGlobalOb
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    JSString* string = callFrame->thisValue().toString(globalObject);
-    RETURN_IF_EXCEPTION(scope, encodedJSValue());
+    JSString* string = asString(callFrame->thisValue());
 
-    RELEASE_AND_RETURN(scope, JSValue::encode(replaceUsingStringSearch(vm, globalObject, callFrame, string, callFrame->argument(0), callFrame->argument(1), ReplaceMode::Global)));
+    auto thisString = string->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, { });
+
+    auto searchString = asString(callFrame->uncheckedArgument(0))->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, { });
+
+    RELEASE_AND_RETURN(scope, JSValue::encode(replaceUsingStringSearch<StringReplaceMode::Global>(vm, globalObject, string, thisString, searchString, callFrame->uncheckedArgument(1))));
 }
-
-JSC_DEFINE_JIT_OPERATION(operationStringProtoFuncReplaceGeneric, JSCell*, (JSGlobalObject* globalObject, EncodedJSValue thisValue, EncodedJSValue searchValue, EncodedJSValue replaceValue))
-{
-    VM& vm = globalObject->vm();
-    CallFrame* callFrame = DECLARE_CALL_FRAME(vm);
-    JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
-
-    return replace(
-        vm, globalObject, callFrame, JSValue::decode(thisValue), JSValue::decode(searchValue),
-        JSValue::decode(replaceValue));
-}
-
-IGNORE_WARNINGS_END
 
 JSC_DEFINE_HOST_FUNCTION(stringProtoFuncToString, (JSGlobalObject* globalObject, CallFrame* callFrame))
 {
@@ -981,23 +397,22 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncCharAt, (JSGlobalObject* globalObject, C
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSValue thisValue = callFrame->thisValue();
-    if (!checkObjectCoercible(thisValue))
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwVMTypeError(globalObject, scope);
     auto* thisString = thisValue.toString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
-    auto viewWithString = thisString->viewWithUnderlyingString(globalObject);
+    auto view = thisString->view(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
-    StringView view = viewWithString.view;
     JSValue a0 = callFrame->argument(0);
     if (a0.isUInt32()) {
         uint32_t i = a0.asUInt32();
-        if (i < view.length())
+        if (i < view->length())
             return JSValue::encode(jsSingleCharacterString(vm, view[i]));
         return JSValue::encode(jsEmptyString(vm));
     }
     double dpos = a0.toIntegerOrInfinity(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
-    if (dpos >= 0 && dpos < view.length())
+    if (dpos >= 0 && dpos < view->length())
         return JSValue::encode(jsSingleCharacterString(vm, view[static_cast<unsigned>(dpos)]));
     return JSValue::encode(jsEmptyString(vm));
 }
@@ -1008,34 +423,34 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncCharCodeAt, (JSGlobalObject* globalObjec
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSValue thisValue = callFrame->thisValue();
-    if (!checkObjectCoercible(thisValue))
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwVMTypeError(globalObject, scope);
     auto* thisString = thisValue.toString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
-    auto viewWithString = thisString->viewWithUnderlyingString(globalObject);
+    auto view = thisString->view(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
-    StringView view = viewWithString.view;
     JSValue a0 = callFrame->argument(0);
     if (a0.isUInt32()) {
         uint32_t i = a0.asUInt32();
-        if (i < view.length())
+        if (i < view->length())
             return JSValue::encode(jsNumber(view[i]));
         return JSValue::encode(jsNaN());
     }
     double dpos = a0.toIntegerOrInfinity(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
-    if (dpos >= 0 && dpos < view.length())
+    if (dpos >= 0 && dpos < view->length())
         return JSValue::encode(jsNumber(view[static_cast<int>(dpos)]));
     return JSValue::encode(jsNaN());
 }
 
-static inline UChar32 codePointAt(const String& string, unsigned position, unsigned length)
+static inline char32_t codePointAt(const String& string, unsigned position, unsigned length)
 {
     RELEASE_ASSERT(position < length);
     if (string.is8Bit())
-        return string.characters8()[position];
-    UChar32 character;
-    U16_NEXT(string.characters16(), position, length, character);
+        return string.span8()[position];
+    char32_t character;
+    auto characters = string.span16();
+    U16_NEXT(characters, position, length, character);
     return character;
 }
 
@@ -1045,7 +460,7 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncCodePointAt, (JSGlobalObject* globalObje
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSValue thisValue = callFrame->thisValue();
-    if (!checkObjectCoercible(thisValue))
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwVMTypeError(globalObject, scope);
 
     String string = thisValue.toWTFString(globalObject);
@@ -1075,7 +490,7 @@ static EncodedJSValue stringIndexOfImpl(JSGlobalObject* globalObject, CallFrame*
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSValue thisValue = callFrame->thisValue();
-    if (!checkObjectCoercible(thisValue))
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwVMTypeError(globalObject, scope);
 
     JSValue a0 = callFrame->argument(0);
@@ -1106,11 +521,11 @@ static EncodedJSValue stringIndexOfImpl(JSGlobalObject* globalObject, CallFrame*
     if (thisJSString->length() < otherJSString->length() + pos)
         return JSValue::encode(jsNumber(-1));
 
-    auto thisViewWithString = thisJSString->viewWithUnderlyingString(globalObject);
+    auto thisView = thisJSString->view(globalObject);
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
-    auto otherViewWithString = otherJSString->viewWithUnderlyingString(globalObject);
+    auto otherView = otherJSString->view(globalObject);
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
-    size_t result = thisViewWithString.view.find(otherViewWithString.view, pos);
+    size_t result = thisView->find(vm.adaptiveStringSearcherTables(), otherView, pos);
     if (result == notFound)
         return JSValue::encode(jsNumber(-1));
     return JSValue::encode(jsNumber(result));
@@ -1135,7 +550,7 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncLastIndexOf, (JSGlobalObject* globalObje
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSValue thisValue = callFrame->thisValue();
-    if (!checkObjectCoercible(thisValue))
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwVMTypeError(globalObject, scope);
 
     JSValue a0 = callFrame->argument(0);
@@ -1160,15 +575,15 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncLastIndexOf, (JSGlobalObject* globalObje
     if (len < otherJSString->length())
         return JSValue::encode(jsNumber(-1));
 
-    String thisString = thisJSString->value(globalObject);
+    auto thisString = thisJSString->value(globalObject);
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
-    String otherString = otherJSString->value(globalObject);
+    auto otherString = otherJSString->value(globalObject);
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
     size_t result;
     if (!startPosition)
-        result = thisString.startsWith(otherString) ? 0 : notFound;
+        result = thisString->startsWith(otherString) ? 0 : notFound;
     else
-        result = thisString.reverseFind(otherString, startPosition);
+        result = thisString->reverseFind(otherString, startPosition);
     if (result == notFound)
         return JSValue::encode(jsNumber(-1));
     return JSValue::encode(jsNumber(result));
@@ -1180,7 +595,7 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncSlice, (JSGlobalObject* globalObject, Ca
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSValue thisValue = callFrame->thisValue();
-    if (!checkObjectCoercible(thisValue))
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwVMTypeError(globalObject, scope);
     JSString* string = thisValue.toString(globalObject);
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
@@ -1196,35 +611,29 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncSlice, (JSGlobalObject* globalObject, Ca
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
     double end = a1.isUndefined() ? length : a1.toIntegerOrInfinity(globalObject);
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
-    RELEASE_AND_RETURN(scope, JSValue::encode(stringSlice(globalObject, vm, string, length, start, end)));
+    RELEASE_AND_RETURN(scope, JSValue::encode(stringSlice<double>(globalObject, vm, string, length, start, end)));
 }
 
 // Return true in case of early return (resultLength got to limitLength).
-template<typename CharacterType>
-static ALWAYS_INLINE bool splitStringByOneCharacterImpl(JSGlobalObject* globalObject, JSArray* result, JSValue originalValue, const String& input, StringImpl* string, UChar separatorCharacter, size_t& position, unsigned& resultLength, unsigned limitLength)
+template<typename CharacterType, typename Indice>
+static ALWAYS_INLINE bool splitStringByOneCharacterImpl(Indice& result, StringImpl* string, char16_t separatorCharacter, unsigned limitLength)
 {
-    VM& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-
     // 12. Let q = p.
     size_t matchPosition;
-    const CharacterType* characters = string->characters<CharacterType>();
+    size_t position = 0;
     // 13. Repeat, while q != s
     //   a. Call SplitMatch(S, q, R) and let z be its MatchResult result.
     //   b. If z is failure, then let q = q+1.
     //   c. Else, z is not failure
-    while ((matchPosition = WTF::find(characters, string->length(), separatorCharacter, position)) != notFound) {
+    while ((matchPosition = WTF::find(string->span<CharacterType>(), separatorCharacter, position)) != notFound) {
         // 1. Let T be a String value equal to the substring of S consisting of the characters at positions p (inclusive)
         //    through q (exclusive).
         // 2. Call the [[DefineOwnProperty]] internal method of A with arguments ToString(lengthA),
         //    Property Descriptor {[[Value]]: T, [[Writable]]: true, [[Enumerable]]: true, [[Configurable]]: true}, and false.
-        auto* substring = jsSubstring(globalObject, originalValue, input, position, matchPosition - position);
-        RETURN_IF_EXCEPTION(scope, false);
-        result->putDirectIndex(globalObject, resultLength, substring);
-        RETURN_IF_EXCEPTION(scope, false);
+        result.append(matchPosition);
         // 3. Increment lengthA by 1.
         // 4. If lengthA == lim, return A.
-        if (++resultLength == limitLength)
+        if (result.size() == limitLength)
             return true;
 
         // 5. Let p = e.
@@ -1232,6 +641,11 @@ static ALWAYS_INLINE bool splitStringByOneCharacterImpl(JSGlobalObject* globalOb
         position = matchPosition + 1;
     }
     return false;
+}
+
+static bool isASCIIIdentifierStart(char16_t ch)
+{
+    return isASCIIAlpha(ch) || ch == '_' || ch == '$';
 }
 
 // ES 21.1.3.17 String.prototype.split(separator, limit)
@@ -1244,95 +658,186 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncSplitFast, (JSGlobalObject* globalObject
 
     // 3. Let S be the result of calling ToString, giving it the this value as its argument.
     // 7. Let s be the number of characters in S.
-    String input = thisValue.toWTFString(globalObject);
-    RETURN_IF_EXCEPTION(scope, encodedJSValue());
-    ASSERT(!input.isNull());
-
-    // 4. Let A be a new array created as if by the expression new Array()
-    //    where Array is the standard built-in constructor with that name.
-    JSArray* result = constructEmptyArray(globalObject, nullptr);
-    RETURN_IF_EXCEPTION(scope, encodedJSValue());
-
-    // 5. Let lengthA be 0.
-    unsigned resultLength = 0;
+    JSString* thisString = thisValue.toString(globalObject);
+    RETURN_IF_EXCEPTION(scope, { });
+    auto input = thisString->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, { });
+    ASSERT(!input->isNull());
 
     // 6. If limit is undefined, let lim = 2^32-1; else let lim = ToUint32(limit).
     JSValue limitValue = callFrame->uncheckedArgument(1);
-    unsigned limit = limitValue.isUndefined() ? 0xFFFFFFFFu : limitValue.toUInt32(globalObject);
-    RETURN_IF_EXCEPTION(scope, encodedJSValue());
-
-    // 8. Let p = 0.
-    size_t position = 0;
+    unsigned limit = 0xFFFFFFFFu;
+    if (!limitValue.isUndefined()) {
+        limit = limitValue.toUInt32(globalObject);
+        RETURN_IF_EXCEPTION(scope, { });
+    }
 
     // 9. If separator is a RegExp object (its [[Class]] is "RegExp"), let R = separator;
     //    otherwise let R = ToString(separator).
     JSValue separatorValue = callFrame->uncheckedArgument(0);
-    String separator = separatorValue.toWTFString(globalObject);
-    RETURN_IF_EXCEPTION(scope, encodedJSValue());
+    JSString* separatorString = separatorValue.toString(globalObject);
+    auto separator = separatorString->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, { });
+    unsigned separatorLength = separator.data.length();
 
     // 10. If lim == 0, return A.
     if (!limit)
-        return JSValue::encode(result);
+        RELEASE_AND_RETURN(scope, JSValue::encode(constructEmptyArray(globalObject, nullptr)));
 
     // 11. If separator is undefined, then
     if (separatorValue.isUndefined()) {
         // a. Call the [[DefineOwnProperty]] internal method of A with arguments "0",
-        scope.release();
-        result->putDirectIndex(globalObject, 0, jsStringWithReuse(globalObject, thisValue, input));
+        MarkedArgumentBuffer result;
+        result.appendWithCrashOnOverflow(jsStringWithReuse(globalObject, thisString, input));
+        RETURN_IF_EXCEPTION(scope, { });
         // b. Return A.
-        return JSValue::encode(result);
+        RELEASE_AND_RETURN(scope, JSValue::encode(constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), result)));
     }
 
+    if (limit == 0xFFFFFFFFu && !globalObject->isHavingABadTime()) [[likely]] {
+        if (auto* immutableButterfly = vm.stringSplitCache.get(input, separator)) {
+            Structure* arrayStructure = globalObject->originalArrayStructureForIndexingType(CopyOnWriteArrayWithContiguous);
+            return JSValue::encode(JSArray::createWithButterfly(vm, nullptr, arrayStructure, immutableButterfly->toButterfly()));
+        }
+    }
+
+    auto& result = vm.stringSplitIndice;
+    result.shrink(0);
+    constexpr unsigned atomStringsArrayLimit = 100;
+
+    auto cacheAndCreateArray = [&]() -> JSArray* {
+        if (result.isEmpty())
+            return constructEmptyArray(globalObject, nullptr);
+
+        unsigned resultSize = result.size();
+        if (limit == 0xFFFFFFFFu && !globalObject->isHavingABadTime() && resultSize < MIN_SPARSE_ARRAY_INDEX) [[likely]] {
+            bool makeAtomStringsArray = resultSize < atomStringsArrayLimit;
+            Structure* immutableButterflyStructure = makeAtomStringsArray ? vm.immutableButterflyOnlyAtomStringsStructure.get() : vm.immutableButterflyStructure(CopyOnWriteArrayWithContiguous);
+
+            auto* newButterfly = JSImmutableButterfly::tryCreate(vm, immutableButterflyStructure, resultSize);
+            if (!newButterfly) [[unlikely]] {
+                throwOutOfMemoryError(globalObject, scope);
+                return { };
+            }
+
+            unsigned start = 0;
+            auto view = thisString->view(globalObject);
+            RETURN_IF_EXCEPTION(scope, { });
+
+            bool encounteredNonAtoms = false;
+            for (unsigned i = 0; i < resultSize; ++i) {
+                unsigned end = result[i];
+                JSString* string = nullptr;
+                const bool isPotentiallyIdentifier = start < end && isASCIIIdentifierStart(view->characterAt(start));
+                if (makeAtomStringsArray && isPotentiallyIdentifier) {
+                    auto subView = view->substring(start, end - start);
+                    auto identifier = subView.is8Bit() ? Identifier::fromString(vm, subView.span8()) : Identifier::fromString(vm, subView.span16());
+
+                    DeferGC defer(vm);
+                    string = vm.atomStringToJSStringMap.ensureValue(identifier.impl(), [&] {
+                        return jsString(vm, identifier.string());
+                    });
+                } else {
+                    string = jsSubstring(globalObject, thisString, start, end - start);
+                RETURN_IF_EXCEPTION(scope, { });
+                    encounteredNonAtoms = true;
+                }
+                newButterfly->setIndex(vm, i, string);
+                start = end + separatorLength;
+            }
+            if (makeAtomStringsArray && encounteredNonAtoms) {
+                Structure* replacementStructure = vm.immutableButterflyStructure(CopyOnWriteArrayWithContiguous);
+                newButterfly->setStructure(vm, replacementStructure);
+            }
+            vm.stringSplitCache.set(input, separator, newButterfly);
+            Structure* arrayStructure = globalObject->originalArrayStructureForIndexingType(CopyOnWriteArrayWithContiguous);
+            return JSArray::createWithButterfly(vm, nullptr, arrayStructure, newButterfly->toButterfly());
+    }
+
+        auto* array = constructEmptyArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), resultSize);
+        RETURN_IF_EXCEPTION(scope, { });
+        unsigned start = 0;
+        for (unsigned i = 0; i < resultSize; ++i) {
+            unsigned end = result[i];
+            auto* string = jsSubstring(globalObject, thisString, start, end - start);
+            RETURN_IF_EXCEPTION(scope, { });
+            array->putDirectIndex(globalObject, i, string);
+            RETURN_IF_EXCEPTION(scope, { });
+            start = end + separatorLength;
+        }
+        return array;
+    };
+
     // 12. If s == 0, then
-    if (input.isEmpty()) {
+    if (input->isEmpty()) {
         // a. Let z be SplitMatch(S, 0, R) where S is input, R is separator.
         // b. If z is not false, return A.
         // c. Call CreateDataProperty(A, "0", S).
         // d. Return A.
-        if (!separator.isEmpty()) {
             scope.release();
-            result->putDirectIndex(globalObject, 0, jsStringWithReuse(globalObject, thisValue, input));
-        }
-        return JSValue::encode(result);
+        if (!separator.data.isEmpty())
+            result.append(input->length());
+        return JSValue::encode(cacheAndCreateArray());
     }
 
     // Optimized case for splitting on the empty string.
-    if (separator.isEmpty()) {
-        limit = std::min(limit, input.length());
+    if (!separatorLength) {
+        unsigned resultSize = std::min(limit, input->length());
         // Zero limt/input length handled in steps 9/11 respectively, above.
-        ASSERT(limit);
+        ASSERT(resultSize);
 
-        do {
-            result->putDirectIndex(globalObject, position, jsSingleCharacterString(vm, input[position]));
-            RETURN_IF_EXCEPTION(scope, encodedJSValue());
-        } while (++position < limit);
+        if (limit == 0xFFFFFFFFu && !globalObject->isHavingABadTime() && resultSize < MIN_SPARSE_ARRAY_INDEX) [[likely]] {
+            bool makeAtomStringsArray = resultSize < atomStringsArrayLimit;
+            Structure* immutableButterflyStructure = makeAtomStringsArray ? vm.immutableButterflyOnlyAtomStringsStructure.get() : vm.immutableButterflyStructure(CopyOnWriteArrayWithContiguous);
 
-        return JSValue::encode(result);
+            auto* newButterfly = JSImmutableButterfly::tryCreate(vm, immutableButterflyStructure, resultSize);
+            if (!newButterfly) [[unlikely]] {
+                throwOutOfMemoryError(globalObject, scope);
+                return { };
+            }
+
+            for (unsigned i = 0; i < resultSize; ++i) {
+                auto* string = jsSingleCharacterString(vm, input[i]);
+                if (makeAtomStringsArray) {
+                    Identifier identifier = string->toIdentifier(globalObject);
+                    RETURN_IF_EXCEPTION(scope, { });
+                    DeferGC defer(vm);
+                    string = vm.atomStringToJSStringMap.ensureValue(identifier.impl(), [&] {
+                        return string; // string was already atomized by toIdentifier()
+                    });
+                }
+                newButterfly->setIndex(vm, i, string);
+            }
+            vm.stringSplitCache.set(input, separator, newButterfly);
+            Structure* arrayStructure = globalObject->originalArrayStructureForIndexingType(CopyOnWriteArrayWithContiguous);
+            return JSValue::encode(JSArray::createWithButterfly(vm, nullptr, arrayStructure, newButterfly->toButterfly()));
+        }
+
+        auto* array = constructEmptyArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), resultSize);
+        RETURN_IF_EXCEPTION(scope, { });
+        for (unsigned i = 0; i < resultSize; ++i) {
+            array->putDirectIndex(globalObject, i, jsSingleCharacterString(vm, input[i]));
+            RETURN_IF_EXCEPTION(scope, { });
+        }
+        return JSValue::encode(array);
     }
 
     // 3 cases:
     // -separator length == 1, 8 bits
     // -separator length == 1, 16 bits
     // -separator length > 1
-    StringImpl* stringImpl = input.impl();
-    StringImpl* separatorImpl = separator.impl();
-    size_t separatorLength = separatorImpl->length();
+    StringImpl* stringImpl = input->impl();
+    StringImpl* separatorImpl = separator.data.impl();
 
     if (separatorLength == 1) {
-        UChar separatorCharacter;
-        if (separatorImpl->is8Bit())
-            separatorCharacter = separatorImpl->characters8()[0];
-        else
-            separatorCharacter = separatorImpl->characters16()[0];
-
+        char16_t separatorCharacter = separatorImpl->at(0);
         if (stringImpl->is8Bit()) {
-            if (splitStringByOneCharacterImpl<LChar>(globalObject, result, thisValue, input, stringImpl, separatorCharacter, position, resultLength, limit))
-                RELEASE_AND_RETURN(scope, JSValue::encode(result));
+            if (splitStringByOneCharacterImpl<LChar>(result, stringImpl, separatorCharacter, limit))
+                RELEASE_AND_RETURN(scope, JSValue::encode(cacheAndCreateArray()));
         } else {
-            if (splitStringByOneCharacterImpl<UChar>(globalObject, result, thisValue, input, stringImpl, separatorCharacter, position, resultLength, limit))
-                RELEASE_AND_RETURN(scope, JSValue::encode(result));
+            if (splitStringByOneCharacterImpl<char16_t>(result, stringImpl, separatorCharacter, limit))
+                RELEASE_AND_RETURN(scope, JSValue::encode(cacheAndCreateArray()));
         }
-        RETURN_IF_EXCEPTION(scope, encodedJSValue());
     } else {
         // 13. Let q = p.
         size_t matchPosition;
@@ -1340,35 +845,28 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncSplitFast, (JSGlobalObject* globalObject
         //   a. let e be SplitMatch(S, q, R).
         //   b. If e is failure, then let q = q+1.
         //   c. Else, e is an integer index <= s.
-        while ((matchPosition = stringImpl->find(separatorImpl, position)) != notFound) {
+        size_t position = 0;
+        while ((matchPosition = StringView(stringImpl).find(vm.adaptiveStringSearcherTables(), StringView(separatorImpl), position)) != notFound) {
             // 1. Let T be a String value equal to the substring of S consisting of the characters at positions p (inclusive)
             //    through q (exclusive).
             // 2. Call CreateDataProperty(A, ToString(lengthA), T).
-            auto* substring = jsSubstring(globalObject, thisValue, input, position, matchPosition - position);
-            RETURN_IF_EXCEPTION(scope, { });
-            result->putDirectIndex(globalObject, resultLength, substring);
-            RETURN_IF_EXCEPTION(scope, { });
+            result.append(matchPosition);
             // 3. Increment lengthA by 1.
             // 4. If lengthA == lim, return A.
-            if (++resultLength == limit)
-                return JSValue::encode(result);
+            if (result.size() == limit)
+                RELEASE_AND_RETURN(scope, JSValue::encode(cacheAndCreateArray()));
 
             // 5. Let p = e.
             // 6. Let q = p.
-            position = matchPosition + separator.length();
+            position = matchPosition + separatorLength;
         }
     }
 
     // 15. Let T be a String value equal to the substring of S consisting of the characters at positions p (inclusive)
     //     through s (exclusive).
     // 16. Call CreateDataProperty(A, ToString(lengthA), T).
-    auto* substring = jsSubstring(globalObject, thisValue, input, position, input.length() - position);
-    RETURN_IF_EXCEPTION(scope, { });
-    scope.release();
-    result->putDirectIndex(globalObject, resultLength++, substring);
-
-    // 17. Return A.
-    return JSValue::encode(result);
+    result.append(input->length());
+    RELEASE_AND_RETURN(scope, JSValue::encode(cacheAndCreateArray()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(stringProtoFuncSubstr, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -1377,7 +875,7 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncSubstr, (JSGlobalObject* globalObject, C
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSValue thisValue = callFrame->thisValue();
-    if (!checkObjectCoercible(thisValue))
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwVMTypeError(globalObject, scope);
     unsigned len;
     JSString* jsString = nullptr;
@@ -1415,25 +913,29 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncSubstr, (JSGlobalObject* globalObject, C
     return JSValue::encode(jsSubstring(vm, uString, substringStart, substringLength));
 }
 
-static EncodedJSValue stringSubstringImpl(JSGlobalObject* globalObject, CallFrame* callFrame)
+JSC_DEFINE_HOST_FUNCTION(stringProtoFuncSubstring, (JSGlobalObject* globalObject, CallFrame* callFrame))
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSValue thisValue = callFrame->thisValue();
-    if (!checkObjectCoercible(thisValue))
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwVMTypeError(globalObject, scope);
 
     JSString* jsString = thisValue.toString(globalObject);
-    RETURN_IF_EXCEPTION(scope, encodedJSValue());
+    RETURN_IF_EXCEPTION(scope, { });
 
     JSValue a0 = callFrame->argument(0);
     JSValue a1 = callFrame->argument(1);
+
+    if (a0.isInt32() && (a1.isUndefined() || a1.isInt32())) [[likely]]
+        RELEASE_AND_RETURN(scope, JSValue::encode(stringSubstring(globalObject, jsString, a0.asInt32(), a1.isUndefined() ? std::nullopt : std::optional<int32_t>(a1.asInt32()))));
+
     int len = jsString->length();
     RELEASE_ASSERT(len >= 0);
 
     double start = a0.toNumber(globalObject);
-    RETURN_IF_EXCEPTION(scope, encodedJSValue());
+    RETURN_IF_EXCEPTION(scope, { });
     double end;
     if (!(start >= 0)) // check for negative values or NaN
         start = 0;
@@ -1443,7 +945,7 @@ static EncodedJSValue stringSubstringImpl(JSGlobalObject* globalObject, CallFram
         end = len;
     else {
         end = a1.toNumber(globalObject);
-        RETURN_IF_EXCEPTION(scope, encodedJSValue());
+        RETURN_IF_EXCEPTION(scope, { });
         if (!(end >= 0)) // check for negative values or NaN
             end = 0;
         else if (end > len)
@@ -1459,34 +961,39 @@ static EncodedJSValue stringSubstringImpl(JSGlobalObject* globalObject, CallFram
     RELEASE_AND_RETURN(scope, JSValue::encode(jsSubstring(globalObject, jsString, substringStart, substringLength)));
 }
 
-JSC_DEFINE_HOST_FUNCTION(stringProtoFuncSubstring, (JSGlobalObject* globalObject, CallFrame* callFrame))
-{
-    return stringSubstringImpl(globalObject, callFrame);
-}
-
-JSC_DEFINE_HOST_FUNCTION(builtinStringSubstringInternal, (JSGlobalObject* globalObject, CallFrame* callFrame))
-{
-    ASSERT(callFrame->thisValue().isString());
-    ASSERT(callFrame->argument(0).isNumber());
-    ASSERT(callFrame->argument(1).isNumber() || callFrame->argument(1).isUndefined());
-    return stringSubstringImpl(globalObject, callFrame);
-}
-
 JSC_DEFINE_HOST_FUNCTION(stringProtoFuncToLowerCase, (JSGlobalObject* globalObject, CallFrame* callFrame))
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSValue thisValue = callFrame->thisValue();
-    if (!checkObjectCoercible(thisValue))
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwVMTypeError(globalObject, scope);
+
     JSString* sVal = thisValue.toString(globalObject);
-    RETURN_IF_EXCEPTION(scope, encodedJSValue());
-    String s = sVal->value(globalObject);
-    RETURN_IF_EXCEPTION(scope, encodedJSValue());
-    String lowercasedString = s.convertToLowercaseWithoutLocale();
-    if (lowercasedString.impl() == s.impl())
+    RETURN_IF_EXCEPTION(scope, { });
+
+    if (sVal->isSubstring()) {
+        auto view = sVal->view(globalObject);
+        auto scanQuickly = [&](auto span) ALWAYS_INLINE_LAMBDA {
+            for (auto character : span) {
+                if (!isASCII(character) || isASCIIUpper(character)) [[unlikely]]
+                    return false;
+            }
+            return true;
+        };
+
+        if (view->is8Bit() ? scanQuickly(view->span8()) : scanQuickly(view->span16()))
+            return JSValue::encode(sVal);
+    }
+
+    auto s = sVal->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, { });
+
+    String lowercasedString = s->convertToLowercaseWithoutLocale();
+    if (lowercasedString.impl() == s->impl())
         return JSValue::encode(sVal);
+
     RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, WTFMove(lowercasedString))));
 }
 
@@ -1496,15 +1003,33 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncToUpperCase, (JSGlobalObject* globalObje
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSValue thisValue = callFrame->thisValue();
-    if (!checkObjectCoercible(thisValue))
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwVMTypeError(globalObject, scope);
+
     JSString* sVal = thisValue.toString(globalObject);
-    RETURN_IF_EXCEPTION(scope, encodedJSValue());
-    String s = sVal->value(globalObject);
-    RETURN_IF_EXCEPTION(scope, encodedJSValue());
-    String uppercasedString = s.convertToUppercaseWithoutLocale();
-    if (uppercasedString.impl() == s.impl())
+    RETURN_IF_EXCEPTION(scope, { });
+
+    if (sVal->isSubstring()) {
+        auto view = sVal->view(globalObject);
+        auto scanQuickly = [&](auto span) ALWAYS_INLINE_LAMBDA {
+            for (auto character : span) {
+                if (!isASCII(character) || isASCIILower(character)) [[unlikely]]
+                    return false;
+            }
+            return true;
+        };
+
+        if (view->is8Bit() ? scanQuickly(view->span8()) : scanQuickly(view->span16()))
+            return JSValue::encode(sVal);
+    }
+
+    auto s = sVal->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, { });
+
+    String uppercasedString = s->convertToUppercaseWithoutLocale();
+    if (uppercasedString.impl() == s->impl())
         return JSValue::encode(sVal);
+
     RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, WTFMove(uppercasedString))));
 }
 
@@ -1518,7 +1043,7 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncLocaleCompare, (JSGlobalObject* globalOb
 
     // 1. Let O be RequireObjectCoercible(this value).
     JSValue thisValue = callFrame->thisValue();
-    if (!checkObjectCoercible(thisValue))
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "String.prototype.localeCompare requires that |this| not be null or undefined"_s);
 
     // 2. Let S be ToString(O).
@@ -1542,7 +1067,7 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncLocaleCompare, (JSGlobalObject* globalOb
         collator->initializeCollator(globalObject, locales, options);
     }
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
-    RELEASE_AND_RETURN(scope, JSValue::encode(collator->compareStrings(globalObject, string, that)));
+    RELEASE_AND_RETURN(scope, JSValue::encode(jsNumber(collator->compareStrings(globalObject, string, that))));
 }
 
 enum class CaseConversionMode {
@@ -1557,23 +1082,25 @@ static EncodedJSValue toLocaleCase(JSGlobalObject* globalObject, CallFrame* call
 
     // 1. Let O be RequireObjectCoercible(this value).
     JSValue thisValue = callFrame->thisValue();
-    if (!checkObjectCoercible(thisValue))
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwVMTypeError(globalObject, scope);
 
     // 2. Let S be ToString(O).
     JSString* sVal = thisValue.toString(globalObject);
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
-    String s = sVal->value(globalObject);
+    auto s = sVal->value(globalObject);
 
     // 3. ReturnIfAbrupt(S).
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
 
+    JSValue localeValue = callFrame->argument(0);
+
     // Optimization for empty strings.
-    if (s.isEmpty())
+    if (s->isEmpty() && localeValue.isUndefined())
         return JSValue::encode(sVal);
 
     // 4. Let requestedLocales be CanonicalizeLocaleList(locales).
-    Vector<String> requestedLocales = canonicalizeLocaleList(globalObject, callFrame->argument(0));
+    Vector<String> requestedLocales = canonicalizeLocaleList(globalObject, localeValue);
 
     // 5. ReturnIfAbrupt(requestedLocales).
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
@@ -1619,10 +1146,10 @@ static EncodedJSValue toLocaleCase(JSGlobalObject* globalObject, CallFrame* call
     // 17. Let L be a String whose elements are, in order, the elements of cuList.
 
     // Most strings lower/upper case will be the same size as original, so try that first.
-    Vector<UChar> buffer;
-    buffer.reserveInitialCapacity(s.length());
+    Vector<char16_t> buffer;
+    buffer.reserveInitialCapacity(s->length());
     auto convertCase = mode == CaseConversionMode::Lower ? u_strToLower : u_strToUpper;
-    auto status = callBufferProducingFunction(convertCase, buffer, StringView { s }.upconvertedCharacters().get(), s.length(), locale.utf8().data());
+    auto status = callBufferProducingFunction(convertCase, buffer, StringView { s }.upconvertedCharacters().get(), s->length(), locale.utf8().data());
     if (U_FAILURE(status))
         return throwVMTypeError(globalObject, scope, String::fromLatin1(u_errorName(status)));
 
@@ -1645,28 +1172,30 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncToLocaleUpperCase, (JSGlobalObject* glob
     return toLocaleCase<CaseConversionMode::Upper>(globalObject, callFrame);
 }
 
-enum {
+enum class TrimKind : uint8_t {
     TrimStart = 1,
-    TrimEnd = 2
+    TrimEnd = 2,
+    TrimBoth = TrimStart | TrimEnd
 };
 
-static inline JSValue trimString(JSGlobalObject* globalObject, JSValue thisValue, int trimKind)
+template<TrimKind trimKind>
+static inline JSValue trimString(JSGlobalObject* globalObject, JSValue thisValue)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    if (!checkObjectCoercible(thisValue))
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwTypeError(globalObject, scope);
     String str = thisValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
     unsigned left = 0;
-    if (trimKind & TrimStart) {
+    if constexpr (static_cast<uint8_t>(trimKind) & static_cast<uint8_t>(TrimKind::TrimStart)) {
         while (left < str.length() && isStrWhiteSpace(str[left]))
             left++;
     }
     unsigned right = str.length();
-    if (trimKind & TrimEnd) {
+    if constexpr (static_cast<uint8_t>(trimKind) & static_cast<uint8_t>(TrimKind::TrimEnd)) {
         while (right > left && isStrWhiteSpace(str[right - 1]))
             right--;
     }
@@ -1681,19 +1210,19 @@ static inline JSValue trimString(JSGlobalObject* globalObject, JSValue thisValue
 JSC_DEFINE_HOST_FUNCTION(stringProtoFuncTrim, (JSGlobalObject* globalObject, CallFrame* callFrame))
 {
     JSValue thisValue = callFrame->thisValue();
-    return JSValue::encode(trimString(globalObject, thisValue, TrimStart | TrimEnd));
+    return JSValue::encode(trimString<TrimKind::TrimBoth>(globalObject, thisValue));
 }
 
 JSC_DEFINE_HOST_FUNCTION(stringProtoFuncTrimStart, (JSGlobalObject* globalObject, CallFrame* callFrame))
 {
     JSValue thisValue = callFrame->thisValue();
-    return JSValue::encode(trimString(globalObject, thisValue, TrimStart));
+    return JSValue::encode(trimString<TrimKind::TrimStart>(globalObject, thisValue));
 }
 
 JSC_DEFINE_HOST_FUNCTION(stringProtoFuncTrimEnd, (JSGlobalObject* globalObject, CallFrame* callFrame))
 {
     JSValue thisValue = callFrame->thisValue();
-    return JSValue::encode(trimString(globalObject, thisValue, TrimEnd));
+    return JSValue::encode(trimString<TrimKind::TrimEnd>(globalObject, thisValue));
 }
 
 static inline unsigned clampAndTruncateToUnsigned(double value, unsigned min, unsigned max)
@@ -1711,7 +1240,7 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncStartsWith, (JSGlobalObject* globalObjec
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSValue thisValue = callFrame->thisValue();
-    if (!checkObjectCoercible(thisValue))
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwVMTypeError(globalObject, scope);
 
     String stringToSearchIn = thisValue.toWTFString(globalObject);
@@ -1745,7 +1274,7 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncEndsWith, (JSGlobalObject* globalObject,
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSValue thisValue = callFrame->thisValue();
-    if (!checkObjectCoercible(thisValue))
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwVMTypeError(globalObject, scope);
 
     String stringToSearchIn = thisValue.toWTFString(globalObject);
@@ -1787,7 +1316,7 @@ static EncodedJSValue stringIncludesImpl(JSGlobalObject* globalObject, VM& vm, S
         RETURN_IF_EXCEPTION(scope, encodedJSValue());
     }
 
-    return JSValue::encode(jsBoolean(stringToSearchIn.find(searchString, start) != notFound));
+    return JSValue::encode(jsBoolean(StringView(stringToSearchIn).find(vm.adaptiveStringSearcherTables(), StringView(searchString), start) != notFound));
 }
 
 JSC_DEFINE_HOST_FUNCTION(stringProtoFuncIncludes, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -1796,7 +1325,7 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncIncludes, (JSGlobalObject* globalObject,
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSValue thisValue = callFrame->thisValue();
-    if (!checkObjectCoercible(thisValue))
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwVMTypeError(globalObject, scope);
 
     String stringToSearchIn = thisValue.toWTFString(globalObject);
@@ -1842,7 +1371,7 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncIterator, (JSGlobalObject* globalObject,
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSValue thisValue = callFrame->thisValue();
-    if (!checkObjectCoercible(thisValue))
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwVMTypeError(globalObject, scope);
     JSString* string = thisValue.toString(globalObject);
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
@@ -1850,23 +1379,6 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncIterator, (JSGlobalObject* globalObject,
 }
 
 enum class NormalizationForm { NFC, NFD, NFKC, NFKD };
-
-static constexpr bool normalizationAffects8Bit(NormalizationForm form)
-{
-    switch (form) {
-    case NormalizationForm::NFC:
-        return false;
-    case NormalizationForm::NFD:
-        return true;
-    case NormalizationForm::NFKC:
-        return false;
-    case NormalizationForm::NFKD:
-        return true;
-    default:
-        ASSERT_NOT_REACHED();
-    }
-    return true;
-}
 
 static const UNormalizer2* normalizer(NormalizationForm form)
 {
@@ -1896,35 +1408,45 @@ static JSValue normalize(JSGlobalObject* globalObject, JSString* string, Normali
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    auto viewWithString = string->viewWithUnderlyingString(globalObject);
+    auto view = string->view(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    StringView view = viewWithString.view;
-    if (view.is8Bit() && (!normalizationAffects8Bit(form) || charactersAreAllASCII(view.characters8(), view.length())))
+    // Latin-1 characters (U+0000..U+00FF) are left unaffected by NFC.
+    // ASCII characters (U+0000..U+007F) are left unaffected by all of the Normalization Forms
+    // https://unicode.org/reports/tr15/#Description_Norm
+    if (view->is8Bit() && (form == NormalizationForm::NFC || view->containsOnlyASCII()))
         RELEASE_AND_RETURN(scope, string);
+
+    // rdar://160634825
+    // ICU isn't able to handle large strings due to buffer length calculations potentially overflowing.
+    // We'll add a length check here to catch those cases ahead of time.
+    if (view->length() >= (1 << 30))
+        return throwOutOfMemoryError(globalObject, scope);
 
     const UNormalizer2* normalizer = JSC::normalizer(form);
 
     // Since ICU does not offer functions that can perform normalization or check for
     // normalization with input that is Latin-1, we need to upconvert to UTF-16 at this point.
-    auto characters = view.upconvertedCharacters();
+    auto characters = view->upconvertedCharacters();
 
     UErrorCode status = U_ZERO_ERROR;
-    UBool isNormalized = unorm2_isNormalized(normalizer, characters, view.length(), &status);
+    UBool isNormalized = unorm2_isNormalized(normalizer, characters, view->length(), &status);
     ASSERT(U_SUCCESS(status));
     if (isNormalized)
         RELEASE_AND_RETURN(scope, string);
 
-    int32_t normalizedStringLength = unorm2_normalize(normalizer, characters, view.length(), nullptr, 0, &status);
+    int32_t normalizedStringLength = unorm2_normalize(normalizer, characters, view->length(), nullptr, 0, &status);
+    if (isICUMemoryAllocationError(status))
+        return throwOutOfMemoryError(globalObject, scope);
     ASSERT(needsToGrowToProduceBuffer(status));
 
-    UChar* buffer;
+    std::span<char16_t> buffer;
     auto result = StringImpl::tryCreateUninitialized(normalizedStringLength, buffer);
     if (!result)
         return throwOutOfMemoryError(globalObject, scope);
 
     status = U_ZERO_ERROR;
-    unorm2_normalize(normalizer, characters, view.length(), buffer, normalizedStringLength, &status);
+    unorm2_normalize(normalizer, characters, view->length(), buffer.data(), buffer.size(), &status);
     ASSERT(U_SUCCESS(status));
 
     RELEASE_AND_RETURN(scope, jsString(vm, result.releaseNonNull()));
@@ -1936,7 +1458,7 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncNormalize, (JSGlobalObject* globalObject
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSValue thisValue = callFrame->thisValue();
-    if (!checkObjectCoercible(thisValue))
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
         return throwVMTypeError(globalObject, scope);
     JSString* string = thisValue.toString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
@@ -1962,4 +1484,154 @@ JSC_DEFINE_HOST_FUNCTION(stringProtoFuncNormalize, (JSGlobalObject* globalObject
     RELEASE_AND_RETURN(scope, JSValue::encode(normalize(globalObject, string, form)));
 }
 
+static inline std::optional<unsigned> illFormedIndex(std::span<const char16_t> characters)
+{
+    for (unsigned index = 0; index < characters.size(); ++index) {
+        char16_t character = characters[index];
+        if (!U16_IS_SURROGATE(character))
+            continue;
+
+        if (U16_IS_SURROGATE_TRAIL(character))
+            return index;
+
+        ASSERT(U16_IS_SURROGATE_LEAD(character));
+        if ((index + 1) == characters.size())
+            return index;
+        char16_t nextCharacter = characters[index + 1];
+
+        if (!U16_IS_SURROGATE(nextCharacter))
+            return index;
+
+        if (!U16_IS_SURROGATE_TRAIL(nextCharacter))
+            return index;
+
+        ++index; // Increment additionally.
+    }
+    return std::nullopt;
+}
+
+JSC_DEFINE_HOST_FUNCTION(stringProtoFuncIsWellFormed, (JSGlobalObject* globalObject, CallFrame* callFrame))
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    JSValue thisValue = callFrame->thisValue();
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
+        return throwVMTypeError(globalObject, scope);
+
+    // Latin-1 characters do not have surrogates.
+    if (thisValue.isString() && asString(thisValue)->is8Bit())
+        return JSValue::encode(jsBoolean(true));
+
+    String string = thisValue.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, { });
+
+    if (string.is8Bit())
+        return JSValue::encode(jsBoolean(true));
+    return JSValue::encode(jsBoolean(!illFormedIndex(string.span16())));
+}
+
+JSC_DEFINE_HOST_FUNCTION(stringProtoFuncToWellFormed, (JSGlobalObject* globalObject, CallFrame* callFrame))
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    JSValue thisValue = callFrame->thisValue();
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
+        return throwVMTypeError(globalObject, scope);
+
+    // Latin-1 characters do not have surrogates.
+    if (thisValue.isString() && asString(thisValue)->is8Bit())
+        return JSValue::encode(thisValue);
+
+    JSString* stringValue = thisValue.toString(globalObject);
+    RETURN_IF_EXCEPTION(scope, { });
+
+    if (stringValue->is8Bit())
+        return JSValue::encode(stringValue);
+
+    auto string = stringValue->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, { });
+
+    if (string->is8Bit())
+        return JSValue::encode(stringValue);
+
+    auto characters = string->span16();
+    auto firstIllFormedIndex = illFormedIndex(characters);
+    if (!firstIllFormedIndex)
+        return JSValue::encode(stringValue);
+
+    Vector<char16_t> buffer;
+    buffer.reserveInitialCapacity(characters.size());
+    buffer.append(characters.first(*firstIllFormedIndex));
+    for (unsigned index = firstIllFormedIndex.value(); index < characters.size(); ++index) {
+        char16_t character = characters[index];
+
+        if (!U16_IS_SURROGATE(character)) {
+            buffer.append(character);
+            continue;
+        }
+
+        if (U16_IS_SURROGATE_TRAIL(character)) {
+            buffer.append(replacementCharacter);
+            continue;
+        }
+
+        ASSERT(U16_IS_SURROGATE_LEAD(character));
+        if ((index + 1) == characters.size()) {
+            buffer.append(replacementCharacter);
+            continue;
+        }
+        char16_t nextCharacter = characters[index + 1];
+
+        if (!U16_IS_SURROGATE(nextCharacter)) {
+            buffer.append(replacementCharacter);
+            continue;
+        }
+
+        if (!U16_IS_SURROGATE_TRAIL(nextCharacter)) {
+            buffer.append(replacementCharacter);
+            continue;
+        }
+
+        buffer.append(character);
+        buffer.append(nextCharacter);
+        index += 1;
+    }
+
+    return JSValue::encode(jsString(vm, String::adopt(WTFMove(buffer))));
+}
+
+JSC_DEFINE_HOST_FUNCTION(stringProtoFuncAt, (JSGlobalObject* globalObject, CallFrame* callFrame))
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    JSValue thisValue = callFrame->thisValue();
+    if (!checkObjectCoercible(thisValue)) [[unlikely]]
+        return throwVMTypeError(globalObject, scope);
+    auto* thisString = thisValue.toString(globalObject);
+    RETURN_IF_EXCEPTION(scope, { });
+
+    auto view = thisString->view(globalObject);
+    RETURN_IF_EXCEPTION(scope, { });
+    uint32_t length = view->length();
+    JSValue argument0 = callFrame->argument(0);
+    if (argument0.isInt32()) [[likely]] {
+        int32_t i = argument0.asInt32();
+        int64_t k = i < 0 ? static_cast<int64_t>(length) + i : i;
+        if (k < length && k >= 0)
+            return JSValue::encode(jsSingleCharacterString(vm, view[k]));
+        return JSValue::encode(jsUndefined());
+    }
+    double i = argument0.toIntegerOrInfinity(globalObject);
+    RETURN_IF_EXCEPTION(scope, { });
+    double k = i < 0 ? length + i : i;
+    if (k < length && k >= 0)
+        return JSValue::encode(jsSingleCharacterString(vm, view[static_cast<unsigned>(k)]));
+    return JSValue::encode(jsUndefined());
+}
+
 } // namespace JSC
+
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_END

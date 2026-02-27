@@ -35,7 +35,10 @@
 #include "Options.h"
 #include "VMInspectorInlines.h"
 #include <wtf/DataLog.h>
-#include <wtf/OSLogPrintStream.h>
+
+#if OS(DARWIN)
+#include <wtf/darwin/OSLogPrintStream.h>
+#endif
 
 namespace JSC {
 namespace Integrity {
@@ -46,7 +49,7 @@ static constexpr bool verbose = false;
 
 PrintStream& logFile()
 {
-#if OS(DARWIN)
+#if OS(DARWIN) && !PLATFORM(JAVA) // OSLogPrintStream.cpp is removed
     static PrintStream* s_file;
     static std::once_flag once;
     std::call_once(once, [] {
@@ -60,6 +63,8 @@ PrintStream& logFile()
     return WTF::dataFile();
 #endif
 }
+
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 void logF(const char* format, ...)
 {
@@ -77,6 +82,8 @@ void logLnF(const char* format, ...)
     va_end(argList);
     logFile().println();
 }
+
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 
 Random::Random(VM& vm)
 {
@@ -121,17 +128,25 @@ void auditCellMinimallySlow(VM&, JSCell* cell)
 
 #if USE(JSVALUE64)
 
+#if ENABLE(EXTRA_INTEGRITY_CHECKS)
+// toJS will trigger an audit if ENABLE(EXTRA_INTEGRITY_CHECKS).
+#define DO_AUDIT(value) toJS(value)
+#else
+// Else, we'll need to explicit call doAudit.
+#define DO_AUDIT(value) doAudit(toJS(value))
+#endif
+
 JSContextRef doAudit(JSContextRef ctx)
 {
     IA_ASSERT(ctx, "NULL JSContextRef");
-    toJS(ctx); // toJS will trigger an audit.
+    DO_AUDIT(ctx);
     return ctx;
 }
 
 JSGlobalContextRef doAudit(JSGlobalContextRef ctx)
 {
     IA_ASSERT(ctx, "NULL JSGlobalContextRef");
-    toJS(ctx); // toJS will trigger an audit.
+    DO_AUDIT(ctx);
     return ctx;
 }
 
@@ -139,7 +154,7 @@ JSObjectRef doAudit(JSObjectRef objectRef)
 {
     if (!objectRef)
         return objectRef;
-    toJS(objectRef); // toJS will trigger an audit.
+    DO_AUDIT(objectRef);
     return objectRef;
 }
 
@@ -148,10 +163,12 @@ JSValueRef doAudit(JSValueRef valueRef)
 #if CPU(ADDRESS64)
     if (!valueRef)
         return valueRef;
-    toJS(valueRef); // toJS will trigger an audit.
+    DO_AUDIT(valueRef);
 #endif
     return valueRef;
 }
+
+#undef DO_AUDIT
 
 JSValue doAudit(JSValue value)
 {
@@ -172,7 +189,7 @@ bool Analyzer::analyzeVM(VM& vm, Analyzer::Action action)
     return true;
 }
 
-#if COMPILER(MSVC) || !VA_OPT_SUPPORTED
+#if !VA_OPT_SUPPORTED
 
 #define AUDIT_VERIFY(cond, format, ...) do { \
         IA_ASSERT_WITH_ACTION(cond, { \
@@ -184,7 +201,7 @@ bool Analyzer::analyzeVM(VM& vm, Analyzer::Action action)
         }); \
     } while (false)
 
-#else // not (COMPILER(MSVC) || !VA_OPT_SUPPORTED)
+#else // not !VA_OPT_SUPPORTED
 
 #define AUDIT_VERIFY(cond, format, ...) do { \
         IA_ASSERT_WITH_ACTION(cond, { \
@@ -196,7 +213,7 @@ bool Analyzer::analyzeVM(VM& vm, Analyzer::Action action)
         }, format __VA_OPT__(,) __VA_ARGS__); \
     } while (false)
 
-#endif // COMPILER(MSVC) || !VA_OPT_SUPPORTED
+#endif // !VA_OPT_SUPPORTED
 
 bool Analyzer::analyzeCell(VM& vm, JSCell* cell, Analyzer::Action action)
 {
@@ -258,7 +275,7 @@ bool Analyzer::analyzeCell(VM& vm, JSCell* cell, Analyzer::Action action)
         "cell %p cell.type %d structureID.bits 0x%x", cell, cellType, structureID.bits());
     if (action == Analyzer::Action::LogAndCrash) {
         // structure should be pointing to readable memory. Force a read.
-        WTF::opaque(*bitwise_cast<uintptr_t*>(structure));
+        WTF::opaque(*std::bit_cast<uintptr_t*>(structure));
     }
 
     const ClassInfo* classInfo = structure->classInfoForCells();
@@ -276,13 +293,6 @@ bool Analyzer::analyzeCell(VM& vm, JSCell* cell, Analyzer::Action action)
     if (cell->isObject()) {
         AUDIT_VERIFY(jsDynamicCast<JSObject*>(cell),
             "cell %p cell.type %d", cell, cell->type());
-
-        if (Gigacage::isEnabled(Gigacage::JSValue)) {
-            JSObject* object = bitwise_cast<JSObject*>(cell);
-            const Butterfly* butterfly = object->butterfly();
-            AUDIT_VERIFY(!butterfly || Gigacage::isCaged(Gigacage::JSValue, butterfly),
-                "cell %p cell.type %d butterfly %p", cell, cell->type(), butterfly);
-        }
     }
 
     return true;
@@ -293,7 +303,7 @@ bool Analyzer::analyzeCell(JSCell* cell, Analyzer::Action action)
     if (!cell)
         return cell;
 
-    JSValue value = JSValue::decode(static_cast<EncodedJSValue>(bitwise_cast<uintptr_t>(cell)));
+    JSValue value = JSValue::decode(static_cast<EncodedJSValue>(std::bit_cast<uintptr_t>(cell)));
     AUDIT_VERIFY(value.isCell(), "Invalid cell address: cell %p", cell);
 
     VM& vm = cell->vm();

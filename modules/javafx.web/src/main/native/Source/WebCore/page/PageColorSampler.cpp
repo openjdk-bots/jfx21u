@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2021 Apple Inc. All rights reserved.
+ * Copyright (C) 2021-2023 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -26,12 +26,14 @@
 #include "config.h"
 #include "PageColorSampler.h"
 
+#include "ColorHash.h"
+#include "ColorSerialization.h"
 #include "ContentfulPaintChecker.h"
 #include "Document.h"
+#include "DocumentInlines.h"
 #include "Element.h"
-#include "Frame.h"
+#include "FixedContainerEdges.h"
 #include "FrameSnapshotting.h"
-#include "FrameView.h"
 #include "HTMLCanvasElement.h"
 #include "HTMLIFrameElement.h"
 #include "HitTestRequest.h"
@@ -40,17 +42,22 @@
 #include "IntPoint.h"
 #include "IntRect.h"
 #include "IntSize.h"
+#include "LocalFrame.h"
+#include "LocalFrameInlines.h"
+#include "LocalFrameView.h"
 #include "Logging.h"
 #include "Node.h"
 #include "Page.h"
 #include "PixelBuffer.h"
 #include "RegistrableDomain.h"
 #include "RenderImage.h"
-#include "RenderObject.h"
-#include "RenderStyle.h"
+#include "RenderObjectInlines.h"
+#include "RenderStyleInlines.h"
 #include "Settings.h"
 #include "Styleable.h"
 #include "WebAnimation.h"
+#include <ranges>
+#include <wtf/HashCountedSet.h>
 #include <wtf/ListHashSet.h>
 #include <wtf/OptionSet.h>
 #include <wtf/Ref.h>
@@ -78,19 +85,17 @@ static bool isValidSampleLocation(Document& document, const IntPoint& location)
         if (is<RenderImage>(renderer) || renderer->style().hasBackgroundImage())
             return false;
 
-        if (!is<Element>(node))
+        RefPtr element = dynamicDowncast<Element>(node);
+        if (!element)
             continue;
 
-        auto& element = downcast<Element>(node);
-        auto styleable = Styleable::fromElement(element);
+        auto styleable = Styleable::fromElement(*element);
 
         // Skip nodes with animations as the sample may get an odd color if the animation is in-progress.
         if (styleable.hasRunningTransitions())
             return false;
         if (auto* animations = styleable.animations()) {
             for (auto& animation : *animations) {
-                if (!animation)
-                    continue;
                 if (animation->playState() == WebAnimation::PlayState::Running)
                     return false;
             }
@@ -98,11 +103,11 @@ static bool isValidSampleLocation(Document& document, const IntPoint& location)
 
         // Skip `<canvas>` but only if they've been drawn into. Guess this by seeing if there's already
         // a `CanvasRenderingContext`, which is only created by JavaScript.
-        if (is<HTMLCanvasElement>(element) && downcast<HTMLCanvasElement>(element).renderingContext())
+        if (RefPtr canvas = dynamicDowncast<HTMLCanvasElement>(*element); canvas && canvas->renderingContext())
             return false;
 
         // Skip 3rd-party `<iframe>` as the content likely won't match the rest of the page.
-        if (is<HTMLIFrameElement>(element) && !areRegistrableDomainsEqual(downcast<HTMLIFrameElement>(element).location(), document.url()))
+        if (is<HTMLIFrameElement>(*element))
             return false;
     }
 
@@ -120,7 +125,7 @@ static std::optional<Lab<float>> sampleColor(Document& document, IntPoint&& loca
     auto colorSpace = DestinationColorSpace::SRGB();
 
     ASSERT(document.view());
-    auto snapshot = snapshotFrameRect(document.view()->frame(), IntRect(location, IntSize(1, 1)), { { SnapshotFlags::ExcludeSelectionHighlighting, SnapshotFlags::PaintEverythingExcludingSelection }, PixelFormat::BGRA8, colorSpace });
+    auto snapshot = snapshotFrameRect(document.view()->protectedFrame(), IntRect(location, IntSize(1, 1)), { { SnapshotFlags::ExcludeSelectionHighlighting, SnapshotFlags::PaintEverythingExcludingSelection }, ImageBufferPixelFormat::BGRA8, colorSpace });
     if (!snapshot)
         return std::nullopt;
 
@@ -128,7 +133,7 @@ static std::optional<Lab<float>> sampleColor(Document& document, IntPoint&& loca
     if (!pixelBuffer)
         return std::nullopt;
 
-    if (pixelBuffer->sizeInBytes() < 4)
+    if (pixelBuffer->bytes().size() < 4)
         return std::nullopt;
 
     auto snapshotData = pixelBuffer->bytes();
@@ -145,7 +150,7 @@ static double colorDifference(const Lab<float>& lhs, const Lab<float>& rhs)
     return sqrt(pow(resolvedRightHandSide.lightness - resolvedLeftHandSide.lightness, 2) + pow(resolvedRightHandSide.a - resolvedLeftHandSide.a, 2) + pow(resolvedRightHandSide.b - resolvedLeftHandSide.b, 2));
 }
 
-static Lab<float> averageColor(Span<Lab<float>> colors)
+static Lab<float> averageColor(std::span<Lab<float>> colors)
 {
     ColorComponents<float, 3> totals { };
     for (auto color : colors)
@@ -167,11 +172,15 @@ std::optional<Color> PageColorSampler::sampleTop(Page& page)
         return Color();
     }
 
-    RefPtr mainDocument = page.mainFrame().document();
+    RefPtr localMainFrame = page.localMainFrame();
+    if (!localMainFrame)
+        return std::nullopt;
+
+    RefPtr mainDocument = localMainFrame->document();
     if (!mainDocument)
         return std::nullopt;
 
-    RefPtr frameView = page.mainFrame().view();
+    RefPtr frameView = localMainFrame->view();
     if (!frameView)
         return std::nullopt;
 
@@ -265,11 +274,122 @@ std::optional<Color> PageColorSampler::sampleTop(Page& page)
     }
 
     if (!nonMatchingColorIndex)
-        return averageColor(Span { samples }.subspan<1, numSamples - 1>());
+        return averageColor(std::span(samples).subspan<1, numSamples - 1>());
     else if (nonMatchingColorIndex == numSamples - 1)
-        return averageColor(Span { samples }.subspan<0, numSamples - 1>());
+        return averageColor(std::span(samples).subspan<0, numSamples - 1>());
     else
-        return averageColor(Span { samples });
+        return averageColor(std::span(samples));
+}
+
+bool PageColorSampler::colorsAreSimilar(const Color& a, const Color& b)
+{
+    static constexpr auto maxDistanceSquaredForSimilarColors = 36;
+    auto [redA, greenA, blueA, alphaA] = a.toResolvedColorComponentsInColorSpace(DestinationColorSpace::SRGB());
+    auto [redB, greenB, blueB, alphaB] = b.toResolvedColorComponentsInColorSpace(DestinationColorSpace::SRGB());
+    auto distance = pow(255 * (redA - redB), 2) + pow(255 * (greenA - greenB), 2) + pow(255 * (blueA - blueB), 2);
+    return distance <= maxDistanceSquaredForSimilarColors;
+}
+
+Variant<PredominantColorType, Color> PageColorSampler::predominantColor(Page& page, const LayoutRect& absoluteRect)
+{
+    RefPtr frame = page.localMainFrame();
+    if (!frame)
+        return PredominantColorType::None;
+
+    RefPtr view = frame->view();
+    if (!view)
+        return PredominantColorType::None;
+
+    RefPtr document = frame->document();
+    if (!document)
+        return PredominantColorType::None;
+
+    static constexpr OptionSet snapshotFlags {
+        SnapshotFlags::ExcludeSelectionHighlighting,
+        SnapshotFlags::PaintEverythingExcludingSelection,
+        SnapshotFlags::ExcludeReplacedContentExceptForIFrames,
+        SnapshotFlags::ExcludeText,
+        SnapshotFlags::FixedAndStickyLayersOnly,
+    };
+
+    auto colorSpace = DestinationColorSpace::SRGB();
+    auto snapshot = snapshotFrameRect(*frame, snappedIntRect(absoluteRect), { snapshotFlags, ImageBufferPixelFormat::BGRA8, colorSpace });
+    if (!snapshot)
+        return PredominantColorType::None;
+
+    auto pixelBuffer = snapshot->getPixelBuffer({ AlphaPremultiplication::Unpremultiplied, PixelFormat::BGRA8, colorSpace }, { { }, snapshot->truncatedLogicalSize() });
+    if (!pixelBuffer)
+        return PredominantColorType::None;
+
+    static constexpr auto sampleCount = 29;
+    static constexpr auto minimumSampleCountForPredominantColor = 0.67 * sampleCount;
+    static constexpr auto bytesPerPixel = 4;
+
+    auto isNearlyTransparent = [](const Color& color) {
+        return color.alphaAsFloat() < nearlyTransparentAlphaThreshold;
+    };
+
+    auto numberOfBytes = pixelBuffer->bytes().size();
+    auto numberOfPixels = numberOfBytes / bytesPerPixel;
+    if (numberOfPixels <= sampleCount)
+        return PredominantColorType::None;
+
+    auto byteSamplingInterval = bytesPerPixel * (numberOfPixels / (sampleCount - 1));
+    auto pixels = pixelBuffer->bytes();
+    HashCountedSet<Color> colorDistribution;
+    for (uint64_t i = 0; i < numberOfBytes; i += byteSamplingInterval) {
+        auto color = Color { SRGBA<uint8_t> { pixels[i + 2], pixels[i + 1], pixels[i], pixels[i + 3] } };
+        if (!color.isVisible())
+            continue;
+
+        colorDistribution.add(color);
+    }
+
+    if (colorDistribution.isEmpty())
+        return PredominantColorType::None;
+
+    for (auto& [color, count] : colorDistribution) {
+        if (count > minimumSampleCountForPredominantColor) {
+            if (isNearlyTransparent(color))
+                return PredominantColorType::None;
+
+            return { WTFMove(color) };
+    }
+    }
+
+    using PairType = std::pair<Color, unsigned>;
+    Vector<PairType> colorsByDescendingFrequency;
+    colorsByDescendingFrequency.reserveInitialCapacity(colorDistribution.size());
+    for (auto& [color, count] : colorDistribution)
+        colorsByDescendingFrequency.append({ color, count });
+
+    std::ranges::stable_sort(colorsByDescendingFrequency, std::ranges::greater { }, &PairType::second);
+
+    std::optional<Color> mostFrequentColor;
+    unsigned mostFrequentColorCount = 0;
+
+    // FIXME: This doesn't account for the case where a predominant color is not similar to the color with the highest frequency.
+    for (auto& [color, count] : colorsByDescendingFrequency) {
+        if (!mostFrequentColor) {
+            mostFrequentColor = color;
+            mostFrequentColorCount = count;
+            continue;
+        }
+
+        if (!colorsAreSimilar(*mostFrequentColor, color))
+            continue;
+
+        mostFrequentColorCount += count;
+
+        if (mostFrequentColorCount > minimumSampleCountForPredominantColor) {
+            if (isNearlyTransparent(*mostFrequentColor))
+                return PredominantColorType::None;
+
+            return { WTFMove(*mostFrequentColor) };
+    }
+    }
+
+    return PredominantColorType::Multiple;
 }
 
 } // namespace WebCore

@@ -54,7 +54,7 @@ JSC_DEFINE_HOST_FUNCTION(callWeakSet, (JSGlobalObject* globalObject, CallFrame*)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    return JSValue::encode(throwConstructorCannotBeCalledAsFunctionTypeError(globalObject, scope, "WeakSet"));
+    return JSValue::encode(throwConstructorCannotBeCalledAsFunctionTypeError(globalObject, scope, "WeakSet"_s));
 }
 
 JSC_DEFINE_HOST_FUNCTION(constructWeakSet, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -83,10 +83,11 @@ JSC_DEFINE_HOST_FUNCTION(constructWeakSet, (JSGlobalObject* globalObject, CallFr
     scope.release();
     forEachInIterable(globalObject, iterable, [&](VM&, JSGlobalObject* globalObject, JSValue nextValue) {
         if (canPerformFastAdd) {
-            if (nextValue.isObject())
-                weakSet->add(vm, asObject(nextValue));
-            else
+            if (!canBeHeldWeakly(nextValue)) [[unlikely]] {
                 throwTypeError(asObject(adderFunction)->globalObject(), scope, WeakSetInvalidValueError);
+            return;
+        }
+            weakSet->add(vm, nextValue.asCell());
             return;
         }
 

@@ -42,7 +42,9 @@
 #include "pas_stream.h"
 #include "pas_thread_local_cache_layout.h"
 #include "pas_utility_heap.h"
+#if !PAS_OS(WINDOWS)
 #include <unistd.h>
+#endif
 
 pas_segregated_size_directory* pas_segregated_size_directory_create(
     pas_segregated_heap* heap,
@@ -52,7 +54,7 @@ pas_segregated_size_directory* pas_segregated_size_directory_create(
     const pas_segregated_page_config* page_config,
     pas_segregated_size_directory_creation_mode creation_mode)
 {
-    static const bool verbose = false;
+    static const bool verbose = PAS_SHOULD_LOG(PAS_LOG_SEGREGATED_HEAPS);
 
     pas_segregated_size_directory* result;
     pas_segregated_page_config_kind page_config_kind;
@@ -351,7 +353,7 @@ void pas_segregated_size_directory_enable_exclusive_views(
 
     alloc_bits_bytes = pas_segregated_page_config_num_alloc_bytes(page_config);
     full_alloc_bits = pas_immortal_heap_allocate_with_manual_alignment(
-        alloc_bits_bytes, sizeof(unsigned),
+        alloc_bits_bytes, PAS_MAX(PAS_INTERNAL_MIN_ALIGN, sizeof(unsigned)),
         "pas_segregated_size_directory_data/full_alloc_bits",
         pas_object_allocation);
     pas_compact_tagged_unsigned_ptr_store(&data->full_alloc_bits, full_alloc_bits);
@@ -392,7 +394,7 @@ void pas_segregated_size_directory_enable_exclusive_views(
 
         full_use_counts = pas_immortal_heap_allocate_with_manual_alignment(
             num_granules * sizeof(pas_page_granule_use_count),
-            sizeof(pas_page_granule_use_count),
+            PAS_MAX(PAS_INTERNAL_MIN_ALIGN, sizeof(pas_page_granule_use_count)),
             "pas_extended_segregated_size_directory_data/full_use_counts",
             pas_object_allocation);
 
@@ -520,7 +522,7 @@ pas_segregated_size_directory_select_allocator_slow(
 static pas_segregated_view take_first_eligible_direct_create_new_view_callback(
     pas_segregated_directory_iterate_config* config)
 {
-    static const bool verbose = false;
+    static const bool verbose = PAS_SHOULD_LOG(PAS_LOG_SEGREGATED_HEAPS);
 
     pas_segregated_size_directory* size_directory;
     pas_segregated_view view;
@@ -571,7 +573,7 @@ static pas_segregated_view take_first_eligible_direct_create_new_view_callback(
 pas_segregated_view pas_segregated_size_directory_take_first_eligible(
     pas_segregated_size_directory* size_directory)
 {
-    static const bool verbose = false;
+    static const bool verbose = PAS_SHOULD_LOG(PAS_LOG_SEGREGATED_HEAPS);
 
     pas_segregated_directory* directory;
     pas_segregated_directory_iterate_config config;
@@ -622,7 +624,7 @@ take_last_empty_should_consider_view_parallel(
 static bool
 take_last_empty_consider_view(pas_segregated_directory_iterate_config* config)
 {
-    static const bool verbose = false;
+    static const bool verbose = PAS_SHOULD_LOG(PAS_LOG_SEGREGATED_HEAPS);
 
     /* We put our take_last_empty logic in consider_view because should_consider_view_parallel
        cannot really tell if a page can be taken. */
@@ -728,7 +730,8 @@ take_last_empty_consider_view(pas_segregated_directory_iterate_config* config)
     PAS_ASSERT(!PAS_SEGREGATED_DIRECTORY_GET_BIT(directory, index, eligible));
 
     /* It's totally possible that the empty bit got set again. We should clear it for sure now. */
-    PAS_SEGREGATED_DIRECTORY_SET_BIT(directory, index, empty, false);
+    bool result = PAS_SEGREGATED_DIRECTORY_SET_BIT(directory, index, empty, false);
+    PAS_UNUSED_PARAM(result);
 
     PAS_TESTING_ASSERT(pas_segregated_page_qualifies_for_decommit(page, my_page_config));
 

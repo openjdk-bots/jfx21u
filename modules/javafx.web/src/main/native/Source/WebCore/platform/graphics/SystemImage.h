@@ -25,7 +25,8 @@
 
 #pragma once
 
-#include <wtf/RefCounted.h>
+#include <wtf/TZoneMallocInlines.h>
+#include <wtf/ThreadSafeRefCounted.h>
 
 namespace WebCore {
 
@@ -34,16 +35,18 @@ class GraphicsContext;
 
 enum class SystemImageType : uint8_t {
 #if ENABLE(APPLE_PAY)
-    ApplePayButton,
     ApplePayLogo,
 #endif
 #if USE(SYSTEM_PREVIEW)
     ARKitBadge,
 #endif
+#if USE(APPKIT)
+    AppKitControl,
+#endif
 };
 
-class WEBCORE_EXPORT SystemImage : public RefCounted<SystemImage> {
-    WTF_MAKE_FAST_ALLOCATED;
+class WEBCORE_EXPORT SystemImage : public ThreadSafeRefCounted<SystemImage> {
+    WTF_MAKE_TZONE_ALLOCATED_INLINE(SystemImage);
 public:
     virtual ~SystemImage() = default;
 
@@ -62,20 +65,3 @@ private:
 };
 
 } // namespace WebCore
-
-namespace WTF {
-
-template<> struct EnumTraits<WebCore::SystemImageType> {
-    using values = EnumValues<
-        WebCore::SystemImageType
-#if ENABLE(APPLE_PAY)
-        , WebCore::SystemImageType::ApplePayButton,
-        WebCore::SystemImageType::ApplePayLogo
-#endif
-#if USE(SYSTEM_PREVIEW)
-        , WebCore::SystemImageType::ARKitBadge
-#endif
-    >;
-};
-
-} // namespace WTF

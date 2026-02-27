@@ -26,6 +26,7 @@
 #pragma once
 
 #include "FileSystemHandleIdentifier.h"
+#include "StorageEstimate.h"
 #include <wtf/CompletionHandler.h>
 #include <wtf/ThreadSafeRefCounted.h>
 
@@ -44,6 +45,8 @@ public:
     using DirectoryInfo = std::pair<FileSystemHandleIdentifier, RefPtr<FileSystemStorageConnection>>;
     using GetDirectoryCallback = CompletionHandler<void(ExceptionOr<DirectoryInfo>&&)>;
     virtual void fileSystemGetDirectory(ClientOrigin&&, GetDirectoryCallback&&) = 0;
+    using GetEstimateCallback = CompletionHandler<void(ExceptionOr<StorageEstimate>&&)>;
+    virtual void getEstimate(ClientOrigin&&, GetEstimateCallback&&) = 0;
 };
 
 } // namespace WebCore

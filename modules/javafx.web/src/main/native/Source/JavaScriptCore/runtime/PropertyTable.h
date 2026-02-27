@@ -23,6 +23,7 @@
 #include "JSExportMacros.h"
 #include "PropertyOffset.h"
 #include "Structure.h"
+#include "VM.h"
 #include "WriteBarrier.h"
 #include <wtf/HashTable.h>
 #include <wtf/MathExtras.h>
@@ -35,6 +36,8 @@
 #define DUMP_PROPERTYMAP_COLLISIONS 0
 
 #define PROPERTY_MAP_DELETED_ENTRY_KEY ((UniquedStringImpl*)1)
+
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 namespace JSC {
 
@@ -56,27 +59,6 @@ struct PropertyTableStats {
 JS_EXPORT_PRIVATE extern PropertyTableStats* propertyTableStats;
 
 #endif
-
-inline constexpr bool isPowerOf2(unsigned v)
-{
-    return hasOneBitSet(v);
-}
-
-inline constexpr unsigned nextPowerOf2(unsigned v)
-{
-    // Taken from http://www.cs.utk.edu/~vose/c-stuff/bithacks.html
-    // Devised by Sean Anderson, Sepember 14, 2001
-
-    v--;
-    v |= v >> 1;
-    v |= v >> 2;
-    v |= v >> 4;
-    v |= v >> 8;
-    v |= v >> 16;
-    v++;
-
-    return v;
-}
 
 // compact <-> non-compact PropertyTable
 // We need to maintain two things, one is PropertyOffset and one is unsigned index in index buffer of PropertyTable.
@@ -113,16 +95,13 @@ public:
         return &vm.propertyTableSpace();
     }
 
-    static constexpr bool needsDestruction = true;
+    static constexpr DestructionMode needsDestruction = NeedsDestruction;
     static void destroy(JSCell*);
     DECLARE_VISIT_CHILDREN;
 
     DECLARE_EXPORT_INFO;
 
-    static Structure* createStructure(VM& vm, JSGlobalObject* globalObject, JSValue prototype)
-    {
-        return Structure::create(vm, globalObject, prototype, TypeInfo(CellType, StructureFlags), info());
-    }
+    inline static Structure* createStructure(VM&, JSGlobalObject*, JSValue);
 
     using KeyType = UniquedStringImpl*;
     using ValueType = PropertyTableEntry;
@@ -143,6 +122,16 @@ public:
 
     PropertyOffset renumberPropertyOffsets(JSObject*, unsigned inlineCapacity, Vector<JSValue>&);
 
+    struct FindResult {
+        unsigned entryIndex;
+        unsigned index;
+        PropertyOffset offset;
+        unsigned attributes;
+    };
+
+    FindResult find(const KeyType&);
+    std::tuple<PropertyOffset, unsigned, bool> addAfterFind(VM&, const ValueType& entry, FindResult&&);
+
     void seal();
     void freeze();
 
@@ -161,7 +150,7 @@ public:
     // Used to maintain a list of unused entries in the property storage.
     void clearDeletedOffsets();
     bool hasDeletedOffset();
-    PropertyOffset getDeletedOffset();
+    PropertyOffset takeDeletedOffset();
     void addDeletedOffset(PropertyOffset);
 
     PropertyOffset nextOffset(PropertyOffset inlineCapacity);
@@ -228,15 +217,6 @@ private:
 
     void remove(VM&, KeyType, unsigned entryIndex, unsigned index);
 
-    struct FindResult {
-        unsigned entryIndex;
-        unsigned index;
-        PropertyOffset offset;
-        unsigned attributes;
-    };
-
-    FindResult find(const KeyType&);
-
     template<typename Index, typename Entry>
     ALWAYS_INLINE FindResult findImpl(const Index*, const Entry*, const KeyType&);
 
@@ -248,19 +228,19 @@ private:
     // The table of values lies after the hash index.
     static CompactPropertyTableEntry* tableFromIndexVector(uint8_t* index, unsigned indexSize)
     {
-        return bitwise_cast<CompactPropertyTableEntry*>(index + indexSize);
+        return std::bit_cast<CompactPropertyTableEntry*>(index + indexSize);
     }
     static const CompactPropertyTableEntry* tableFromIndexVector(const uint8_t* index, unsigned indexSize)
     {
-        return bitwise_cast<const CompactPropertyTableEntry*>(index + indexSize);
+        return std::bit_cast<const CompactPropertyTableEntry*>(index + indexSize);
     }
     static PropertyTableEntry* tableFromIndexVector(uint32_t* index, unsigned indexSize)
     {
-        return bitwise_cast<PropertyTableEntry*>(index + indexSize);
+        return std::bit_cast<PropertyTableEntry*>(index + indexSize);
     }
     static const PropertyTableEntry* tableFromIndexVector(const uint32_t* index, unsigned indexSize)
     {
-        return bitwise_cast<const PropertyTableEntry*>(index + indexSize);
+        return std::bit_cast<const PropertyTableEntry*>(index + indexSize);
     }
 
     CompactPropertyTableEntry* tableFromIndexVector(uint8_t* index) { return tableFromIndexVector(index, m_indexSize); }
@@ -293,8 +273,8 @@ private:
     static ALWAYS_INLINE auto withIndexVector(uintptr_t indexVector, Func&& function) -> decltype(auto)
     {
         if (indexVector & isCompactFlag)
-            return function(bitwise_cast<uint8_t*>(indexVector & indexVectorMask));
-        return function(bitwise_cast<uint32_t*>(indexVector & indexVectorMask));
+            return function(std::bit_cast<uint8_t*>(indexVector & indexVectorMask));
+        return function(std::bit_cast<uint32_t*>(indexVector & indexVectorMask));
     }
 
     template<typename Func>
@@ -321,13 +301,15 @@ template<typename Index, typename Entry>
 PropertyTable::FindResult PropertyTable::findImpl(const Index* indexVector, const Entry* table, const KeyType& key)
 {
     unsigned hash = IdentifierRepHash::hash(key);
+    unsigned indexMask = m_indexMask;
+    unsigned probeCount = 0;
+    unsigned index = hash & indexMask;
 
 #if DUMP_PROPERTYMAP_STATS
     ++propertyTableStats->numFinds;
 #endif
 
     while (true) {
-        unsigned index = hash & m_indexMask;
         unsigned entryIndex = indexVector[index];
         if (entryIndex == EmptyEntryIndex)
             return FindResult { entryIndex, index, invalidOffset, 0 };
@@ -346,7 +328,8 @@ PropertyTable::FindResult PropertyTable::findImpl(const Index* indexVector, cons
         dataLog("Collided with ", entry.key(), "(", IdentifierRepHash::hash(entry.key()), ")\n");
 #endif
 
-        hash++;
+        ++probeCount;
+        index = (index + probeCount) & indexMask;
     }
 }
 
@@ -380,7 +363,11 @@ inline std::tuple<PropertyOffset, unsigned, bool> WARN_UNUSED_RETURN PropertyTab
     FindResult result = find(entry.key());
     if (result.offset != invalidOffset)
         return std::tuple { result.offset, result.attributes, false };
+    return addAfterFind(vm, entry, WTFMove(result));
+}
 
+ALWAYS_INLINE std::tuple<PropertyOffset, unsigned, bool> PropertyTable::addAfterFind(VM& vm, const ValueType& entry, FindResult&& result)
+{
 #if DUMP_PROPERTYMAP_STATS
     ++propertyTableStats->numAdds;
 #endif
@@ -478,11 +465,9 @@ inline bool PropertyTable::hasDeletedOffset()
     return m_deletedOffsets && !m_deletedOffsets->isEmpty();
 }
 
-inline PropertyOffset PropertyTable::getDeletedOffset()
+inline PropertyOffset PropertyTable::takeDeletedOffset()
 {
-    PropertyOffset offset = m_deletedOffsets->last();
-    m_deletedOffsets->removeLast();
-    return offset;
+    return m_deletedOffsets->takeLast();
 }
 
 inline void PropertyTable::addDeletedOffset(PropertyOffset offset)
@@ -496,7 +481,7 @@ inline void PropertyTable::addDeletedOffset(PropertyOffset offset)
 inline PropertyOffset PropertyTable::nextOffset(PropertyOffset inlineCapacity)
 {
     if (hasDeletedOffset())
-        return getDeletedOffset();
+        return takeDeletedOffset();
 
     return offsetForPropertyNumber(size(), inlineCapacity);
 }
@@ -532,13 +517,26 @@ inline void PropertyTable::reinsert(Index* indexVector, Entry* table, const Valu
     // Used to insert a value known not to be in the table, and where
     // we know capacity to be available.
     ASSERT(canInsert(entry));
-    FindResult result = findImpl(indexVector, table, entry.key());
-    ASSERT(result.offset == invalidOffset);
-    ASSERT(result.entryIndex == EmptyEntryIndex);
+
+    unsigned hash = IdentifierRepHash::hash(entry.key());
+    unsigned indexMask = m_indexMask;
+    unsigned probeCount = 0;
+    unsigned index = hash & indexMask;
+
+    // Reinsert must not conflict with the keys since all entries are existing ones.
+    // Plus, there is no deleted entries too. We should just check emptyness, that's it.
+    while (true) {
+        unsigned entryIndex = indexVector[index];
+        if (entryIndex == EmptyEntryIndex)
+            break;
+        ASSERT(table[entryIndex - 1].key() != entry.key());
+        ++probeCount;
+        index = (index + probeCount) & indexMask;
+    }
 
     ASSERT(!isCompact() || usedCount() < UINT8_MAX);
     unsigned entryIndex = usedCount() + 1;
-    indexVector[result.index] = entryIndex;
+    indexVector[index] = entryIndex;
     table[entryIndex - 1] = entry;
 
     ++m_keyCount;
@@ -582,7 +580,7 @@ inline void PropertyTable::rehash(VM& vm, unsigned newCapacity, bool canStayComp
 
     size_t newDataSize = dataSize(this->isCompact());
     if (oldDataSize < newDataSize)
-        vm.heap.reportExtraMemoryAllocated(newDataSize - oldDataSize);
+        vm.heap.reportExtraMemoryAllocated(this, newDataSize - oldDataSize);
 }
 
 inline unsigned PropertyTable::tableCapacity() const { return m_indexSize >> 1; }
@@ -619,24 +617,24 @@ inline size_t PropertyTable::dataSize(bool isCompact)
 
 ALWAYS_INLINE uintptr_t PropertyTable::allocateIndexVector(bool isCompact, unsigned indexSize)
 {
-    return bitwise_cast<uintptr_t>(PropertyTableMalloc::malloc(PropertyTable::dataSize(isCompact, indexSize))) | (isCompact ? isCompactFlag : 0);
+    return std::bit_cast<uintptr_t>(PropertyTableMalloc::malloc(PropertyTable::dataSize(isCompact, indexSize))) | (isCompact ? isCompactFlag : 0);
 }
 
 ALWAYS_INLINE uintptr_t PropertyTable::allocateZeroedIndexVector(bool isCompact, unsigned indexSize)
 {
-    return bitwise_cast<uintptr_t>(PropertyTableMalloc::zeroedMalloc(PropertyTable::dataSize(isCompact, indexSize))) | (isCompact ? isCompactFlag : 0);
+    return std::bit_cast<uintptr_t>(PropertyTableMalloc::zeroedMalloc(PropertyTable::dataSize(isCompact, indexSize))) | (isCompact ? isCompactFlag : 0);
 }
 
 ALWAYS_INLINE void PropertyTable::destroyIndexVector(uintptr_t indexVector)
 {
-    PropertyTableMalloc::free(bitwise_cast<void*>(indexVector & indexVectorMask));
+    PropertyTableMalloc::free(std::bit_cast<void*>(indexVector & indexVectorMask));
 }
 
 inline unsigned PropertyTable::sizeForCapacity(unsigned capacity)
 {
     if (capacity < MinimumTableSize / 2)
         return MinimumTableSize;
-    return nextPowerOf2(capacity + 1) * 2;
+    return roundUpToPowerOfTwo(capacity + 1) * 2;
 }
 
 inline bool PropertyTable::canInsert(const ValueType& entry)
@@ -664,3 +662,5 @@ inline void PropertyTable::forEachProperty(const Functor& functor) const
 }
 
 } // namespace JSC
+
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_END

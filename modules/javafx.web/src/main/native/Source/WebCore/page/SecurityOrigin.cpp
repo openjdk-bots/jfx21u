@@ -32,16 +32,17 @@
 #include "BlobURL.h"
 #include "LegacySchemeRegistry.h"
 #include "OriginAccessEntry.h"
-#include "PublicSuffix.h"
-#include "RuntimeApplicationChecks.h"
+#include "PublicSuffixStore.h"
 #include "SecurityPolicy.h"
 #include <pal/text/TextEncoding.h>
 #include "ThreadableBlobRegistry.h"
 #include <wtf/FileSystem.h>
 #include <wtf/MainThread.h>
 #include <wtf/NeverDestroyed.h>
+#include <wtf/RuntimeApplicationChecks.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/URL.h>
+#include <wtf/text/MakeString.h>
 #include <wtf/text/StringBuilder.h>
 
 #if PLATFORM(COCOA)
@@ -52,36 +53,9 @@ namespace WebCore {
 
 constexpr unsigned maximumURLSize = 0x04000000;
 
-static bool schemeRequiresHost(const URL& url)
-{
-    // We expect URLs with these schemes to have authority components. If the
-    // URL lacks an authority component, we get concerned and mark the origin
-    // as unique.
-    return url.protocolIsInHTTPFamily() || url.protocolIs("ftp"_s);
-}
-
 bool SecurityOrigin::shouldIgnoreHost(const URL& url)
 {
-    return url.protocolIsData() || url.protocolIsAbout() || url.protocolIsJavaScript() || url.protocolIs("file"_s);
-}
-
-bool SecurityOrigin::shouldUseInnerURL(const URL& url)
-{
-    // FIXME: Blob URLs don't have inner URLs. Their form is "blob:<inner-origin>/<UUID>", so treating the part after "blob:" as a URL is incorrect.
-    if (url.protocolIsBlob())
-        return true;
-    UNUSED_PARAM(url);
-    return false;
-}
-
-// In general, extracting the inner URL varies by scheme. It just so happens
-// that all the URL schemes we currently support that use inner URLs for their
-// security origin can be parsed using this algorithm.
-URL SecurityOrigin::extractInnerURL(const URL& url)
-{
-    // FIXME: Update this callsite to use the innerURL member function when
-    // we finish implementing it.
-    return URL { PAL::decodeURLEscapeSequences(url.path()) };
+    return url.protocolIsData() || url.protocolIsAbout() || url.protocolIsJavaScript() || url.protocolIsFile();
 }
 
 static RefPtr<SecurityOrigin> getCachedOrigin(const URL& url)
@@ -89,46 +63,6 @@ static RefPtr<SecurityOrigin> getCachedOrigin(const URL& url)
     if (url.protocolIsBlob())
         return ThreadableBlobRegistry::getCachedOrigin(url);
     return nullptr;
-}
-
-static bool shouldTreatAsUniqueOrigin(const URL& url)
-{
-    if (!url.isValid())
-        return true;
-
-    // FIXME: Do we need to unwrap the URL further?
-    URL innerURL = SecurityOrigin::shouldUseInnerURL(url) ? SecurityOrigin::extractInnerURL(url) : url;
-    if (!innerURL.isValid())
-        return true;
-
-    // For edge case URLs that were probably misparsed, make sure that the origin is unique.
-    // This is an additional safety net against bugs in URL parsing, and for network back-ends that parse URLs differently,
-    // and could misinterpret another component for hostname.
-    if (schemeRequiresHost(innerURL) && innerURL.host().isEmpty())
-        return true;
-
-    if (LegacySchemeRegistry::shouldTreatURLSchemeAsNoAccess(innerURL.protocol()))
-        return true;
-
-    // https://url.spec.whatwg.org/#origin with some additions
-    if (url.hasSpecialScheme()
-#if PLATFORM(COCOA)
-        || !linkedOnOrAfterSDKWithBehavior(SDKAlignedBehavior::NullOriginForNonSpecialSchemedURLs)
-        || url.protocolIs("applewebdata"_s)
-        || url.protocolIs("x-apple-ql-id"_s)
-        || url.protocolIs("x-apple-ql-id2"_s)
-        || url.protocolIs("x-apple-ql-magic"_s)
-#endif
-#if PLATFORM(GTK) || PLATFORM(WPE)
-        || url.protocolIs("resource"_s)
-#if ENABLE(PDFJS)
-        || url.protocolIs("webkit-pdfjs-viewer"_s)
-#endif
-#endif
-        || url.protocolIs("blob"_s))
-        return false;
-
-    return !LegacySchemeRegistry::schemeIsHandledBySchemeHandler(url.protocol());
 }
 
 static bool isLoopbackIPAddress(StringView host)
@@ -175,15 +109,15 @@ bool shouldTreatAsPotentiallyTrustworthy(const URL& url)
     return shouldTreatAsPotentiallyTrustworthy(url.protocol(), url.host());
 }
 
-SecurityOrigin::SecurityOrigin(const URL& url)
-    : m_data(SecurityOriginData::fromURL(url))
-    , m_isLocal(LegacySchemeRegistry::shouldTreatURLSchemeAsLocal(m_data.protocol))
+void SecurityOrigin::initializeShared(const URL& url)
 {
-    // document.domain starts as m_data.host, but can be set by the DOM.
-    m_domain = m_data.host;
+    m_isLocal = LegacySchemeRegistry::shouldTreatURLSchemeAsLocal(m_data.protocol());
 
-    if (m_data.port && WTF::isDefaultPortForProtocol(m_data.port.value(), m_data.protocol))
-        m_data.port = std::nullopt;
+    // document.domain starts as m_data.host, but can be set by the DOM.
+    m_domain = m_data.host();
+
+    if (m_data.port() && WTF::isDefaultPortForProtocol(m_data.port().value(), m_data.protocol()))
+        m_data.setPort(std::nullopt);
 
     // By default, only local SecurityOrigins can load local resources.
     m_canLoadLocalResources = isLocal();
@@ -192,10 +126,21 @@ SecurityOrigin::SecurityOrigin(const URL& url)
         m_filePath = url.fileSystemPath(); // In case enforceFilePathSeparation() is called.
 }
 
+SecurityOrigin::SecurityOrigin(const URL& url)
+    : m_data(SecurityOriginData::fromURL(url))
+{
+    initializeShared(url);
+}
+
+SecurityOrigin::SecurityOrigin(SecurityOriginData&& data)
+    : m_data(WTFMove(data))
+{
+    initializeShared(m_data.toURL());
+}
+
 SecurityOrigin::SecurityOrigin()
-    : m_data { emptyString(), emptyString(), std::nullopt }
+    : m_data { SecurityOriginData::createOpaque() }
     , m_domain { emptyString() }
-    , m_uniqueOriginIdentifier { UniqueOriginIdentifier::generateThreadSafe() }
     , m_isPotentiallyTrustworthy { false }
 {
 }
@@ -204,7 +149,6 @@ SecurityOrigin::SecurityOrigin(const SecurityOrigin* other)
     : m_data { other->m_data.isolatedCopy() }
     , m_domain { other->m_domain.isolatedCopy() }
     , m_filePath { other->m_filePath.isolatedCopy() }
-    , m_uniqueOriginIdentifier { other->m_uniqueOriginIdentifier }
     , m_universalAccess { other->m_universalAccess }
     , m_domainWasSetInDOM { other->m_domainWasSetInDOM }
     , m_canLoadLocalResources { other->m_canLoadLocalResources }
@@ -217,28 +161,63 @@ SecurityOrigin::SecurityOrigin(const SecurityOrigin* other)
 
 Ref<SecurityOrigin> SecurityOrigin::create(const URL& url)
 {
-    if (RefPtr<SecurityOrigin> cachedOrigin = getCachedOrigin(url))
-        return cachedOrigin.releaseNonNull();
+    if (url.protocolIsBlob())
+        return createForBlobURL(url);
 
-    if (shouldTreatAsUniqueOrigin(url))
+    if (SecurityOriginData::shouldTreatAsOpaqueOrigin(url))
         return adoptRef(*new SecurityOrigin);
-
-    if (shouldUseInnerURL(url))
-        return adoptRef(*new SecurityOrigin(extractInnerURL(url)));
 
     return adoptRef(*new SecurityOrigin(url));
 }
 
-Ref<SecurityOrigin> SecurityOrigin::createUnique()
+inline bool isSafelistedBlobProtocol(const URL& url)
+{
+    if (!url.isValid())
+        return false;
+
+    // FIXME: we ought to assert we're in WebKitLegacy or a web content process as per 263652@main,
+    // except that assert gets hit on certain tests.
+    return url.protocolIsInHTTPFamily()
+        || url.protocolIsFile()
+#if PLATFORM(GTK) || PLATFORM(WPE)
+        || url.protocolIs("resource"_s)
+#endif
+#if ENABLE(PDFJS)
+        || url.protocolIs("webkit-pdfjs-viewer"_s)
+#endif
+        || LegacySchemeRegistry::schemeIsHandledBySchemeHandler(url.protocol());
+}
+
+Ref<SecurityOrigin> SecurityOrigin::createForBlobURL(const URL& url)
+{
+    ASSERT(url.protocolIsBlob());
+
+    if (auto origin = getCachedOrigin(url))
+        return origin.releaseNonNull();
+
+    URL pathURL { url.path().toString() };
+    if (isSafelistedBlobProtocol(pathURL))
+        return adoptRef(*new SecurityOrigin(pathURL));
+
+    return createOpaque();
+}
+
+Ref<SecurityOrigin> SecurityOrigin::createOpaque()
 {
     Ref<SecurityOrigin> origin(adoptRef(*new SecurityOrigin));
-    ASSERT(origin.get().isUnique());
+    ASSERT(origin.get().isOpaque());
     return origin;
+}
+
+SecurityOrigin& SecurityOrigin::opaqueOrigin()
+{
+    static NeverDestroyed<Ref<SecurityOrigin>> origin { createOpaque() };
+    return origin.get();
 }
 
 Ref<SecurityOrigin> SecurityOrigin::createNonLocalWithAllowedFilePath(const URL& url, const String& filePath)
 {
-    ASSERT(!url.isLocalFile());
+    ASSERT(!url.protocolIsFile());
     auto securityOrigin = SecurityOrigin::create(url);
     securityOrigin->m_filePath = filePath;
     return securityOrigin;
@@ -261,9 +240,8 @@ bool SecurityOrigin::isSecure(const URL& url)
     if (!url.isValid() || LegacySchemeRegistry::shouldTreatURLSchemeAsSecure(url.protocol()))
         return true;
 
-    // URLs that wrap inner URLs are secure if those inner URLs are secure.
-    if (shouldUseInnerURL(url))
-        return LegacySchemeRegistry::shouldTreatURLSchemeAsSecure(extractInnerURL(url).protocol()) || BlobURL::isSecureBlobURL(url);
+    if (url.protocolIsBlob())
+        return BlobURL::isSecureBlobURL(url);
 
     return false;
 }
@@ -276,8 +254,8 @@ bool SecurityOrigin::isSameOriginDomain(const SecurityOrigin& other) const
     if (this == &other)
         return true;
 
-    if (isUnique() || other.isUnique())
-        return m_uniqueOriginIdentifier == other.m_uniqueOriginIdentifier;
+    if (isOpaque() || other.isOpaque())
+        return data().opaqueOriginIdentifier() == other.data().opaqueOriginIdentifier();
 
     // Here are two cases where we should permit access:
     //
@@ -300,9 +278,9 @@ bool SecurityOrigin::isSameOriginDomain(const SecurityOrigin& other) const
     // this is a security vulnerability.
 
     bool canAccess = false;
-    if (m_data.protocol == other.m_data.protocol) {
+    if (m_data.protocol() == other.m_data.protocol()) {
         if (!m_domainWasSetInDOM && !other.m_domainWasSetInDOM) {
-            if (m_data.host == other.m_data.host && m_data.port == other.m_data.port)
+            if (m_data.host() == other.m_data.host() && m_data.port() == other.m_data.port())
                 canAccess = true;
         } else if (m_domainWasSetInDOM && other.m_domainWasSetInDOM) {
             if (m_domain == other.m_domain)
@@ -311,32 +289,33 @@ bool SecurityOrigin::isSameOriginDomain(const SecurityOrigin& other) const
     }
 
     if (canAccess && isLocal())
-        canAccess = passesFileCheck(other);
+        canAccess = hasLocalUnseparatedPath(other);
 
     return canAccess;
 }
 
-bool SecurityOrigin::passesFileCheck(const SecurityOrigin& other) const
+bool SecurityOrigin::hasLocalUnseparatedPath(const SecurityOrigin& other) const
 {
     ASSERT(isLocal() && other.isLocal());
 
     return !m_enforcesFilePathSeparation && !other.m_enforcesFilePathSeparation;
 }
 
-bool SecurityOrigin::canRequest(const URL& url) const
+bool SecurityOrigin::canRequest(const URL& url, const OriginAccessPatterns& patterns) const
 {
     if (m_universalAccess)
         return true;
 
-    if (getCachedOrigin(url) == this)
+    auto cachedOriginForURL = getCachedOrigin(url);
+    if (cachedOriginForURL && isSameOriginAs(*cachedOriginForURL))
         return true;
 
-    if (isUnique())
+    if (isOpaque())
         return false;
 
     Ref<SecurityOrigin> targetOrigin(SecurityOrigin::create(url));
 
-    if (targetOrigin->isUnique())
+    if (targetOrigin->isOpaque())
         return false;
 
     // We call isSameSchemeHostPort here instead of canAccess because we want
@@ -344,7 +323,7 @@ bool SecurityOrigin::canRequest(const URL& url) const
     if (isSameSchemeHostPort(targetOrigin.get()))
         return true;
 
-    if (SecurityPolicy::isAccessAllowed(*this, targetOrigin.get(), url))
+    if (SecurityPolicy::isAccessAllowed(*this, targetOrigin.get(), url, patterns))
         return true;
 
     return false;
@@ -383,7 +362,7 @@ static bool isFeedWithNestedProtocolInHTTPFamily(const URL& url)
         || startsWithLettersIgnoringASCIICase(string, "feedsearch:https:"_s);
 }
 
-bool SecurityOrigin::canDisplay(const URL& url) const
+bool SecurityOrigin::canDisplay(const URL& url, const OriginAccessPatterns& patterns) const
 {
     ASSERT(!isInNetworkProcess());
     if (m_universalAccess)
@@ -393,7 +372,7 @@ bool SecurityOrigin::canDisplay(const URL& url) const
         return false;
 
 #if !PLATFORM(IOS_FAMILY) && !ENABLE(BUBBLEWRAP_SANDBOX)
-    if (m_data.protocol == "file"_s && url.isLocalFile() && !FileSystem::filesHaveSameVolume(m_filePath, url.fileSystemPath()))
+    if (m_data.protocol() == "file"_s && url.protocolIsFile() && !FileSystem::filesHaveSameVolume(m_filePath, url.fileSystemPath()))
         return false;
 #endif
 
@@ -403,19 +382,19 @@ bool SecurityOrigin::canDisplay(const URL& url) const
     auto protocol = url.protocol();
 
     if (LegacySchemeRegistry::canDisplayOnlyIfCanRequest(protocol))
-        return canRequest(url);
+        return canRequest(url, patterns);
 
     if (LegacySchemeRegistry::shouldTreatURLSchemeAsDisplayIsolated(protocol))
-        return equalIgnoringASCIICase(m_data.protocol, protocol) || SecurityPolicy::isAccessAllowed(*this, url);
+        return equalIgnoringASCIICase(m_data.protocol(), protocol) || SecurityPolicy::isAccessAllowed(*this, url, patterns);
 
     if (!SecurityPolicy::restrictAccessToLocal())
         return true;
 
-    if (url.isLocalFile() && url.fileSystemPath() == m_filePath)
+    if (url.protocolIsFile() && url.fileSystemPath() == m_filePath)
         return true;
 
     if (LegacySchemeRegistry::shouldTreatURLSchemeAsLocal(protocol))
-        return canLoadLocalResources() || SecurityPolicy::isAccessAllowed(*this, url);
+        return canLoadLocalResources() || SecurityPolicy::isAccessAllowed(*this, url, patterns);
 
     return true;
 }
@@ -423,10 +402,10 @@ bool SecurityOrigin::canDisplay(const URL& url) const
 SecurityOrigin::Policy SecurityOrigin::canShowNotifications() const
 {
     if (m_universalAccess)
-        return AlwaysAllow;
-    if (isUnique())
-        return AlwaysDeny;
-    return Ask;
+        return Policy::AlwaysAllow;
+    if (isOpaque())
+        return Policy::AlwaysDeny;
+    return Policy::Ask;
 }
 
 bool SecurityOrigin::isSameOriginAs(const SecurityOrigin& other) const
@@ -434,10 +413,28 @@ bool SecurityOrigin::isSameOriginAs(const SecurityOrigin& other) const
     if (this == &other)
         return true;
 
-    if (isUnique() || other.isUnique())
-        return m_uniqueOriginIdentifier == other.m_uniqueOriginIdentifier;
+    if (isOpaque() || other.isOpaque())
+        return data().opaqueOriginIdentifier() == other.data().opaqueOriginIdentifier();
 
     return isSameSchemeHostPort(other);
+}
+
+bool SecurityOrigin::isSameSiteAs(const SecurityOrigin& other) const
+{
+    // https://html.spec.whatwg.org/#same-site
+    if (isOpaque() != other.isOpaque())
+        return false;
+    if (!isOpaque() && protocol() != other.protocol())
+        return false;
+
+    if (isOpaque())
+        return isSameOriginAs(other);
+
+    auto topDomain = PublicSuffixStore::singleton().topPrivatelyControlledDomain(domain());
+    if (topDomain.isEmpty())
+        return host() == other.host();
+
+    return topDomain == PublicSuffixStore::singleton().topPrivatelyControlledDomain(other.domain());
 }
 
 bool SecurityOrigin::isMatchingRegistrableDomainSuffix(const String& domainSuffix, bool treatIPAddressAsDomain) const
@@ -454,17 +451,13 @@ bool SecurityOrigin::isMatchingRegistrableDomainSuffix(const String& domainSuffi
     if (domainSuffix.length() == host().length())
         return true;
 
-#if ENABLE(PUBLIC_SUFFIX_LIST)
-    return !isPublicSuffix(domainSuffix);
-#else
-    return true;
-#endif
+    return !PublicSuffixStore::singleton().isPublicSuffix(domainSuffix);
 }
 
 bool SecurityOrigin::isPotentiallyTrustworthy() const
 {
     if (!m_isPotentiallyTrustworthy)
-        m_isPotentiallyTrustworthy = shouldTreatAsPotentiallyTrustworthy(m_data.protocol, m_data.host);
+        m_isPotentiallyTrustworthy = shouldTreatAsPotentiallyTrustworthy(m_data.protocol(), m_data.host());
     return *m_isPotentiallyTrustworthy;
 }
 
@@ -492,7 +485,7 @@ String SecurityOrigin::domainForCachePartition() const
     if (isHTTPFamily())
         return host();
 
-    if (LegacySchemeRegistry::shouldPartitionCacheForURLScheme(m_data.protocol))
+    if (LegacySchemeRegistry::shouldPartitionCacheForURLScheme(m_data.protocol()))
         return host();
 
     return emptyString();
@@ -506,9 +499,9 @@ void SecurityOrigin::setEnforcesFilePathSeparation()
 
 String SecurityOrigin::toString() const
 {
-    if (isUnique())
+    if (isOpaque())
         return "null"_s;
-    if (m_data.protocol == "file"_s && m_enforcesFilePathSeparation)
+    if (m_data.protocol() == "file"_s && m_enforcesFilePathSeparation)
         return "null"_s;
     return toRawString();
 }
@@ -527,8 +520,8 @@ static inline bool areOriginsMatching(const SecurityOrigin& origin1, const Secur
 {
     ASSERT(&origin1 != &origin2);
 
-    if (origin1.isUnique() || origin2.isUnique())
-        return origin1.isUnique() == origin2.isUnique();
+    if (origin1.isOpaque() || origin2.isOpaque())
+        return origin1.isOpaque() == origin2.isOpaque();
 
     if (origin1.protocol() != origin2.protocol())
         return false;
@@ -568,27 +561,48 @@ Ref<SecurityOrigin> SecurityOrigin::createFromString(const String& originString)
 Ref<SecurityOrigin> SecurityOrigin::create(const String& protocol, const String& host, std::optional<uint16_t> port)
 {
     String decodedHost = PAL::decodeURLEscapeSequences(host);
-    auto origin = create(URL { protocol + "://" + host + "/" });
+    auto origin = create(URL { makeString(protocol, "://"_s, host, '/') });
     if (port && !WTF::isDefaultPortForProtocol(*port, protocol))
-        origin->m_data.port = port;
+        origin->m_data.setPort(port);
     return origin;
 }
 
-bool SecurityOrigin::equal(const SecurityOrigin* other) const
+Ref<SecurityOrigin> SecurityOrigin::create(SecurityOriginData&& data)
 {
-    if (other == this)
+    return adoptRef(*new SecurityOrigin(WTFMove(data)));
+}
+
+Ref<SecurityOrigin> SecurityOrigin::create(WebCore::SecurityOriginData&& data, String&& domain, String&& filePath, bool universalAccess, bool domainWasSetInDOM, bool canLoadLocalResources, bool enforcesFilePathSeparation, bool needsStorageAccessFromFileURLsQuirk, std::optional<bool> isPotentiallyTrustworthy, bool isLocal)
+{
+    auto origin = adoptRef(*new SecurityOrigin);
+    origin->m_data = WTFMove(data);
+    origin->m_domain = WTFMove(domain);
+    origin->m_filePath = WTFMove(filePath);
+    origin->m_universalAccess = universalAccess;
+    origin->m_domainWasSetInDOM = domainWasSetInDOM;
+    origin->m_canLoadLocalResources = canLoadLocalResources;
+    origin->m_enforcesFilePathSeparation = enforcesFilePathSeparation;
+    origin->m_needsStorageAccessFromFileURLsQuirk = needsStorageAccessFromFileURLsQuirk;
+    origin->m_isPotentiallyTrustworthy = isPotentiallyTrustworthy;
+    origin->m_isLocal = isLocal;
+    return origin;
+}
+
+bool SecurityOrigin::equal(const SecurityOrigin& other) const
+{
+    if (&other == this)
         return true;
 
-    if (isUnique() || other->isUnique())
-        return m_uniqueOriginIdentifier == other->m_uniqueOriginIdentifier;
+    if (isOpaque() || other.isOpaque())
+        return data().opaqueOriginIdentifier() == other.data().opaqueOriginIdentifier();
 
-    if (!isSameSchemeHostPort(*other))
+    if (!isSameSchemeHostPort(other))
         return false;
 
-    if (m_domainWasSetInDOM != other->m_domainWasSetInDOM)
+    if (m_domainWasSetInDOM != other.m_domainWasSetInDOM)
         return false;
 
-    if (m_domainWasSetInDOM && m_domain != other->m_domain)
+    if (m_domainWasSetInDOM && m_domain != other.m_domain)
         return false;
 
     return true;
@@ -599,10 +613,16 @@ bool SecurityOrigin::isSameSchemeHostPort(const SecurityOrigin& other) const
     if (m_data != other.m_data)
         return false;
 
-    if (isLocal() && !passesFileCheck(other))
+    if (isLocal() && !hasLocalUnseparatedPath(other))
         return false;
 
     return true;
+}
+
+bool SecurityOrigin::isLocalhostAddress(StringView host)
+{
+    // FIXME: Ensure that localhost resolves to the loopback address.
+    return equalLettersIgnoringASCIICase(host, "localhost"_s) || host.endsWithIgnoringASCIICase(".localhost"_s);
 }
 
 bool SecurityOrigin::isLocalHostOrLoopbackIPAddress(StringView host)
@@ -610,8 +630,7 @@ bool SecurityOrigin::isLocalHostOrLoopbackIPAddress(StringView host)
     if (isLoopbackIPAddress(host))
         return true;
 
-    // FIXME: Ensure that localhost resolves to the loopback address.
-    if (equalLettersIgnoringASCIICase(host, "localhost"_s) || host.endsWithIgnoringASCIICase(".localhost"_s))
+    if (isLocalhostAddress(host))
         return true;
 
     return false;

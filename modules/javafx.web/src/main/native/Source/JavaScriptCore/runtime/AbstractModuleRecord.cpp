@@ -33,8 +33,10 @@
 #include "JSModuleEnvironment.h"
 #include "JSModuleNamespaceObject.h"
 #include "JSModuleRecord.h"
+#include "SyntheticModuleRecord.h"
 #include "VMTrapsInlines.h"
 #include "WebAssemblyModuleRecord.h"
+#include <wtf/text/MakeString.h>
 
 namespace JSC {
 namespace AbstractModuleRecordInternal {
@@ -77,9 +79,9 @@ void AbstractModuleRecord::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 
 DEFINE_VISIT_CHILDREN(AbstractModuleRecord);
 
-void AbstractModuleRecord::appendRequestedModule(const Identifier& moduleName)
+void AbstractModuleRecord::appendRequestedModule(const Identifier& moduleName, RefPtr<ScriptFetchParameters>&& attributes)
 {
-    m_requestedModules.add(moduleName.impl());
+    m_requestedModules.append({ moduleName.impl(), WTFMove(attributes) });
 }
 
 void AbstractModuleRecord::addStarExportEntry(const Identifier& moduleName)
@@ -495,7 +497,7 @@ auto AbstractModuleRecord::resolveExportImpl(JSGlobalObject* globalObject, const
     //  4. Once we follow star links, we should not retrieve the result from the cache and should not cache the result.
     //  5. Once we see star links, even if we have not yet traversed that star link path, we should disable caching.
 
-    using ResolveSet = WTF::HashSet<ResolveQuery, ResolveQuery::Hash, ResolveQuery::HashTraits>;
+    using ResolveSet = WTF::UncheckedKeyHashSet<ResolveQuery, ResolveQuery::Hash, ResolveQuery::HashTraits>;
     enum class Type { Query, IndirectFallback, GatherStars };
     struct Task {
         ResolveQuery query;
@@ -718,7 +720,7 @@ static void getExportedNames(JSGlobalObject* globalObject, AbstractModuleRecord*
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    HashSet<AbstractModuleRecord*> exportStarSet;
+    UncheckedKeyHashSet<AbstractModuleRecord*> exportStarSet;
     Vector<AbstractModuleRecord*, 8> pendingModules;
 
     pendingModules.append(root);
@@ -763,11 +765,11 @@ JSModuleNamespaceObject* AbstractModuleRecord::getModuleNamespace(JSGlobalObject
         RETURN_IF_EXCEPTION(scope, nullptr);
         switch (resolution.type) {
         case Resolution::Type::NotFound:
-            throwSyntaxError(globalObject, scope, makeString("Exported binding name '", String(name.get()), "' is not found."));
+            throwSyntaxError(globalObject, scope, makeString("Exported binding name '"_s, StringView(name.get()), "' is not found."_s));
             return nullptr;
 
         case Resolution::Type::Error:
-            throwSyntaxError(globalObject, scope, makeString("Exported binding name 'default' cannot be resolved by star export entries."));
+            throwSyntaxError(globalObject, scope, "Exported binding name 'default' cannot be resolved by star export entries."_s);
             return nullptr;
 
         case Resolution::Type::Ambiguous:
@@ -822,6 +824,8 @@ Synchronousness AbstractModuleRecord::link(JSGlobalObject* globalObject, JSValue
     if (auto* wasmModuleRecord = jsDynamicCast<WebAssemblyModuleRecord*>(this))
         return wasmModuleRecord->link(globalObject, scriptFetcher);
 #endif
+    if (auto* moduleRecord = jsDynamicCast<SyntheticModuleRecord*>(this))
+        return moduleRecord->link(globalObject, scriptFetcher);
     RELEASE_ASSERT_NOT_REACHED();
     return Synchronousness::Sync;
 }
@@ -845,6 +849,8 @@ JS_EXPORT_PRIVATE JSValue AbstractModuleRecord::evaluate(JSGlobalObject* globalO
         RELEASE_AND_RETURN(scope, wasmModuleRecord->evaluate(globalObject));
     }
 #endif
+    if (auto* moduleRecord = jsDynamicCast<SyntheticModuleRecord*>(this))
+        RELEASE_AND_RETURN(scope, moduleRecord->evaluate(globalObject));
     RELEASE_ASSERT_NOT_REACHED();
     return jsUndefined();
 }
@@ -853,7 +859,7 @@ static String printableName(const RefPtr<UniquedStringImpl>& uid)
 {
     if (uid->isSymbol())
         return uid.get();
-    return WTF::makeString("'", String(uid.get()), "'");
+    return WTF::makeString('\'', StringView(uid.get()), '\'');
 }
 
 static String printableName(const Identifier& ident)
@@ -866,8 +872,8 @@ void AbstractModuleRecord::dump()
     dataLog("\nAnalyzing ModuleRecord key(", printableName(m_moduleKey), ")\n");
 
     dataLog("    Dependencies: ", m_requestedModules.size(), " modules\n");
-    for (const auto& moduleName : m_requestedModules)
-        dataLog("      module(", printableName(moduleName), ")\n");
+    for (const auto& request : m_requestedModules)
+        dataLogLn("      module(", printableName(request.m_specifier), "),attributes(", RawPointer(request.m_attributes.get()), ")");
 
     dataLog("    Import: ", m_importEntries.size(), " entries\n");
     for (const auto& pair : m_importEntries) {

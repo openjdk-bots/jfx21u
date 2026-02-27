@@ -24,10 +24,9 @@
  */
 
 #include "config.h"
-
-#if ENABLE(SERVICE_WORKER)
 #include "ServiceWorkerClient.h"
 
+#include "ExceptionOr.h"
 #include "MessagePort.h"
 #include "SWContextManager.h"
 #include "ScriptExecutionContext.h"
@@ -79,8 +78,8 @@ String ServiceWorkerClient::id() const
 
 ExceptionOr<void> ServiceWorkerClient::postMessage(JSC::JSGlobalObject& globalObject, JSC::JSValue messageValue, StructuredSerializeOptions&& options)
 {
-    Vector<RefPtr<MessagePort>> ports;
-    auto messageData = SerializedScriptValue::create(globalObject, messageValue, WTFMove(options.transfer), ports, SerializationContext::WorkerPostMessage);
+    Vector<Ref<MessagePort>> ports;
+    auto messageData = SerializedScriptValue::create(globalObject, messageValue, WTFMove(options.transfer), ports, SerializationForStorage::No, SerializationContext::WorkerPostMessage);
     if (messageData.hasException())
         return messageData.releaseException();
 
@@ -90,10 +89,10 @@ ExceptionOr<void> ServiceWorkerClient::postMessage(JSC::JSGlobalObject& globalOb
         return portsOrException.releaseException();
 
     MessageWithMessagePorts message = { messageData.releaseReturnValue(), portsOrException.releaseReturnValue() };
-    auto& context = downcast<ServiceWorkerGlobalScope>(*scriptExecutionContext());
-    auto sourceIdentifier = context.thread().identifier();
-    callOnMainThread([message = WTFMove(message), destinationIdentifier = identifier(), sourceIdentifier, sourceOrigin = context.origin().isolatedCopy()] {
-        if (auto* connection = SWContextManager::singleton().connection())
+    Ref context = downcast<ServiceWorkerGlobalScope>(*scriptExecutionContext());
+    auto sourceIdentifier = context->thread().identifier();
+    callOnMainThread([message = WTFMove(message), destinationIdentifier = identifier(), sourceIdentifier, sourceOrigin = context->origin().isolatedCopy()] {
+        if (RefPtr connection = SWContextManager::singleton().connection())
             connection->postMessageToServiceWorkerClient(destinationIdentifier, message, sourceIdentifier, sourceOrigin);
     });
 
@@ -101,5 +100,3 @@ ExceptionOr<void> ServiceWorkerClient::postMessage(JSC::JSGlobalObject& globalOb
 }
 
 } // namespace WebCore
-
-#endif // ENABLE(SERVICE_WORKER)

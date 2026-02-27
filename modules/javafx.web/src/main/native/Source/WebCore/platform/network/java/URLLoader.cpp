@@ -183,7 +183,7 @@ JLObject URLLoader::load(bool asynchronous,
 
     String headerString;
     for (const auto& header : request.httpHeaderFields()) {
-        headerString = makeString(headerString, header.key, ": ", header.value, "\n");
+        headerString = makeString(headerString, header.key, WTF::String::fromUTF8(": "), header.value, WTF::String::fromUTF8("\n"));
        /* headerString.append(header.key);
         headerString.append(": ");
         headerString.append(header.value);
@@ -201,7 +201,7 @@ JLObject URLLoader::load(bool asynchronous,
             (jstring) request.url().string().toJavaString(env),
             (jstring) request.httpMethod().toJavaString(env),
             (jstring) headerString.toJavaString(env),
-            (jobjectArray) toJava(request.httpBody()),
+            (jobjectArray) toJava(request.httpBody().get()),
             ptr_to_jlong(target));
     WTF::CheckAndClearException(env);
 
@@ -237,7 +237,7 @@ JLObjectArray URLLoader::toJava(const FormData* formData)
                         (jbyteArray) byteArray,
                         (jsize) 0,
                         (jsize) data.size(),
-                        (const jbyte*) data.data());
+                        (const jbyte*) data.span().data());
                 resultElement = env->CallStaticObjectMethod(
                         formDataElementClass,
                         createFromByteArrayMethod,
@@ -365,7 +365,7 @@ void URLLoader::SynchronousTarget::didReceiveResponse(
 
 void URLLoader::SynchronousTarget::didReceiveData(const SharedBuffer* data, int length)
 {
-    m_data.append(*data->data());
+    m_data.append(data->span());
 }
 
 void URLLoader::SynchronousTarget::didFinishLoading()
@@ -403,8 +403,7 @@ static WebCore::ResourceResponse setupResponse(JNIEnv* env,
         contentTypeString = "text/html"_s;
     }
     if (!contentTypeString.isEmpty()) {
-        response.setMimeType(
-               AtomString{extractMIMETypeFromMediaType(contentTypeString).convertToLowercaseWithoutLocale()});
+        response.setMimeType(extractMIMETypeFromMediaType(contentTypeString).convertToASCIILowercase());
     }
 
     String contentEncodingString(env, contentEncoding);
@@ -412,7 +411,7 @@ static WebCore::ResourceResponse setupResponse(JNIEnv* env,
         contentEncodingString = extractCharsetFromMediaType(contentTypeString).toString();
     }
     if (!contentEncodingString.isEmpty()) {
-        response.setTextEncodingName(AtomString{contentEncodingString});
+        response.setTextEncodingName(WTFMove(contentEncodingString));
     }
 
     if (contentLength > 0) {
@@ -435,12 +434,13 @@ static WebCore::ResourceResponse setupResponse(JNIEnv* env,
     }
 
     URL kurl = URL(URL(), String(env, url));
-    response.setURL(kurl);
 
     // Setup mime type for local resources
     if (/*kurl.hasPath()*/kurl.pathEnd() != kurl.pathStart() && kurl.protocol() == String("file"_s)) {
-        response.setMimeType(AtomString{MIMETypeRegistry::mimeTypeForPath(kurl.path().toString())});
+        response.setMimeType(MIMETypeRegistry::mimeTypeForPath(kurl.path().toString()));
     }
+    // set response after protocol check
+    response.setURL(WTFMove(kurl));
     return response;
 }
 
@@ -508,7 +508,7 @@ JNIEXPORT void JNICALL Java_com_sun_webkit_network_URLLoaderBase_twkDidReceiveDa
     ASSERT(target);
     const uint8_t* address =
             static_cast<const uint8_t*>(env->GetDirectBufferAddress(byteBuffer));
-    Ref<FragmentedSharedBuffer> tmp_buf = FragmentedSharedBuffer::create(address,remaining);
+    Ref<SharedBuffer> tmp_buf = SharedBuffer::create(std::span<const uint8_t>(address, remaining));
     target->didReceiveData(tmp_buf->makeContiguous().ptr() + position, remaining);
     //target->didReceiveData((SharedBuffer*)(address) + position, remaining);
 }

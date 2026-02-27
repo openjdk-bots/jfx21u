@@ -26,7 +26,6 @@
 #include "config.h"
 #include "ServerTimingParser.h"
 
-#include "DeprecatedGlobalSettings.h"
 #include "HeaderFieldTokenizer.h"
 #include "ServerTiming.h"
 
@@ -38,12 +37,12 @@ namespace ServerTimingParser {
 
 Vector<ServerTiming> parseServerTiming(const String& headerValue)
 {
-    ASSERT(DeprecatedGlobalSettings::serverTimingEnabled());
     auto entries = Vector<ServerTiming>();
     if (headerValue.isNull())
         return entries;
-
+#if !PLATFORM(JAVA)
     ASSERT(headerValue.is8Bit());
+#endif
 
     HeaderFieldTokenizer tokenizer(headerValue);
     while (!tokenizer.isConsumed()) {

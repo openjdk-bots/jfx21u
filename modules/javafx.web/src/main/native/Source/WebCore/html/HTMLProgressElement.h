@@ -20,15 +20,16 @@
 
 #pragma once
 
-#include "LabelableElement.h"
+#include "HTMLElement.h"
 
 namespace WebCore {
 
 class ProgressValueElement;
 class RenderProgress;
 
-class HTMLProgressElement final : public LabelableElement {
-    WTF_MAKE_ISO_ALLOCATED(HTMLProgressElement);
+class HTMLProgressElement final : public HTMLElement {
+    WTF_MAKE_TZONE_OR_ISO_ALLOCATED(HTMLProgressElement);
+    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(HTMLProgressElement);
 public:
     static const double IndeterminatePosition;
     static const double InvalidPosition;
@@ -36,25 +37,25 @@ public:
     static Ref<HTMLProgressElement> create(const QualifiedName&, Document&);
 
     double value() const;
-    void setValue(double);
 
     double max() const;
     void setMax(double);
 
     double position() const;
 
+    bool isDevolvableWidget() const override { return true; }
+
 private:
     HTMLProgressElement(const QualifiedName&, Document&);
     virtual ~HTMLProgressElement();
 
-    bool shouldAppearIndeterminate() const final;
-    bool supportLabels() const final { return true; }
+    bool matchesIndeterminatePseudoClass() const final;
+    bool isLabelable() const final { return true; }
 
     RenderPtr<RenderElement> createElementRenderer(RenderStyle&&, const RenderTreePosition&) final;
-    bool childShouldCreateRenderer(const Node&) const final;
     RenderProgress* renderProgress() const;
 
-    void parseAttribute(const QualifiedName&, const AtomString&) final;
+    void attributeChanged(const QualifiedName&, const AtomString& oldValue, const AtomString& newValue, AttributeModificationReason) final;
 
     void didAttachRenderers() final;
 
@@ -65,7 +66,9 @@ private:
 
     bool canContainRangeEndPoint() const final { return false; }
 
-    ProgressValueElement* m_value;
+    RefPtr<ProgressValueElement> protectedValueElement();
+
+    WeakPtr<ProgressValueElement, WeakPtrImplWithEventTargetData> m_valueElement;
     bool m_isDeterminate { false };
 };
 

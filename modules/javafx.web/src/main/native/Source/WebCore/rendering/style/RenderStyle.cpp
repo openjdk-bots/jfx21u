@@ -1,7 +1,8 @@
 /*
  * Copyright (C) 1999 Antti Koivisto (koivisto@kde.org)
- * Copyright (C) 2004-2017 Apple Inc. All rights reserved.
+ * Copyright (C) 2004-2023 Apple Inc. All rights reserved.
  * Copyright (C) 2011 Adobe Systems Incorporated. All rights reserved.
+ * Copyright (C) 2025 Samuel Weinig <sam@webkit.org>
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Library General Public
@@ -23,64 +24,82 @@
 #include "config.h"
 #include "RenderStyle.h"
 
-#include "CSSComputedStyleDeclaration.h"
+#include "AutosizeStatus.h"
 #include "CSSCustomPropertyValue.h"
-#include "CSSParser.h"
 #include "CSSPropertyNames.h"
 #include "CSSPropertyParser.h"
-#include "ContentData.h"
-#include "CursorList.h"
+#include "CSSValuePool.h"
+#include "ColorBlending.h"
 #include "FloatRoundedRect.h"
 #include "FontCascade.h"
 #include "FontSelector.h"
 #include "InlineIteratorTextBox.h"
 #include "InlineTextBoxStyle.h"
+#include "Logging.h"
+#include "MotionPath.h"
 #include "Pagination.h"
 #include "PathTraversalState.h"
-#include "QuotesData.h"
 #include "RenderBlock.h"
-#include "RenderObject.h"
+#include "RenderElement.h"
+#include "RenderStyleDifference.h"
+#include "RenderStyleSetters.h"
 #include "RenderTheme.h"
+#include "SVGRenderStyle.h"
 #include "ScaleTransformOperation.h"
-#include "ShadowData.h"
-#include "StyleBuilderConverter.h"
+#include "ScrollAxis.h"
+#include "StyleCustomPropertyRegistry.h"
+#include "StyleExtractor.h"
 #include "StyleImage.h"
 #include "StyleInheritedData.h"
+#include "StylePrimitiveNumericTypes+Evaluation.h"
 #include "StyleResolver.h"
 #include "StyleScrollSnapPoints.h"
 #include "StyleSelfAlignmentData.h"
+#include "StyleTextEdge.h"
 #include "StyleTreeResolver.h"
-#include "WillChangeData.h"
+#include "TransformOperationData.h"
+#include <algorithm>
 #include <wtf/MathExtras.h>
 #include <wtf/PointerComparison.h>
 #include <wtf/StdLibExtras.h>
-#include <algorithm>
+#include <wtf/text/TextStream.h>
 
 #if ENABLE(TEXT_AUTOSIZING)
 #include <wtf/text/StringHash.h>
 #endif
 
+#define SET_VAR(group, variable, value) do { \
+        if (!compareEqual(group->variable, value)) \
+            group.access().variable = value; \
+    } while (0)
+
+#define SET_NESTED_VAR(group, parentVariable, variable, value) do { \
+        if (!compareEqual(group->parentVariable->variable, value)) \
+            group.access().parentVariable.access().variable = value; \
+    } while (0)
+
 namespace WebCore {
 
 struct SameSizeAsBorderValue {
-    Color m_color;
+    Style::Color m_color;
     float m_width;
     int m_restBits;
 };
 
 static_assert(sizeof(BorderValue) == sizeof(SameSizeAsBorderValue), "BorderValue should not grow");
 
-struct SameSizeAsRenderStyle {
-    void* dataRefs[7];
-    void* ownPtrs[1];
-    void* dataRefSvgStyle;
-    struct InheritedFlags {
-        unsigned m_bitfields[2];
-    } m_inheritedFlags;
-
+struct SameSizeAsRenderStyle : CanMakeCheckedPtr<SameSizeAsRenderStyle> {
+    void* nonInheritedDataRefs[1];
     struct NonInheritedFlags {
         unsigned m_bitfields[2];
     } m_nonInheritedFlags;
+    void* inheritedDataRefs[2];
+    struct InheritedFlags {
+        unsigned m_bitfields[2];
+    } m_inheritedFlags;
+    void* pseudos;
+    void* dataRefSvgStyle;
+
 #if ASSERT_ENABLED || ENABLE(SECURITY_ASSERTIONS)
     bool deletionCheck;
 #endif
@@ -88,9 +107,18 @@ struct SameSizeAsRenderStyle {
 
 static_assert(sizeof(RenderStyle) == sizeof(SameSizeAsRenderStyle), "RenderStyle should stay small");
 
+static_assert(PublicPseudoIDBits == enumToUnderlyingType(PseudoId::FirstInternalPseudoId) - enumToUnderlyingType(PseudoId::FirstPublicPseudoId));
+
+static_assert(!(static_cast<unsigned>(maxTextDecorationLineValue) >> TextDecorationLineBits));
+
+static_assert(!(static_cast<unsigned>(maxTextTransformValue) >> TextTransformBits));
+
+static_assert(!((enumToUnderlyingType(PseudoId::AfterLastInternalPseudoId) - 1) >> PseudoElementTypeBits));
+
+DEFINE_ALLOCATOR_WITH_HEAP_IDENTIFIER(PseudoStyleCache);
 DEFINE_ALLOCATOR_WITH_HEAP_IDENTIFIER(RenderStyle);
 
-RenderStyle& RenderStyle::defaultStyle()
+RenderStyle& RenderStyle::defaultStyleSingleton()
 {
     static NeverDestroyed<RenderStyle> style { CreateDefaultStyle };
     return style;
@@ -98,12 +126,17 @@ RenderStyle& RenderStyle::defaultStyle()
 
 RenderStyle RenderStyle::create()
 {
-    return clone(defaultStyle());
+    return clone(defaultStyleSingleton());
 }
 
 std::unique_ptr<RenderStyle> RenderStyle::createPtr()
 {
-    return clonePtr(defaultStyle());
+    return clonePtr(defaultStyleSingleton());
+}
+
+std::unique_ptr<RenderStyle> RenderStyle::createPtrWithRegisteredInitialValues(const Style::CustomPropertyRegistry& registry)
+{
+    return clonePtr(registry.initialValuePrototypeStyle());
 }
 
 RenderStyle RenderStyle::clone(const RenderStyle& style)
@@ -134,7 +167,7 @@ RenderStyle RenderStyle::createAnonymousStyleWithDisplay(const RenderStyle& pare
 
 RenderStyle RenderStyle::createStyleInheritingFromPseudoStyle(const RenderStyle& pseudoStyle)
 {
-    ASSERT(pseudoStyle.styleType() == PseudoId::Before || pseudoStyle.styleType() == PseudoId::After);
+    ASSERT(pseudoStyle.pseudoElementType() == PseudoId::Before || pseudoStyle.pseudoElementType() == PseudoId::After);
 
     auto style = create();
     style.inheritFrom(pseudoStyle);
@@ -145,37 +178,32 @@ RenderStyle::RenderStyle(RenderStyle&&) = default;
 RenderStyle& RenderStyle::operator=(RenderStyle&&) = default;
 
 RenderStyle::RenderStyle(CreateDefaultStyleTag)
-    : m_boxData(StyleBoxData::create())
-    , m_visualData(StyleVisualData::create())
-    , m_backgroundData(StyleBackgroundData::create())
-    , m_surroundData(StyleSurroundData::create())
-    , m_rareNonInheritedData(StyleRareNonInheritedData::create())
+    : m_nonInheritedData(StyleNonInheritedData::create())
     , m_rareInheritedData(StyleRareInheritedData::create())
     , m_inheritedData(StyleInheritedData::create())
     , m_svgStyle(SVGRenderStyle::create())
 {
+    m_inheritedFlags.writingMode = WritingMode(initialWritingMode(), initialDirection(), initialTextOrientation()).toData();
     m_inheritedFlags.emptyCells = static_cast<unsigned>(initialEmptyCells());
     m_inheritedFlags.captionSide = static_cast<unsigned>(initialCaptionSide());
-    m_inheritedFlags.listStyleType = static_cast<unsigned>(initialListStyleType());
     m_inheritedFlags.listStylePosition = static_cast<unsigned>(initialListStylePosition());
     m_inheritedFlags.visibility = static_cast<unsigned>(initialVisibility());
     m_inheritedFlags.textAlign = static_cast<unsigned>(initialTextAlign());
-    m_inheritedFlags.textTransform = static_cast<unsigned>(initialTextTransform());
-    m_inheritedFlags.textDecorationLines = initialTextDecorationLine().toRaw();
-    m_inheritedFlags.cursor = static_cast<unsigned>(initialCursor());
+    m_inheritedFlags.textTransform = initialTextTransform().toRaw();
+    m_inheritedFlags.textDecorationLineInEffect = initialTextDecorationLine().toRaw();
+    m_inheritedFlags.cursorType = static_cast<unsigned>(initialCursor().predefined);
 #if ENABLE(CURSOR_VISIBILITY)
     m_inheritedFlags.cursorVisibility = static_cast<unsigned>(initialCursorVisibility());
 #endif
-    m_inheritedFlags.direction = static_cast<unsigned>(initialDirection());
-    m_inheritedFlags.whiteSpace = static_cast<unsigned>(initialWhiteSpace());
+    m_inheritedFlags.whiteSpaceCollapse = static_cast<unsigned>(initialWhiteSpaceCollapse());
+    m_inheritedFlags.textWrapMode = static_cast<unsigned>(initialTextWrapMode());
+    m_inheritedFlags.textWrapStyle = static_cast<unsigned>(initialTextWrapStyle());
     m_inheritedFlags.borderCollapse = static_cast<unsigned>(initialBorderCollapse());
     m_inheritedFlags.rtlOrdering = static_cast<unsigned>(initialRTLOrdering());
     m_inheritedFlags.boxDirection = static_cast<unsigned>(initialBoxDirection());
     m_inheritedFlags.printColorAdjust = static_cast<unsigned>(initialPrintColorAdjust());
     m_inheritedFlags.pointerEvents = static_cast<unsigned>(initialPointerEvents());
     m_inheritedFlags.insideLink = static_cast<unsigned>(InsideLink::NotInside);
-    m_inheritedFlags.insideDefaultButton = false;
-    m_inheritedFlags.writingMode = static_cast<unsigned>(initialWritingMode());
 #if ENABLE(TEXT_AUTOSIZING)
     m_inheritedFlags.autosizeStatus = 0;
 #endif
@@ -184,29 +212,21 @@ RenderStyle::RenderStyle(CreateDefaultStyleTag)
     m_nonInheritedFlags.originalDisplay = static_cast<unsigned>(initialDisplay());
     m_nonInheritedFlags.overflowX = static_cast<unsigned>(initialOverflowX());
     m_nonInheritedFlags.overflowY = static_cast<unsigned>(initialOverflowY());
-    m_nonInheritedFlags.verticalAlign = static_cast<unsigned>(initialVerticalAlign());
     m_nonInheritedFlags.clear = static_cast<unsigned>(initialClear());
     m_nonInheritedFlags.position = static_cast<unsigned>(initialPosition());
     m_nonInheritedFlags.unicodeBidi = static_cast<unsigned>(initialUnicodeBidi());
     m_nonInheritedFlags.floating = static_cast<unsigned>(initialFloating());
-    m_nonInheritedFlags.tableLayout = static_cast<unsigned>(initialTableLayout());
-    m_nonInheritedFlags.hasExplicitlySetBorderBottomLeftRadius = false;
-    m_nonInheritedFlags.hasExplicitlySetBorderBottomRightRadius = false;
-    m_nonInheritedFlags.hasExplicitlySetBorderTopLeftRadius = false;
-    m_nonInheritedFlags.hasExplicitlySetBorderTopRightRadius = false;
-    m_nonInheritedFlags.hasExplicitlySetDirection = false;
-    m_nonInheritedFlags.hasExplicitlySetWritingMode = false;
+    m_nonInheritedFlags.textDecorationLine = initialTextDecorationLine().toRaw();
     m_nonInheritedFlags.usesViewportUnits = false;
     m_nonInheritedFlags.usesContainerUnits = false;
+    m_nonInheritedFlags.useTreeCountingFunctions = false;
     m_nonInheritedFlags.hasExplicitlyInheritedProperties = false;
     m_nonInheritedFlags.disallowsFastPathInheritance = false;
-    m_nonInheritedFlags.isUnique = false;
     m_nonInheritedFlags.emptyState = false;
     m_nonInheritedFlags.firstChildState = false;
     m_nonInheritedFlags.lastChildState = false;
     m_nonInheritedFlags.isLink = false;
-    m_nonInheritedFlags.hasContentNone = false;
-    m_nonInheritedFlags.styleType = static_cast<unsigned>(PseudoId::None);
+    m_nonInheritedFlags.pseudoElementType = static_cast<unsigned>(PseudoId::None);
     m_nonInheritedFlags.pseudoBits = static_cast<unsigned>(PseudoId::None);
 
     static_assert((sizeof(InheritedFlags) <= 8), "InheritedFlags does not grow");
@@ -214,11 +234,7 @@ RenderStyle::RenderStyle(CreateDefaultStyleTag)
 }
 
 inline RenderStyle::RenderStyle(const RenderStyle& other, CloneTag)
-    : m_boxData(other.m_boxData)
-    , m_visualData(other.m_visualData)
-    , m_backgroundData(other.m_backgroundData)
-    , m_surroundData(other.m_surroundData)
-    , m_rareNonInheritedData(other.m_rareNonInheritedData)
+    : m_nonInheritedData(other.m_nonInheritedData)
     , m_nonInheritedFlags(other.m_nonInheritedFlags)
     , m_rareInheritedData(other.m_rareInheritedData)
     , m_inheritedData(other.m_inheritedData)
@@ -228,11 +244,7 @@ inline RenderStyle::RenderStyle(const RenderStyle& other, CloneTag)
 }
 
 inline RenderStyle::RenderStyle(RenderStyle& a, RenderStyle&& b)
-    : m_boxData(a.m_boxData.replace(WTFMove(b.m_boxData)))
-    , m_visualData(a.m_visualData.replace(WTFMove(b.m_visualData)))
-    , m_backgroundData(a.m_backgroundData.replace(WTFMove(b.m_backgroundData)))
-    , m_surroundData(a.m_surroundData.replace(WTFMove(b.m_surroundData)))
-    , m_rareNonInheritedData(a.m_rareNonInheritedData.replace(WTFMove(b.m_rareNonInheritedData)))
+    : m_nonInheritedData(a.m_nonInheritedData.replace(WTFMove(b.m_nonInheritedData)))
     , m_nonInheritedFlags(std::exchange(a.m_nonInheritedFlags, b.m_nonInheritedFlags))
     , m_rareInheritedData(a.m_rareInheritedData.replace(WTFMove(b.m_rareInheritedData)))
     , m_inheritedData(a.m_inheritedData.replace(WTFMove(b.m_inheritedData)))
@@ -262,32 +274,32 @@ static StyleSelfAlignmentData resolvedSelfAlignment(const StyleSelfAlignmentData
     return value;
 }
 
-StyleSelfAlignmentData RenderStyle::resolvedAlignItems(ItemPosition normalValueBehaviour) const
+StyleSelfAlignmentData RenderStyle::resolvedAlignItems(ItemPosition normalValueBehavior) const
 {
-    return resolvedSelfAlignment(alignItems(), normalValueBehaviour);
+    return resolvedSelfAlignment(alignItems(), normalValueBehavior);
 }
 
-StyleSelfAlignmentData RenderStyle::resolvedAlignSelf(const RenderStyle* parentStyle, ItemPosition normalValueBehaviour) const
+StyleSelfAlignmentData RenderStyle::resolvedAlignSelf(const RenderStyle* parentStyle, ItemPosition normalValueBehavior) const
 {
     // The auto keyword computes to the parent's align-items computed value.
-    // We will return the behaviour of 'normal' value if needed, which is specific of each layout model.
+    // We will return the behavior of 'normal' value if needed, which is specific of each layout model.
     if (!parentStyle || alignSelf().position() != ItemPosition::Auto)
-        return resolvedSelfAlignment(alignSelf(), normalValueBehaviour);
-    return parentStyle->resolvedAlignItems(normalValueBehaviour);
+        return resolvedSelfAlignment(alignSelf(), normalValueBehavior);
+    return parentStyle->resolvedAlignItems(normalValueBehavior);
 }
 
-StyleSelfAlignmentData RenderStyle::resolvedJustifyItems(ItemPosition normalValueBehaviour) const
+StyleSelfAlignmentData RenderStyle::resolvedJustifyItems(ItemPosition normalValueBehavior) const
 {
-    return resolvedSelfAlignment(justifyItems(), normalValueBehaviour);
+    return resolvedSelfAlignment(justifyItems(), normalValueBehavior);
 }
 
-StyleSelfAlignmentData RenderStyle::resolvedJustifySelf(const RenderStyle* parentStyle, ItemPosition normalValueBehaviour) const
+StyleSelfAlignmentData RenderStyle::resolvedJustifySelf(const RenderStyle* parentStyle, ItemPosition normalValueBehavior) const
 {
     // The auto keyword computes to the parent's justify-items computed value.
-    // We will return the behaviour of 'normal' value if needed, which is specific of each layout model.
+    // We will return the behavior of 'normal' value if needed, which is specific of each layout model.
     if (!parentStyle || justifySelf().position() != ItemPosition::Auto)
-        return resolvedSelfAlignment(justifySelf(), normalValueBehaviour);
-    return parentStyle->resolvedJustifyItems(normalValueBehaviour);
+        return resolvedSelfAlignment(justifySelf(), normalValueBehavior);
+    return parentStyle->resolvedJustifyItems(normalValueBehavior);
 }
 
 static inline StyleContentAlignmentData resolvedContentAlignment(const StyleContentAlignmentData& value, const StyleContentAlignmentData& normalValueBehavior)
@@ -297,13 +309,13 @@ static inline StyleContentAlignmentData resolvedContentAlignment(const StyleCont
 
 StyleContentAlignmentData RenderStyle::resolvedAlignContent(const StyleContentAlignmentData& normalValueBehavior) const
 {
-    // We will return the behaviour of 'normal' value if needed, which is specific of each layout model.
+    // We will return the behavior of 'normal' value if needed, which is specific of each layout model.
     return resolvedContentAlignment(alignContent(), normalValueBehavior);
 }
 
 StyleContentAlignmentData RenderStyle::resolvedJustifyContent(const StyleContentAlignmentData& normalValueBehavior) const
 {
-    // We will return the behaviour of 'normal' value if needed, which is specific of each layout model.
+    // We will return the behavior of 'normal' value if needed, which is specific of each layout model.
     return resolvedContentAlignment(justifyContent(), normalValueBehavior);
 }
 
@@ -347,28 +359,53 @@ void RenderStyle::inheritFrom(const RenderStyle& inheritParent)
         m_svgStyle.access().inheritFrom(inheritParent.m_svgStyle.get());
 }
 
+void RenderStyle::inheritIgnoringCustomPropertiesFrom(const RenderStyle& inheritParent)
+{
+    auto oldCustomProperties = m_rareInheritedData->customProperties;
+    inheritFrom(inheritParent);
+    if (oldCustomProperties != m_rareInheritedData->customProperties)
+        m_rareInheritedData.access().customProperties = oldCustomProperties;
+}
+
 void RenderStyle::fastPathInheritFrom(const RenderStyle& inheritParent)
 {
     ASSERT(!disallowsFastPathInheritance());
 
-    if (m_inheritedData.ptr() == inheritParent.m_inheritedData.ptr())
-        return;
-
     // FIXME: Use this mechanism for other properties too, like variables.
+    m_inheritedFlags.visibility = inheritParent.m_inheritedFlags.visibility;
+    m_inheritedFlags.hasExplicitlySetColor = inheritParent.m_inheritedFlags.hasExplicitlySetColor;
+
+    if (m_inheritedData.ptr() != inheritParent.m_inheritedData.ptr()) {
     if (m_inheritedData->nonFastPathInheritedEqual(*inheritParent.m_inheritedData)) {
         m_inheritedData = inheritParent.m_inheritedData;
         return;
     }
     m_inheritedData.access().fastPathInheritFrom(*inheritParent.m_inheritedData);
+    }
+}
+
+inline void RenderStyle::NonInheritedFlags::copyNonInheritedFrom(const NonInheritedFlags& other)
+{
+    // Only some flags are copied because NonInheritedFlags contains things that are not actually style data.
+    effectiveDisplay = other.effectiveDisplay;
+    originalDisplay = other.originalDisplay;
+    overflowX = other.overflowX;
+    overflowY = other.overflowY;
+    clear = other.clear;
+    position = other.position;
+    unicodeBidi = other.unicodeBidi;
+    floating = other.floating;
+    textDecorationLine = other.textDecorationLine;
+    usesViewportUnits = other.usesViewportUnits;
+    usesContainerUnits = other.usesContainerUnits;
+    useTreeCountingFunctions = other.useTreeCountingFunctions;
+    hasExplicitlyInheritedProperties = other.hasExplicitlyInheritedProperties;
+    disallowsFastPathInheritance = other.disallowsFastPathInheritance;
 }
 
 void RenderStyle::copyNonInheritedFrom(const RenderStyle& other)
 {
-    m_boxData = other.m_boxData;
-    m_visualData = other.m_visualData;
-    m_backgroundData = other.m_backgroundData;
-    m_surroundData = other.m_surroundData;
-    m_rareNonInheritedData = other.m_rareNonInheritedData;
+    m_nonInheritedData = other.m_nonInheritedData;
     m_nonInheritedFlags.copyNonInheritedFrom(other.m_nonInheritedFlags);
 
     if (m_svgStyle != other.m_svgStyle)
@@ -379,9 +416,9 @@ void RenderStyle::copyNonInheritedFrom(const RenderStyle& other)
 
 void RenderStyle::copyContentFrom(const RenderStyle& other)
 {
-    if (!other.m_rareNonInheritedData->content)
+    if (!other.m_nonInheritedData->miscData->content.isData())
         return;
-    m_rareNonInheritedData.access().content = other.m_rareNonInheritedData->content->clone();
+    m_nonInheritedData.access().miscData.access().content = other.m_nonInheritedData->miscData->content;
 }
 
 void RenderStyle::copyPseudoElementsFrom(const RenderStyle& other)
@@ -389,8 +426,18 @@ void RenderStyle::copyPseudoElementsFrom(const RenderStyle& other)
     if (!other.m_cachedPseudoStyles)
         return;
 
-    for (auto& pseudoElementStyle : *other.m_cachedPseudoStyles)
+    for (auto& [key, pseudoElementStyle] : other.m_cachedPseudoStyles->styles) {
+        if (!pseudoElementStyle) {
+            ASSERT_NOT_REACHED();
+            continue;
+        }
         addCachedPseudoStyle(makeUnique<RenderStyle>(cloneIncludingPseudoElements(*pseudoElementStyle)));
+    }
+}
+
+void RenderStyle::copyPseudoElementBitsFrom(const RenderStyle& other)
+{
+    m_nonInheritedFlags.pseudoBits = other.m_nonInheritedFlags.pseudoBits;
 }
 
 bool RenderStyle::operator==(const RenderStyle& other) const
@@ -398,40 +445,18 @@ bool RenderStyle::operator==(const RenderStyle& other) const
     // compare everything except the pseudoStyle pointer
     return m_inheritedFlags == other.m_inheritedFlags
         && m_nonInheritedFlags == other.m_nonInheritedFlags
-        && m_boxData == other.m_boxData
-        && m_visualData == other.m_visualData
-        && m_backgroundData == other.m_backgroundData
-        && m_surroundData == other.m_surroundData
-        && m_rareNonInheritedData == other.m_rareNonInheritedData
+        && m_nonInheritedData == other.m_nonInheritedData
         && m_rareInheritedData == other.m_rareInheritedData
         && m_inheritedData == other.m_inheritedData
         && m_svgStyle == other.m_svgStyle;
 }
 
-bool RenderStyle::hasUniquePseudoStyle() const
+RenderStyle* RenderStyle::getCachedPseudoStyle(const Style::PseudoElementIdentifier& pseudoElementIdentifier) const
 {
-    if (!m_cachedPseudoStyles || styleType() != PseudoId::None)
-        return false;
-
-    for (auto& pseudoStyle : *m_cachedPseudoStyles) {
-        if (pseudoStyle->unique())
-            return true;
-    }
-
-    return false;
-}
-
-RenderStyle* RenderStyle::getCachedPseudoStyle(PseudoId pid) const
-{
-    if (!m_cachedPseudoStyles || !m_cachedPseudoStyles->size())
+    if (!m_cachedPseudoStyles)
         return nullptr;
 
-    for (auto& pseudoStyle : *m_cachedPseudoStyles) {
-        if (pseudoStyle->styleType() == pid)
-            return pseudoStyle.get();
-    }
-
-    return nullptr;
+    return m_cachedPseudoStyles->styles.get(pseudoElementIdentifier);
 }
 
 RenderStyle* RenderStyle::addCachedPseudoStyle(std::unique_ptr<RenderStyle> pseudo)
@@ -439,14 +464,14 @@ RenderStyle* RenderStyle::addCachedPseudoStyle(std::unique_ptr<RenderStyle> pseu
     if (!pseudo)
         return nullptr;
 
-    ASSERT(pseudo->styleType() > PseudoId::None);
+    ASSERT(pseudo->pseudoElementType() > PseudoId::None);
 
     RenderStyle* result = pseudo.get();
 
     if (!m_cachedPseudoStyles)
         m_cachedPseudoStyles = makeUnique<PseudoStyleCache>();
 
-    m_cachedPseudoStyles->append(WTFMove(pseudo));
+    m_cachedPseudoStyles->styles.add(*result->pseudoElementIdentifier(), WTFMove(pseudo));
 
     return result;
 }
@@ -459,8 +484,19 @@ bool RenderStyle::inheritedEqual(const RenderStyle& other) const
         && m_rareInheritedData == other.m_rareInheritedData;
 }
 
+bool RenderStyle::nonInheritedEqual(const RenderStyle& other) const
+{
+    return m_nonInheritedFlags == other.m_nonInheritedFlags
+        && m_nonInheritedData == other.m_nonInheritedData
+        && (m_svgStyle.ptr() == other.m_svgStyle.ptr() || m_svgStyle->nonInheritedEqual(other.m_svgStyle));
+}
+
 bool RenderStyle::fastPathInheritedEqual(const RenderStyle& other) const
 {
+    if (m_inheritedFlags.visibility != other.m_inheritedFlags.visibility)
+        return false;
+    if (m_inheritedFlags.hasExplicitlySetColor != other.m_inheritedFlags.hasExplicitlySetColor)
+        return false;
     if (m_inheritedData.ptr() == other.m_inheritedData.ptr())
         return true;
     return m_inheritedData->fastPathInheritedEqual(*other.m_inheritedData);
@@ -468,7 +504,12 @@ bool RenderStyle::fastPathInheritedEqual(const RenderStyle& other) const
 
 bool RenderStyle::nonFastPathInheritedEqual(const RenderStyle& other) const
 {
-    if (m_inheritedFlags != other.m_inheritedFlags)
+    auto withoutFastPathFlags = [](auto flags) {
+        flags.visibility = { };
+        flags.hasExplicitlySetColor = { };
+        return flags;
+    };
+    if (withoutFastPathFlags(m_inheritedFlags) != withoutFastPathFlags(other.m_inheritedFlags))
         return false;
     if (m_inheritedData.ptr() != other.m_inheritedData.ptr() && !m_inheritedData->nonFastPathInheritedEqual(*other.m_inheritedData))
         return false;
@@ -481,18 +522,27 @@ bool RenderStyle::nonFastPathInheritedEqual(const RenderStyle& other) const
 
 bool RenderStyle::descendantAffectingNonInheritedPropertiesEqual(const RenderStyle& other) const
 {
-    if (m_rareNonInheritedData.ptr() == other.m_rareNonInheritedData.ptr())
+    if (m_nonInheritedData.ptr() == other.m_nonInheritedData.ptr()
+        || m_nonInheritedData->miscData.ptr() == other.m_nonInheritedData->miscData.ptr())
         return true;
 
-    return m_rareNonInheritedData->alignItems == other.m_rareNonInheritedData->alignItems
-        && m_rareNonInheritedData->justifyItems == other.m_rareNonInheritedData->justifyItems;
+    if (m_nonInheritedData->miscData->alignItems != other.m_nonInheritedData->miscData->alignItems)
+        return false;
+
+    if (m_nonInheritedData->miscData->justifyItems != other.m_nonInheritedData->miscData->justifyItems)
+        return false;
+
+    if (m_nonInheritedData->miscData->usedAppearance != other.m_nonInheritedData->miscData->usedAppearance)
+        return false;
+
+    return true;
 }
 
 bool RenderStyle::borderAndBackgroundEqual(const RenderStyle& other) const
 {
     return border() == other.border()
         && backgroundLayers() == other.backgroundLayers()
-        && backgroundColorEqualsToColorIgnoringVisited(other.backgroundColor());
+        && backgroundColor() == other.backgroundColor();
 }
 
 #if ENABLE(TEXT_AUTOSIZING)
@@ -506,120 +556,111 @@ static inline unsigned computeFontHash(const FontCascade& font)
 unsigned RenderStyle::hashForTextAutosizing() const
 {
     // FIXME: Not a very smart hash. Could be improved upon. See <https://bugs.webkit.org/show_bug.cgi?id=121131>.
-    unsigned hash = m_rareNonInheritedData->effectiveAppearance;
-    hash ^= m_rareNonInheritedData->lineClamp.value();
+    unsigned hash = m_nonInheritedData->miscData->usedAppearance;
+    hash ^= m_nonInheritedData->rareData->lineClamp.value();
     hash ^= m_rareInheritedData->overflowWrap;
     hash ^= m_rareInheritedData->nbspMode;
     hash ^= m_rareInheritedData->lineBreak;
     hash ^= WTF::FloatHash<float>::hash(m_inheritedData->specifiedLineHeight.value());
-    hash ^= computeFontHash(m_inheritedData->fontCascade);
-    hash ^= WTF::FloatHash<float>::hash(m_inheritedData->horizontalBorderSpacing);
-    hash ^= WTF::FloatHash<float>::hash(m_inheritedData->verticalBorderSpacing);
+    hash ^= computeFontHash(m_inheritedData->fontData->fontCascade);
+    hash ^= WTF::FloatHash<float>::hash(Style::evaluate(m_inheritedData->borderHorizontalSpacing));
+    hash ^= WTF::FloatHash<float>::hash(Style::evaluate(m_inheritedData->borderVerticalSpacing));
     hash ^= m_inheritedFlags.boxDirection;
     hash ^= m_inheritedFlags.rtlOrdering;
     hash ^= m_nonInheritedFlags.position;
     hash ^= m_nonInheritedFlags.floating;
-    hash ^= m_rareNonInheritedData->textOverflow;
+    hash ^= m_nonInheritedData->miscData->textOverflow;
     hash ^= m_rareInheritedData->textSecurity;
     return hash;
 }
 
 bool RenderStyle::equalForTextAutosizing(const RenderStyle& other) const
 {
-    return m_rareNonInheritedData->effectiveAppearance == other.m_rareNonInheritedData->effectiveAppearance
-        && m_rareNonInheritedData->lineClamp == other.m_rareNonInheritedData->lineClamp
+    return m_nonInheritedData->miscData->usedAppearance == other.m_nonInheritedData->miscData->usedAppearance
+        && m_nonInheritedData->rareData->lineClamp == other.m_nonInheritedData->rareData->lineClamp
         && m_rareInheritedData->textSizeAdjust == other.m_rareInheritedData->textSizeAdjust
         && m_rareInheritedData->overflowWrap == other.m_rareInheritedData->overflowWrap
         && m_rareInheritedData->nbspMode == other.m_rareInheritedData->nbspMode
         && m_rareInheritedData->lineBreak == other.m_rareInheritedData->lineBreak
         && m_rareInheritedData->textSecurity == other.m_rareInheritedData->textSecurity
         && m_inheritedData->specifiedLineHeight == other.m_inheritedData->specifiedLineHeight
-        && m_inheritedData->fontCascade.equalForTextAutoSizing(other.m_inheritedData->fontCascade)
-        && m_inheritedData->horizontalBorderSpacing == other.m_inheritedData->horizontalBorderSpacing
-        && m_inheritedData->verticalBorderSpacing == other.m_inheritedData->verticalBorderSpacing
+        && m_inheritedData->fontData->fontCascade.equalForTextAutoSizing(other.m_inheritedData->fontData->fontCascade)
+        && m_inheritedData->borderHorizontalSpacing == other.m_inheritedData->borderHorizontalSpacing
+        && m_inheritedData->borderVerticalSpacing == other.m_inheritedData->borderVerticalSpacing
         && m_inheritedFlags.boxDirection == other.m_inheritedFlags.boxDirection
         && m_inheritedFlags.rtlOrdering == other.m_inheritedFlags.rtlOrdering
         && m_nonInheritedFlags.position == other.m_nonInheritedFlags.position
         && m_nonInheritedFlags.floating == other.m_nonInheritedFlags.floating
-        && m_rareNonInheritedData->textOverflow == other.m_rareNonInheritedData->textOverflow;
+        && m_nonInheritedData->miscData->textOverflow == other.m_nonInheritedData->miscData->textOverflow;
 }
 
-bool RenderStyle::isIdempotentTextAutosizingCandidate(std::optional<AutosizeStatus> overrideStatus) const
+bool RenderStyle::isIdempotentTextAutosizingCandidate() const
+{
+    return isIdempotentTextAutosizingCandidate(OptionSet<AutosizeStatus::Fields>::fromRaw(m_inheritedFlags.autosizeStatus));
+}
+
+bool RenderStyle::isIdempotentTextAutosizingCandidate(AutosizeStatus status) const
 {
     // Refer to <rdar://problem/51826266> for more information regarding how this function was generated.
-    auto fields = OptionSet<AutosizeStatus::Fields>::fromRaw(m_inheritedFlags.autosizeStatus);
-    if (overrideStatus)
-        fields = overrideStatus->fields();
+    auto fields = status.fields();
 
     if (fields.contains(AutosizeStatus::Fields::AvoidSubtree))
         return false;
 
-    const float smallMinimumDifferenceThresholdBetweenLineHeightAndSpecifiedFontSizeForBoostingText = 5;
-    const float largeMinimumDifferenceThresholdBetweenLineHeightAndSpecifiedFontSizeForBoostingText = 25;
+    constexpr float smallMinimumDifferenceThresholdBetweenLineHeightAndSpecifiedFontSizeForBoostingText = 5;
+    constexpr float largeMinimumDifferenceThresholdBetweenLineHeightAndSpecifiedFontSizeForBoostingText = 25;
 
     if (fields.contains(AutosizeStatus::Fields::FixedHeight)) {
         if (fields.contains(AutosizeStatus::Fields::FixedWidth)) {
-            if (whiteSpace() == WhiteSpace::NoWrap) {
+            if (whiteSpaceCollapse() == WhiteSpaceCollapse::Collapse && textWrapMode() == TextWrapMode::NoWrap) {
                 if (width().isFixed())
                     return false;
-
-                if (height().isFixed() && specifiedLineHeight().isFixed()) {
+                if (auto fixedHeight = height().tryFixed(); fixedHeight && specifiedLineHeight().isFixed()) {
                     float specifiedSize = specifiedFontSize();
-                    if (height().value() == specifiedSize && specifiedLineHeight().value() == specifiedSize)
+                    if (fixedHeight->value == specifiedSize && specifiedLineHeight().value() == specifiedSize)
                         return false;
                 }
-
                 return true;
             }
-
             if (fields.contains(AutosizeStatus::Fields::Floating)) {
-                if (specifiedLineHeight().isFixed() && height().isFixed()) {
+                if (auto fixedHeight = height().tryFixed(); specifiedLineHeight().isFixed() && fixedHeight) {
                     float specifiedSize = specifiedFontSize();
                     if (specifiedLineHeight().value() - specifiedSize > smallMinimumDifferenceThresholdBetweenLineHeightAndSpecifiedFontSizeForBoostingText
-                        && height().value() - specifiedSize > smallMinimumDifferenceThresholdBetweenLineHeightAndSpecifiedFontSizeForBoostingText) {
+                        && fixedHeight->value - specifiedSize > smallMinimumDifferenceThresholdBetweenLineHeightAndSpecifiedFontSizeForBoostingText) {
                         return true;
                     }
                 }
                 return false;
             }
-
             if (fields.contains(AutosizeStatus::Fields::OverflowXHidden))
                 return false;
-
             return true;
         }
-
         if (fields.contains(AutosizeStatus::Fields::OverflowXHidden)) {
             if (fields.contains(AutosizeStatus::Fields::Floating))
                 return false;
-
             return true;
         }
-
         return true;
     }
 
     if (width().isFixed()) {
         if (breakWords())
             return true;
-
         return false;
     }
 
     if (textSizeAdjust().isPercentage() && textSizeAdjust().percentage() == 100) {
         if (fields.contains(AutosizeStatus::Fields::Floating))
             return true;
-
         if (fields.contains(AutosizeStatus::Fields::FixedWidth))
             return true;
-
         if (specifiedLineHeight().isFixed() && specifiedLineHeight().value() - specifiedFontSize() > largeMinimumDifferenceThresholdBetweenLineHeightAndSpecifiedFontSizeForBoostingText)
             return true;
-
         return false;
     }
 
-    if (hasBackgroundImage() && backgroundRepeatX() == FillRepeat::NoRepeat && backgroundRepeatY() == FillRepeat::NoRepeat)
+    if (hasBackgroundImage() && backgroundRepeat() == FillRepeatXY { FillRepeat::NoRepeat, FillRepeat::NoRepeat })
         return false;
 
     return true;
@@ -637,26 +678,26 @@ void RenderStyle::setAutosizeStatus(AutosizeStatus autosizeStatus)
 
 #endif // ENABLE(TEXT_AUTOSIZING)
 
-static bool positionChangeIsMovementOnly(const LengthBox& a, const LengthBox& b, const Length& width)
+static bool positionChangeIsMovementOnly(const Style::InsetBox& a, const Style::InsetBox& b, const Style::PreferredSize& width)
 {
     // If any unit types are different, then we can't guarantee
     // that this was just a movement.
-    if (a.left().type() != b.left().type()
-        || a.right().type() != b.right().type()
-        || a.top().type() != b.top().type()
-        || a.bottom().type() != b.bottom().type())
+    if (!a.left().hasSameType(b.left())
+        || !a.right().hasSameType(b.right())
+        || !a.top().hasSameType(b.top())
+        || !a.bottom().hasSameType(b.bottom()))
         return false;
 
     // Only one unit can be non-auto in the horizontal direction and
     // in the vertical direction.  Otherwise the adjustment of values
     // is changing the size of the box.
-    if (!a.left().isIntrinsicOrAuto() && !a.right().isIntrinsicOrAuto())
+    if (!a.left().isAuto() && !a.right().isAuto())
         return false;
-    if (!a.top().isIntrinsicOrAuto() && !a.bottom().isIntrinsicOrAuto())
+    if (!a.top().isAuto() && !a.bottom().isAuto())
         return false;
     // If our width is auto and left or right is specified then this
     // is not just a movement - we need to resize to our container.
-    if ((!a.left().isIntrinsicOrAuto() || !a.right().isIntrinsicOrAuto()) && width.isIntrinsicOrAuto())
+    if ((!a.left().isAuto() || !a.right().isAuto()) && width.isIntrinsicOrLegacyIntrinsicOrAuto())
         return false;
 
     // One of the units is fixed or percent in both directions and stayed
@@ -666,55 +707,76 @@ static bool positionChangeIsMovementOnly(const LengthBox& a, const LengthBox& b,
 
 inline bool RenderStyle::changeAffectsVisualOverflow(const RenderStyle& other) const
 {
-    if (m_rareNonInheritedData.ptr() != other.m_rareNonInheritedData.ptr()
-        && !arePointingToEqualData(m_rareNonInheritedData->boxShadow, other.m_rareNonInheritedData->boxShadow))
+    auto nonInheritedDataChangeAffectsVisualOverflow = [&]() {
+        if (m_nonInheritedData.ptr() == other.m_nonInheritedData.ptr())
+            return false;
+
+    if (m_nonInheritedData->miscData.ptr() != other.m_nonInheritedData->miscData.ptr()
+            && m_nonInheritedData->miscData->boxShadow != other.m_nonInheritedData->miscData->boxShadow)
+        return true;
+
+        if (m_nonInheritedData->backgroundData.ptr() != other.m_nonInheritedData->backgroundData.ptr()) {
+            auto hasOutlineInVisualOverflow = this->hasOutlineInVisualOverflow();
+            auto otherHasOutlineInVisualOverflow = other.hasOutlineInVisualOverflow();
+            if (hasOutlineInVisualOverflow != otherHasOutlineInVisualOverflow
+                || (hasOutlineInVisualOverflow && otherHasOutlineInVisualOverflow && outlineSize() != other.outlineSize()))
+                return true;
+        }
+
+        return false;
+    };
+
+    auto textDecorationsDiffer = [&]() {
+        if (m_inheritedFlags.textDecorationLineInEffect != other.m_inheritedFlags.textDecorationLineInEffect)
+            return true;
+
+        if (m_nonInheritedData.ptr() != other.m_nonInheritedData.ptr() && m_nonInheritedData->rareData.ptr() != other.m_nonInheritedData->rareData.ptr()) {
+            if (m_nonInheritedData->rareData->textDecorationStyle != other.m_nonInheritedData->rareData->textDecorationStyle
+                || m_nonInheritedData->rareData->textDecorationThickness != other.m_nonInheritedData->rareData->textDecorationThickness)
+                return true;
+        }
+
+        if (m_rareInheritedData.ptr() != other.m_rareInheritedData.ptr()) {
+            if (m_rareInheritedData->textUnderlineOffset != other.m_rareInheritedData->textUnderlineOffset
+                || m_rareInheritedData->textUnderlinePosition != other.m_rareInheritedData->textUnderlinePosition)
+                    return true;
+        }
+
+        return false;
+    };
+
+    if (nonInheritedDataChangeAffectsVisualOverflow())
         return true;
 
     if (m_rareInheritedData.ptr() != other.m_rareInheritedData.ptr()
-        && !arePointingToEqualData(m_rareInheritedData->textShadow, other.m_rareInheritedData->textShadow))
+        && m_rareInheritedData->textShadow != other.m_rareInheritedData->textShadow)
         return true;
 
-    if (m_inheritedFlags.textDecorationLines != other.m_inheritedFlags.textDecorationLines
-        || m_rareNonInheritedData->textDecorationStyle != other.m_rareNonInheritedData->textDecorationStyle
-        || m_rareInheritedData->textDecorationThickness != other.m_rareInheritedData->textDecorationThickness
-        || m_rareInheritedData->textUnderlineOffset != other.m_rareInheritedData->textUnderlineOffset
-        || m_rareInheritedData->textUnderlinePosition != other.m_rareInheritedData->textUnderlinePosition) {
+    if (textDecorationsDiffer()) {
         // Underlines are always drawn outside of their textbox bounds when text-underline-position: under;
         // is specified. We can take an early out here.
-        if (textUnderlinePosition() == TextUnderlinePosition::Under || other.textUnderlinePosition() == TextUnderlinePosition::Under)
+        if (isAlignedForUnder(*this) || isAlignedForUnder(other))
             return true;
-        return visualOverflowForDecorations(*this) != visualOverflowForDecorations(other);
-    }
 
-    auto hasOutlineInVisualOverflow = this->hasOutlineInVisualOverflow();
-    auto otherHasOutlineInVisualOverflow = other.hasOutlineInVisualOverflow();
-    if (hasOutlineInVisualOverflow != otherHasOutlineInVisualOverflow
-        || (hasOutlineInVisualOverflow && otherHasOutlineInVisualOverflow && outlineSize() != other.outlineSize()))
+        if (inkOverflowForDecorations(*this) != inkOverflowForDecorations(other))
         return true;
+    }
 
     return false;
 }
 
-static bool rareNonInheritedDataChangeRequiresLayout(const StyleRareNonInheritedData& first, const StyleRareNonInheritedData& second, OptionSet<StyleDifferenceContextSensitiveProperty>& changedContextSensitiveProperties)
+static bool miscDataChangeRequiresLayout(const StyleMiscNonInheritedData& first, const StyleMiscNonInheritedData& second, OptionSet<StyleDifferenceContextSensitiveProperty>& changedContextSensitiveProperties)
 {
     ASSERT(&first != &second);
 
-    if (first.effectiveAppearance != second.effectiveAppearance
-        || first.lineClamp != second.lineClamp
-        || first.initialLetter != second.initialLetter
+    if (first.usedAppearance != second.usedAppearance
         || first.textOverflow != second.textOverflow)
-        return true;
-
-    if (first.shapeMargin != second.shapeMargin)
         return true;
 
     if (first.deprecatedFlexibleBox != second.deprecatedFlexibleBox)
         return true;
 
     if (first.flexibleBox != second.flexibleBox)
-        return true;
-
-    if (first.columnGap != second.columnGap || first.rowGap != second.rowGap)
         return true;
 
     if (first.order != second.order
@@ -724,13 +786,6 @@ static bool rareNonInheritedDataChangeRequiresLayout(const StyleRareNonInherited
         || first.justifyContent != second.justifyContent
         || first.justifyItems != second.justifyItems
         || first.justifySelf != second.justifySelf)
-        return true;
-
-    if (!arePointingToEqualData(first.boxReflect, second.boxReflect))
-        return true;
-
-    // If the counter directives change, trigger a relayout to re-calculate counter values and rebuild the counter node tree.
-    if (!arePointingToEqualData(first.counterDirectives, second.counterDirectives))
         return true;
 
     if (first.multiCol != second.multiCol)
@@ -745,12 +800,48 @@ static bool rareNonInheritedDataChangeRequiresLayout(const StyleRareNonInherited
         }
     }
 
-    if (!arePointingToEqualData(first.scale, second.scale)
-        || !arePointingToEqualData(first.rotate, second.rotate)
-        || !arePointingToEqualData(first.translate, second.translate))
+    if (first.opacity.isOpaque() != second.opacity.isOpaque()) {
+        // FIXME: We would like to use SimplifiedLayout here, but we can't quite do that yet.
+        // We need to make sure SimplifiedLayout can operate correctly on RenderInlines (we will need
+        // to add a selfNeedsSimplifiedLayout bit in order to not get confused and taint every line).
+        // In addition we need to solve the floating object issue when layers come and go. Right now
+        // a full layout is necessary to keep floating object lists sane.
+        return true;
+    }
+
+    if (first.hasFilters() != second.hasFilters())
+        return true;
+
+    if (first.aspectRatio != second.aspectRatio)
+        return true;
+
+    return false;
+}
+
+static bool rareDataChangeRequiresLayout(const StyleRareNonInheritedData& first, const StyleRareNonInheritedData& second, OptionSet<StyleDifferenceContextSensitiveProperty>& changedContextSensitiveProperties)
+{
+    ASSERT(&first != &second);
+
+    if (first.lineClamp != second.lineClamp || first.initialLetter != second.initialLetter)
+        return true;
+
+    if (first.shapeMargin != second.shapeMargin)
+        return true;
+
+    if (first.columnGap != second.columnGap || first.rowGap != second.rowGap)
+        return true;
+
+    if (!arePointingToEqualData(first.boxReflect, second.boxReflect))
+        return true;
+
+    // If the counter directives change, trigger a relayout to re-calculate counter values and rebuild the counter node tree.
+    if (first.counterDirectives != second.counterDirectives)
+        return true;
+
+    if (first.scale != second.scale || first.rotate != second.rotate || first.translate != second.translate)
         changedContextSensitiveProperties.add(StyleDifferenceContextSensitiveProperty::Transform);
 
-    if (!arePointingToEqualData(first.offsetPath, second.offsetPath)
+    if (first.offsetPath != second.offsetPath
         || first.offsetPosition != second.offsetPosition
         || first.offsetDistance != second.offsetDistance
         || first.offsetAnchor != second.offsetAnchor
@@ -766,52 +857,66 @@ static bool rareNonInheritedDataChangeRequiresLayout(const StyleRareNonInherited
         // Don't return; keep looking for another change
     }
 
-    if (first.breakBefore != second.breakBefore
-        || first.breakAfter != second.breakAfter
-        || first.breakInside != second.breakInside)
+    if (first.breakBefore != second.breakBefore || first.breakAfter != second.breakAfter || first.breakInside != second.breakInside)
         return true;
 
-    if (first.hasOpacity() != second.hasOpacity()) {
-        // FIXME: We would like to use SimplifiedLayout here, but we can't quite do that yet.
-        // We need to make sure SimplifiedLayout can operate correctly on RenderInlines (we will need
-        // to add a selfNeedsSimplifiedLayout bit in order to not get confused and taint every line).
-        // In addition we need to solve the floating object issue when layers come and go. Right now
-        // a full layout is necessary to keep floating object lists sane.
-        return true;
-    }
-
-#if ENABLE(CSS_COMPOSITING)
     if (first.isolation != second.isolation) {
         // Ideally this would trigger a cheaper layout that just updates layer z-order trees (webkit.org/b/190088).
         return true;
     }
-#endif
 
-    if (first.hasFilters() != second.hasFilters())
-        return true;
-
-#if ENABLE(FILTERS_LEVEL_2)
     if (first.hasBackdropFilters() != second.hasBackdropFilters())
         return true;
-#endif
 
-    if (first.aspectRatioType != second.aspectRatioType
-        || first.aspectRatioWidth != second.aspectRatioWidth
-        || first.aspectRatioHeight != second.aspectRatioHeight) {
+#if HAVE(CORE_MATERIAL)
+    if (first.appleVisualEffect != second.appleVisualEffect)
         return true;
-    }
+#endif
 
     if (first.inputSecurity != second.inputSecurity)
         return true;
 
-    if (first.effectiveContainment().contains(Containment::Size) != second.effectiveContainment().contains(Containment::Size)
-        || first.effectiveContainment().contains(Containment::InlineSize) != second.effectiveContainment().contains(Containment::InlineSize))
+    if (first.usedContain().contains(Containment::Size) != second.usedContain().contains(Containment::Size)
+        || first.usedContain().contains(Containment::InlineSize) != second.usedContain().contains(Containment::InlineSize)
+        || first.usedContain().contains(Containment::Layout) != second.usedContain().contains(Containment::Layout))
+        return true;
+
+    // content-visibiliy:hidden turns on contain:size which requires relayout.
+    if ((static_cast<ContentVisibility>(first.contentVisibility) == ContentVisibility::Hidden) != (static_cast<ContentVisibility>(second.contentVisibility) == ContentVisibility::Hidden))
         return true;
 
     if (first.scrollPadding != second.scrollPadding)
         return true;
 
     if (first.scrollSnapType != second.scrollSnapType)
+        return true;
+
+    if (first.containIntrinsicWidth != second.containIntrinsicWidth || first.containIntrinsicHeight != second.containIntrinsicHeight)
+        return true;
+
+    if (first.marginTrim != second.marginTrim)
+        return true;
+
+    if (first.scrollbarGutter != second.scrollbarGutter)
+        return true;
+
+    if (first.scrollbarWidth != second.scrollbarWidth)
+        return true;
+
+    if (first.textBoxTrim != second.textBoxTrim)
+        return true;
+
+    if (first.maxLines != second.maxLines)
+        return true;
+
+    if (first.overflowContinue != second.overflowContinue)
+        return true;
+
+    // CSS Anchor Positioning.
+    if (first.anchorScope != second.anchorScope || first.positionArea != second.positionArea)
+        return true;
+
+    if (first.fieldSizing != second.fieldSizing)
         return true;
 
     return false;
@@ -821,11 +926,12 @@ static bool rareInheritedDataChangeRequiresLayout(const StyleRareInheritedData& 
 {
     ASSERT(&first != &second);
 
-    if (first.indent != second.indent
+    if (first.textIndent != second.textIndent
         || first.textAlignLast != second.textAlignLast
         || first.textJustify != second.textJustify
-        || first.textIndentLine != second.textIndentLine
-        || first.effectiveZoom != second.effectiveZoom
+        || first.textBoxEdge != second.textBoxEdge
+        || first.lineFitEdge != second.lineFitEdge
+        || first.usedZoom != second.usedZoom
         || first.textZoom != second.textZoom
 #if ENABLE(TEXT_AUTOSIZING)
         || first.textSizeAdjust != second.textSizeAdjust
@@ -836,31 +942,28 @@ static bool rareInheritedDataChangeRequiresLayout(const StyleRareInheritedData& 
         || first.lineBreak != second.lineBreak
         || first.textSecurity != second.textSecurity
         || first.hyphens != second.hyphens
-        || first.hyphenationLimitBefore != second.hyphenationLimitBefore
-        || first.hyphenationLimitAfter != second.hyphenationLimitAfter
-        || first.hyphenationString != second.hyphenationString
+        || first.hyphenateLimitBefore != second.hyphenateLimitBefore
+        || first.hyphenateLimitAfter != second.hyphenateLimitAfter
+        || first.hyphenateCharacter != second.hyphenateCharacter
         || first.rubyPosition != second.rubyPosition
+        || first.rubyAlign != second.rubyAlign
         || first.textCombine != second.textCombine
-        || first.textEmphasisMark != second.textEmphasisMark
+        || first.textEmphasisStyle != second.textEmphasisStyle
         || first.textEmphasisPosition != second.textEmphasisPosition
-        || first.textEmphasisCustomMark != second.textEmphasisCustomMark
-        || first.textOrientation != second.textOrientation
         || first.tabSize != second.tabSize
         || first.lineBoxContain != second.lineBoxContain
         || first.lineGrid != second.lineGrid
         || first.imageOrientation != second.imageOrientation
-#if ENABLE(CSS_IMAGE_RESOLUTION)
-        || first.imageResolutionSource != second.imageResolutionSource
-        || first.imageResolutionSnap != second.imageResolutionSnap
-        || first.imageResolution != second.imageResolution
-#endif
         || first.lineSnap != second.lineSnap
         || first.lineAlign != second.lineAlign
         || first.hangingPunctuation != second.hangingPunctuation
-#if ENABLE(OVERFLOW_SCROLLING_TOUCH)
-        || first.useTouchOverflowScrolling != second.useTouchOverflowScrolling
+        || first.usedContentVisibility != second.usedContentVisibility
+#if ENABLE(WEBKIT_OVERFLOW_SCROLLING_CSS_PROPERTY)
+        || first.webkitOverflowScrolling != second.webkitOverflowScrolling
 #endif
-        || first.listStyleImage != second.listStyleImage) // FIXME: needs arePointingToEqualData()?
+        || first.listStyleType != second.listStyleType
+        || first.listStyleImage != second.listStyleImage
+        || first.blockEllipsis != second.blockEllipsis)
         return true;
 
     if (first.textStrokeWidth != second.textStrokeWidth)
@@ -873,7 +976,7 @@ static bool rareInheritedDataChangeRequiresLayout(const StyleRareInheritedData& 
         || first.miterLimit != second.miterLimit)
         return true;
 
-    if (!arePointingToEqualData(first.quotes, second.quotes))
+    if (first.quotes != second.quotes)
         return true;
 
     return false;
@@ -881,30 +984,34 @@ static bool rareInheritedDataChangeRequiresLayout(const StyleRareInheritedData& 
 
 bool RenderStyle::changeRequiresLayout(const RenderStyle& other, OptionSet<StyleDifferenceContextSensitiveProperty>& changedContextSensitiveProperties) const
 {
-    if (m_boxData.ptr() != other.m_boxData.ptr()) {
-        if (m_boxData->width() != other.m_boxData->width()
-            || m_boxData->minWidth() != other.m_boxData->minWidth()
-            || m_boxData->maxWidth() != other.m_boxData->maxWidth()
-            || m_boxData->height() != other.m_boxData->height()
-            || m_boxData->minHeight() != other.m_boxData->minHeight()
-            || m_boxData->maxHeight() != other.m_boxData->maxHeight())
+    if (m_svgStyle.ptr() != other.m_svgStyle.ptr() && m_svgStyle->changeRequiresLayout(other.m_svgStyle))
+        return true;
+
+    if (m_nonInheritedData.ptr() != other.m_nonInheritedData.ptr()) {
+        if (m_nonInheritedData->boxData.ptr() != other.m_nonInheritedData->boxData.ptr()) {
+            if (m_nonInheritedData->boxData->width() != other.m_nonInheritedData->boxData->width()
+                || m_nonInheritedData->boxData->minWidth() != other.m_nonInheritedData->boxData->minWidth()
+                || m_nonInheritedData->boxData->maxWidth() != other.m_nonInheritedData->boxData->maxWidth()
+                || m_nonInheritedData->boxData->height() != other.m_nonInheritedData->boxData->height()
+                || m_nonInheritedData->boxData->minHeight() != other.m_nonInheritedData->boxData->minHeight()
+                || m_nonInheritedData->boxData->maxHeight() != other.m_nonInheritedData->boxData->maxHeight())
             return true;
 
-        if (m_boxData->verticalAlign() != other.m_boxData->verticalAlign())
+            if (m_nonInheritedData->boxData->verticalAlign() != other.m_nonInheritedData->boxData->verticalAlign())
             return true;
 
-        if (m_boxData->boxSizing() != other.m_boxData->boxSizing())
+            if (m_nonInheritedData->boxData->boxSizing() != other.m_nonInheritedData->boxData->boxSizing())
             return true;
 
-        if (m_boxData->hasAutoUsedZIndex() != other.m_boxData->hasAutoUsedZIndex())
+            if (m_nonInheritedData->boxData->hasAutoUsedZIndex() != other.m_nonInheritedData->boxData->hasAutoUsedZIndex())
             return true;
     }
 
-    if (m_surroundData.ptr() != other.m_surroundData.ptr()) {
-        if (m_surroundData->margin != other.m_surroundData->margin)
+        if (m_nonInheritedData->surroundData.ptr() != other.m_nonInheritedData->surroundData.ptr()) {
+            if (m_nonInheritedData->surroundData->margin != other.m_nonInheritedData->surroundData->margin)
             return true;
 
-        if (m_surroundData->padding != other.m_surroundData->padding)
+            if (m_nonInheritedData->surroundData->padding != other.m_nonInheritedData->surroundData->padding)
             return true;
 
         // If our border widths change, then we need to layout. Other changes to borders only necessitate a repaint.
@@ -915,7 +1022,7 @@ bool RenderStyle::changeRequiresLayout(const RenderStyle& other, OptionSet<Style
             return true;
 
         if (position() != PositionType::Static) {
-            if (m_surroundData->offset != other.m_surroundData->offset) {
+                if (m_nonInheritedData->surroundData->inset != other.m_nonInheritedData->surroundData->inset) {
                 // FIXME: We would like to use SimplifiedLayout for relative positioning, but we can't quite do that yet.
                 // We need to make sure SimplifiedLayout can operate correctly on RenderInlines (we will need
                 // to add a selfNeedsSimplifiedLayout bit in order to not get confused and taint every line).
@@ -923,19 +1030,26 @@ bool RenderStyle::changeRequiresLayout(const RenderStyle& other, OptionSet<Style
                     return true;
 
                 // Optimize for the case where a positioned layer is moving but not changing size.
-                if (!positionChangeIsMovementOnly(m_surroundData->offset, other.m_surroundData->offset, m_boxData->width()))
+                    if (!positionChangeIsMovementOnly(m_nonInheritedData->surroundData->inset, other.m_nonInheritedData->surroundData->inset, m_nonInheritedData->boxData->width()))
                     return true;
             }
         }
+    }
     }
 
     // FIXME: We should add an optimized form of layout that just recomputes visual overflow.
     if (changeAffectsVisualOverflow(other))
         return true;
 
-    if (m_rareNonInheritedData.ptr() != other.m_rareNonInheritedData.ptr()
-        && rareNonInheritedDataChangeRequiresLayout(*m_rareNonInheritedData, *other.m_rareNonInheritedData, changedContextSensitiveProperties))
+    if (m_nonInheritedData.ptr() != other.m_nonInheritedData.ptr()) {
+        if (m_nonInheritedData->miscData.ptr() != other.m_nonInheritedData->miscData.ptr()
+            && miscDataChangeRequiresLayout(*m_nonInheritedData->miscData, *other.m_nonInheritedData->miscData, changedContextSensitiveProperties))
+            return true;
+
+        if (m_nonInheritedData->rareData.ptr() != other.m_nonInheritedData->rareData.ptr()
+            && rareDataChangeRequiresLayout(*m_nonInheritedData->rareData, *other.m_nonInheritedData->rareData, changedContextSensitiveProperties))
         return true;
+    }
 
     if (m_rareInheritedData.ptr() != other.m_rareInheritedData.ptr()
         && rareInheritedDataChangeRequiresLayout(*m_rareInheritedData, *other.m_rareInheritedData))
@@ -946,9 +1060,11 @@ bool RenderStyle::changeRequiresLayout(const RenderStyle& other, OptionSet<Style
 #if ENABLE(TEXT_AUTOSIZING)
             || m_inheritedData->specifiedLineHeight != other.m_inheritedData->specifiedLineHeight
 #endif
-            || m_inheritedData->fontCascade != other.m_inheritedData->fontCascade
-            || m_inheritedData->horizontalBorderSpacing != other.m_inheritedData->horizontalBorderSpacing
-            || m_inheritedData->verticalBorderSpacing != other.m_inheritedData->verticalBorderSpacing)
+            || m_inheritedData->borderHorizontalSpacing != other.m_inheritedData->borderHorizontalSpacing
+            || m_inheritedData->borderVerticalSpacing != other.m_inheritedData->borderVerticalSpacing)
+            return true;
+
+        if (m_inheritedData->fontData != other.m_inheritedData->fontData)
             return true;
     }
 
@@ -956,15 +1072,14 @@ bool RenderStyle::changeRequiresLayout(const RenderStyle& other, OptionSet<Style
         || m_inheritedFlags.rtlOrdering != other.m_inheritedFlags.rtlOrdering
         || m_nonInheritedFlags.position != other.m_nonInheritedFlags.position
         || m_nonInheritedFlags.floating != other.m_nonInheritedFlags.floating
-        || m_nonInheritedFlags.originalDisplay != other.m_nonInheritedFlags.originalDisplay
-        || m_nonInheritedFlags.verticalAlign != other.m_nonInheritedFlags.verticalAlign)
+        || m_nonInheritedFlags.originalDisplay != other.m_nonInheritedFlags.originalDisplay)
         return true;
 
     if (static_cast<DisplayType>(m_nonInheritedFlags.effectiveDisplay) >= DisplayType::Table) {
         if (m_inheritedFlags.borderCollapse != other.m_inheritedFlags.borderCollapse
             || m_inheritedFlags.emptyCells != other.m_inheritedFlags.emptyCells
             || m_inheritedFlags.captionSide != other.m_inheritedFlags.captionSide
-            || m_nonInheritedFlags.tableLayout != other.m_nonInheritedFlags.tableLayout)
+            || tableLayout() != other.tableLayout())
             return true;
 
         // In the collapsing border model, 'hidden' suppresses other borders, while 'none'
@@ -982,21 +1097,20 @@ bool RenderStyle::changeRequiresLayout(const RenderStyle& other, OptionSet<Style
     }
 
     if (static_cast<DisplayType>(m_nonInheritedFlags.effectiveDisplay) == DisplayType::ListItem) {
-        if (m_inheritedFlags.listStyleType != other.m_inheritedFlags.listStyleType
-            || m_inheritedFlags.listStylePosition != other.m_inheritedFlags.listStylePosition)
+        if (m_inheritedFlags.listStylePosition != other.m_inheritedFlags.listStylePosition || m_rareInheritedData->listStyleType != other.m_rareInheritedData->listStyleType)
             return true;
     }
 
     if (m_inheritedFlags.textAlign != other.m_inheritedFlags.textAlign
         || m_inheritedFlags.textTransform != other.m_inheritedFlags.textTransform
-        || m_inheritedFlags.direction != other.m_inheritedFlags.direction
-        || m_inheritedFlags.whiteSpace != other.m_inheritedFlags.whiteSpace
+        || m_inheritedFlags.whiteSpaceCollapse != other.m_inheritedFlags.whiteSpaceCollapse
+        || m_inheritedFlags.textWrapMode != other.m_inheritedFlags.textWrapMode
+        || m_inheritedFlags.textWrapStyle != other.m_inheritedFlags.textWrapStyle
         || m_nonInheritedFlags.clear != other.m_nonInheritedFlags.clear
         || m_nonInheritedFlags.unicodeBidi != other.m_nonInheritedFlags.unicodeBidi)
         return true;
 
-    // Check block flow direction.
-    if (m_inheritedFlags.writingMode != other.m_inheritedFlags.writingMode)
+    if (writingMode() != other.writingMode())
         return true;
 
     // Overflow returns a layout hint.
@@ -1004,7 +1118,7 @@ bool RenderStyle::changeRequiresLayout(const RenderStyle& other, OptionSet<Style
         || m_nonInheritedFlags.overflowY != other.m_nonInheritedFlags.overflowY)
         return true;
 
-    if ((visibility() == Visibility::Collapse) != (other.visibility() == Visibility::Collapse))
+    if ((usedVisibility() == Visibility::Collapse) != (other.usedVisibility() == Visibility::Collapse))
         return true;
 
     bool hasFirstLineStyle = hasPseudoStyle(PseudoId::FirstLine);
@@ -1012,10 +1126,10 @@ bool RenderStyle::changeRequiresLayout(const RenderStyle& other, OptionSet<Style
         return true;
 
     if (hasFirstLineStyle) {
-        auto* firstLineStyle = getCachedPseudoStyle(PseudoId::FirstLine);
+        auto* firstLineStyle = getCachedPseudoStyle({ PseudoId::FirstLine });
         if (!firstLineStyle)
             return true;
-        auto* otherFirstLineStyle = other.getCachedPseudoStyle(PseudoId::FirstLine);
+        auto* otherFirstLineStyle = other.getCachedPseudoStyle({ PseudoId::FirstLine });
         if (!otherFirstLineStyle)
             return true;
         // FIXME: Not all first line style changes actually need layout.
@@ -1026,27 +1140,17 @@ bool RenderStyle::changeRequiresLayout(const RenderStyle& other, OptionSet<Style
     return false;
 }
 
-bool RenderStyle::changeRequiresPositionedLayoutOnly(const RenderStyle& other, OptionSet<StyleDifferenceContextSensitiveProperty>&) const
+bool RenderStyle::changeRequiresOutOfFlowMovementLayoutOnly(const RenderStyle& other, OptionSet<StyleDifferenceContextSensitiveProperty>&) const
 {
-    if (position() == PositionType::Static)
+    if (position() != PositionType::Absolute)
         return false;
 
-    if (m_surroundData->offset != other.m_surroundData->offset) {
-        // Optimize for the case where a positioned layer is moving but not changing size.
-        if (position() == PositionType::Absolute && positionChangeIsMovementOnly(m_surroundData->offset, other.m_surroundData->offset, m_boxData->width()))
-            return true;
-    }
-
-    return false;
+    // Optimize for the case where a out-of-flow box is moving but not changing size.
+    return (m_nonInheritedData->surroundData->inset != other.m_nonInheritedData->surroundData->inset) && positionChangeIsMovementOnly(m_nonInheritedData->surroundData->inset, other.m_nonInheritedData->surroundData->inset, m_nonInheritedData->boxData->width());
 }
 
-static bool rareNonInheritedDataChangeRequiresLayerRepaint(const StyleRareNonInheritedData& first, const StyleRareNonInheritedData& second, OptionSet<StyleDifferenceContextSensitiveProperty>& changedContextSensitiveProperties)
+static bool miscDataChangeRequiresLayerRepaint(const StyleMiscNonInheritedData& first, const StyleMiscNonInheritedData& second, OptionSet<StyleDifferenceContextSensitiveProperty>& changedContextSensitiveProperties)
 {
-#if ENABLE(CSS_COMPOSITING)
-    if (first.effectiveBlendMode != second.effectiveBlendMode)
-        return true;
-#endif
-
     if (first.opacity != second.opacity) {
         changedContextSensitiveProperties.add(StyleDifferenceContextSensitiveProperty::Opacity);
         // Don't return true; keep looking for another change.
@@ -1057,15 +1161,25 @@ static bool rareNonInheritedDataChangeRequiresLayerRepaint(const StyleRareNonInh
         // Don't return true; keep looking for another change.
     }
 
-#if ENABLE(FILTERS_LEVEL_2)
+    // FIXME: In SVG this needs to trigger a layout.
+    if (first.mask != second.mask)
+        return true;
+
+    return false;
+}
+
+static bool rareDataChangeRequiresLayerRepaint(const StyleRareNonInheritedData& first, const StyleRareNonInheritedData& second, OptionSet<StyleDifferenceContextSensitiveProperty>& changedContextSensitiveProperties)
+{
+    if (first.effectiveBlendMode != second.effectiveBlendMode)
+        return true;
+
     if (first.backdropFilter != second.backdropFilter) {
         changedContextSensitiveProperties.add(StyleDifferenceContextSensitiveProperty::Filter);
         // Don't return true; keep looking for another change.
     }
-#endif
 
     // FIXME: In SVG this needs to trigger a layout.
-    if (first.mask != second.mask || first.maskBoxImage != second.maskBoxImage)
+    if (first.maskBorder != second.maskBorder)
         return true;
 
     return false;
@@ -1074,46 +1188,73 @@ static bool rareNonInheritedDataChangeRequiresLayerRepaint(const StyleRareNonInh
 bool RenderStyle::changeRequiresLayerRepaint(const RenderStyle& other, OptionSet<StyleDifferenceContextSensitiveProperty>& changedContextSensitiveProperties) const
 {
     // Style::Resolver has ensured that zIndex is non-auto only if it's applicable.
-    if (m_boxData.ptr() != other.m_boxData.ptr()) {
-        if (m_boxData->usedZIndex() != other.m_boxData->usedZIndex() || m_boxData->hasAutoUsedZIndex() != other.m_boxData->hasAutoUsedZIndex())
+
+    if (m_nonInheritedData.ptr() != other.m_nonInheritedData.ptr()) {
+        if (m_nonInheritedData->boxData.ptr() != other.m_nonInheritedData->boxData.ptr()) {
+            if (m_nonInheritedData->boxData->usedZIndex() != other.m_nonInheritedData->boxData->usedZIndex() || m_nonInheritedData->boxData->hasAutoUsedZIndex() != other.m_nonInheritedData->boxData->hasAutoUsedZIndex())
             return true;
     }
 
     if (position() != PositionType::Static) {
-        if (m_visualData.ptr() != other.m_visualData.ptr()) {
-            if (m_visualData->clip != other.m_visualData->clip || m_visualData->hasClip != other.m_visualData->hasClip) {
+            if (m_nonInheritedData->rareData.ptr() != other.m_nonInheritedData->rareData.ptr()) {
+                if (m_nonInheritedData->rareData->clip != other.m_nonInheritedData->rareData->clip) {
                 changedContextSensitiveProperties.add(StyleDifferenceContextSensitiveProperty::ClipRect);
                 return true;
             }
         }
     }
 
-    if (m_rareNonInheritedData.ptr() != other.m_rareNonInheritedData.ptr()
-        && rareNonInheritedDataChangeRequiresLayerRepaint(*m_rareNonInheritedData, *other.m_rareNonInheritedData, changedContextSensitiveProperties))
+        if (m_nonInheritedData->miscData.ptr() != other.m_nonInheritedData->miscData.ptr()
+            && miscDataChangeRequiresLayerRepaint(*m_nonInheritedData->miscData, *other.m_nonInheritedData->miscData, changedContextSensitiveProperties))
         return true;
+
+        if (m_nonInheritedData->rareData.ptr() != other.m_nonInheritedData->rareData.ptr()
+            && rareDataChangeRequiresLayerRepaint(*m_nonInheritedData->rareData, *other.m_nonInheritedData->rareData, changedContextSensitiveProperties))
+            return true;
+    }
+
+    if (m_rareInheritedData.ptr() != other.m_rareInheritedData.ptr()
+        && m_rareInheritedData->dynamicRangeLimit != other.m_rareInheritedData->dynamicRangeLimit) {
+        return true;
+    }
+
+#if HAVE(CORE_MATERIAL)
+    if (m_rareInheritedData.ptr() != other.m_rareInheritedData.ptr()
+        && m_rareInheritedData->usedAppleVisualEffectForSubtree != other.m_rareInheritedData->usedAppleVisualEffectForSubtree) {
+        changedContextSensitiveProperties.add(StyleDifferenceContextSensitiveProperty::Filter);
+    }
+#endif
+
+    bool currentColorDiffers = m_inheritedData->color != other.m_inheritedData->color;
+    if (currentColorDiffers) {
+        if (filter().requiresRepaintForCurrentColorChange() || backdropFilter().requiresRepaintForCurrentColorChange())
+            return true;
+    }
 
     return false;
 }
 
 static bool requiresPainting(const RenderStyle& style)
 {
-    if (style.visibility() == Visibility::Hidden)
+    if (style.usedVisibility() == Visibility::Hidden)
         return false;
-    if (!style.opacity())
+    if (style.opacity().isTransparent())
         return false;
     return true;
 }
 
-static bool rareNonInheritedDataChangeRequiresRepaint(const StyleRareNonInheritedData& first, const StyleRareNonInheritedData& second, OptionSet<StyleDifferenceContextSensitiveProperty>& changedContextSensitiveProperties)
+static bool miscDataChangeRequiresRepaint(const StyleMiscNonInheritedData& first, const StyleMiscNonInheritedData& second, OptionSet<StyleDifferenceContextSensitiveProperty>&)
 {
     if (first.userDrag != second.userDrag
         || first.objectFit != second.objectFit
         || first.objectPosition != second.objectPosition)
         return true;
 
-    if (first.isNotFinal != second.isNotFinal)
-        return true;
+    return false;
+}
 
+static bool rareDataChangeRequiresRepaint(const StyleRareNonInheritedData& first, const StyleRareNonInheritedData& second, OptionSet<StyleDifferenceContextSensitiveProperty>& changedContextSensitiveProperties)
+{
     if (first.shapeOutside != second.shapeOutside)
         return true;
 
@@ -1123,26 +1264,31 @@ static bool rareNonInheritedDataChangeRequiresRepaint(const StyleRareNonInherite
         // Don't return true; keep looking for another change.
     }
 
+    if (first.textDecorationStyle != second.textDecorationStyle || first.textDecorationColor != second.textDecorationColor || first.textDecorationThickness != second.textDecorationThickness)
+        return true;
+
     return false;
 }
 
 static bool rareInheritedDataChangeRequiresRepaint(const StyleRareInheritedData& first, const StyleRareInheritedData& second)
 {
-    return first.userModify != second.userModify
+    return first.effectiveInert != second.effectiveInert
+        || first.userModify != second.userModify
         || first.userSelect != second.userSelect
         || first.appleColorFilter != second.appleColorFilter
         || first.imageRendering != second.imageRendering
         || first.accentColor != second.accentColor
+        || first.insideDefaultButton != second.insideDefaultButton
+        || first.insideDisabledSubmitButton != second.insideDisabledSubmitButton
 #if ENABLE(DARK_MODE_CSS)
         || first.colorScheme != second.colorScheme
 #endif
     ;
 }
 
-#if ENABLE(CSS_PAINTING_API)
 void RenderStyle::addCustomPaintWatchProperty(const AtomString& name)
 {
-    auto& data = m_rareNonInheritedData.access();
+    auto& data = m_nonInheritedData.access().rareData.access();
     data.customPaintWatchedProperties.add(name);
 }
 
@@ -1151,97 +1297,106 @@ inline static bool changedCustomPaintWatchedProperty(const RenderStyle& a, const
     auto& propertiesA = aData.customPaintWatchedProperties;
     auto& propertiesB = bData.customPaintWatchedProperties;
 
-    if (UNLIKELY(!propertiesA.isEmpty() || !propertiesB.isEmpty())) {
-        // FIXME: We should not need to use ComputedStyleExtractor here.
-        ComputedStyleExtractor extractor((Element*) nullptr);
+    if (!propertiesA.isEmpty() || !propertiesB.isEmpty()) [[unlikely]] {
+        // FIXME: We should not need to use Style::Extractor here.
+        Style::Extractor extractor((Element*) nullptr);
+        auto& pool = CSSValuePool::singleton();
 
         for (auto& watchPropertiesMap : { propertiesA, propertiesB }) {
             for (auto& name : watchPropertiesMap) {
-                RefPtr<CSSValue> valueA;
-                RefPtr<CSSValue> valueB;
                 if (isCustomPropertyName(name)) {
-                    if (a.getCustomProperty(name))
-                        valueA = CSSCustomPropertyValue::create(*a.getCustomProperty(name));
-                    if (b.getCustomProperty(name))
-                        valueB = CSSCustomPropertyValue::create(*b.getCustomProperty(name));
-                } else {
-                    CSSPropertyID propertyID = cssPropertyID(name);
-                    if (!propertyID)
-                        continue;
-                    valueA = extractor.valueForPropertyInStyle(a, propertyID);
-                    valueB = extractor.valueForPropertyInStyle(b, propertyID);
-                }
+                    auto valueA = a.customPropertyValue(name);
+                    auto valueB = b.customPropertyValue(name);
 
-                if ((valueA && !valueB) || (!valueA && valueB))
+                    if (valueA != valueB && (!valueA || !valueB || *valueA != *valueB))
                     return true;
+                } else if (auto propertyID = cssPropertyID(name)) {
+                    auto valueA = extractor.propertyValueInStyle(a, propertyID, pool);
+                    auto valueB = extractor.propertyValueInStyle(b, propertyID, pool);
 
-                if (!valueA)
-                    continue;
-
-                if (!(*valueA == *valueB))
+                    if (valueA != valueB && (!valueA || !valueB || *valueA != *valueB))
                     return true;
             }
         }
     }
+    }
 
     return false;
 }
-#endif
 
 bool RenderStyle::changeRequiresRepaint(const RenderStyle& other, OptionSet<StyleDifferenceContextSensitiveProperty>& changedContextSensitiveProperties) const
 {
+    bool currentColorDiffers = m_inheritedData->color != other.m_inheritedData->color;
+
+    if (currentColorDiffers || m_svgStyle.ptr() != other.m_svgStyle.ptr()) {
+    if (m_svgStyle->changeRequiresRepaint(other.m_svgStyle, currentColorDiffers))
+        return true;
+    }
+
     if (!requiresPainting(*this) && !requiresPainting(other))
         return false;
 
     if (m_inheritedFlags.visibility != other.m_inheritedFlags.visibility
         || m_inheritedFlags.printColorAdjust != other.m_inheritedFlags.printColorAdjust
-        || m_inheritedFlags.insideLink != other.m_inheritedFlags.insideLink
-        || m_inheritedFlags.insideDefaultButton != other.m_inheritedFlags.insideDefaultButton)
+        || m_inheritedFlags.insideLink != other.m_inheritedFlags.insideLink)
         return true;
 
 
-    bool currentColorDiffers = m_inheritedData->color != other.m_inheritedData->color;
-    if (m_backgroundData.ptr() != other.m_backgroundData.ptr()) {
-        if (!m_backgroundData->isEquivalentForPainting(*other.m_backgroundData, currentColorDiffers))
+    if (currentColorDiffers || m_nonInheritedData.ptr() != other.m_nonInheritedData.ptr()) {
+        if (currentColorDiffers || m_nonInheritedData->backgroundData.ptr() != other.m_nonInheritedData->backgroundData.ptr()) {
+            if (!m_nonInheritedData->backgroundData->isEquivalentForPainting(*other.m_nonInheritedData->backgroundData, currentColorDiffers))
             return true;
     }
 
-    if (m_surroundData.ptr() != other.m_surroundData.ptr()) {
-        if (!m_surroundData->border.isEquivalentForPainting(other.m_surroundData->border, currentColorDiffers))
+        if (currentColorDiffers || m_nonInheritedData->surroundData.ptr() != other.m_nonInheritedData->surroundData.ptr()) {
+            if (!m_nonInheritedData->surroundData->border.isEquivalentForPainting(other.m_nonInheritedData->surroundData->border, currentColorDiffers))
             return true;
     }
+    }
 
-    if (m_rareNonInheritedData.ptr() != other.m_rareNonInheritedData.ptr()
-        && rareNonInheritedDataChangeRequiresRepaint(*m_rareNonInheritedData, *other.m_rareNonInheritedData, changedContextSensitiveProperties))
+    if (m_nonInheritedData.ptr() != other.m_nonInheritedData.ptr()) {
+        if (m_nonInheritedData->miscData.ptr() != other.m_nonInheritedData->miscData.ptr()
+            && miscDataChangeRequiresRepaint(*m_nonInheritedData->miscData, *other.m_nonInheritedData->miscData, changedContextSensitiveProperties))
+            return true;
+
+        if (m_nonInheritedData->rareData.ptr() != other.m_nonInheritedData->rareData.ptr()
+            && rareDataChangeRequiresRepaint(*m_nonInheritedData->rareData, *other.m_nonInheritedData->rareData, changedContextSensitiveProperties))
         return true;
+    }
 
     if (m_rareInheritedData.ptr() != other.m_rareInheritedData.ptr()
         && rareInheritedDataChangeRequiresRepaint(*m_rareInheritedData, *other.m_rareInheritedData))
         return true;
 
-#if ENABLE(CSS_PAINTING_API)
-    if (changedCustomPaintWatchedProperty(*this, *m_rareNonInheritedData, other, *other.m_rareNonInheritedData))
+    if (changedCustomPaintWatchedProperty(*this, *m_nonInheritedData->rareData, other, *other.m_nonInheritedData->rareData))
         return true;
-#endif
 
     return false;
 }
 
 bool RenderStyle::changeRequiresRepaintIfText(const RenderStyle& other, OptionSet<StyleDifferenceContextSensitiveProperty>&) const
 {
-    if (m_inheritedData->color != other.m_inheritedData->color
-        || m_inheritedFlags.textDecorationLines != other.m_inheritedFlags.textDecorationLines
-        || m_visualData->textDecorationLine != other.m_visualData->textDecorationLine
-        || m_rareNonInheritedData->textDecorationStyle != other.m_rareNonInheritedData->textDecorationStyle
-        || m_rareNonInheritedData->textDecorationColor != other.m_rareNonInheritedData->textDecorationColor
-        || m_rareInheritedData->textDecorationSkipInk != other.m_rareInheritedData->textDecorationSkipInk
+    // FIXME: Does this code need to consider currentColorDiffers? webkit.org/b/266833
+    if (m_inheritedData->color != other.m_inheritedData->color)
+        return true;
+
+    // Note that we may reach this function with mutated text-decoration values (e.g. thickness), when visual overflow recompute is not required.
+    // see RenderStyle::changeAffectsVisualOverflow
+    if (m_inheritedFlags.textDecorationLineInEffect != other.m_inheritedFlags.textDecorationLineInEffect
+        || m_nonInheritedFlags.textDecorationLine != other.m_nonInheritedFlags.textDecorationLine)
+        return true;
+
+    if (m_rareInheritedData.ptr() != other.m_rareInheritedData.ptr()) {
+        if (m_rareInheritedData->textDecorationSkipInk != other.m_rareInheritedData->textDecorationSkipInk
         || m_rareInheritedData->textFillColor != other.m_rareInheritedData->textFillColor
         || m_rareInheritedData->textStrokeColor != other.m_rareInheritedData->textStrokeColor
         || m_rareInheritedData->textEmphasisColor != other.m_rareInheritedData->textEmphasisColor
-        || m_rareInheritedData->textEmphasisFill != other.m_rareInheritedData->textEmphasisFill
+            || m_rareInheritedData->textEmphasisStyle != other.m_rareInheritedData->textEmphasisStyle
         || m_rareInheritedData->strokeColor != other.m_rareInheritedData->strokeColor
-        || m_rareInheritedData->caretColor != other.m_rareInheritedData->caretColor)
+            || m_rareInheritedData->caretColor != other.m_rareInheritedData->caretColor
+            || m_rareInheritedData->textUnderlineOffset != other.m_rareInheritedData->textUnderlineOffset)
         return true;
+    }
 
     return false;
 }
@@ -1251,43 +1406,81 @@ bool RenderStyle::changeRequiresRecompositeLayer(const RenderStyle& other, Optio
     if (m_inheritedFlags.pointerEvents != other.m_inheritedFlags.pointerEvents)
         return true;
 
-    if (m_rareNonInheritedData.ptr() != other.m_rareNonInheritedData.ptr()) {
+    if (m_nonInheritedData.ptr() != other.m_nonInheritedData.ptr() && m_nonInheritedData->rareData.ptr() != other.m_nonInheritedData->rareData.ptr()) {
         if (usedTransformStyle3D() != other.usedTransformStyle3D()
-            || m_rareNonInheritedData->backfaceVisibility != other.m_rareNonInheritedData->backfaceVisibility
-            || m_rareNonInheritedData->perspective != other.m_rareNonInheritedData->perspective
-            || m_rareNonInheritedData->perspectiveOriginX != other.m_rareNonInheritedData->perspectiveOriginX
-            || m_rareNonInheritedData->perspectiveOriginY != other.m_rareNonInheritedData->perspectiveOriginY
-            || m_rareNonInheritedData->overscrollBehaviorX != other.m_rareNonInheritedData->overscrollBehaviorX
-            || m_rareNonInheritedData->overscrollBehaviorY != other.m_rareNonInheritedData->overscrollBehaviorY)
+            || m_nonInheritedData->rareData->backfaceVisibility != other.m_nonInheritedData->rareData->backfaceVisibility
+            || m_nonInheritedData->rareData->perspective != other.m_nonInheritedData->rareData->perspective
+            || m_nonInheritedData->rareData->perspectiveOrigin != other.m_nonInheritedData->rareData->perspectiveOrigin
+            || m_nonInheritedData->rareData->overscrollBehaviorX != other.m_nonInheritedData->rareData->overscrollBehaviorX
+            || m_nonInheritedData->rareData->overscrollBehaviorY != other.m_nonInheritedData->rareData->overscrollBehaviorY)
             return true;
     }
 
+    if (m_rareInheritedData.ptr() != other.m_rareInheritedData.ptr() && m_rareInheritedData->effectiveInert != other.m_rareInheritedData->effectiveInert)
+        return true;
+
     return false;
+}
+
+bool RenderStyle::scrollAnchoringSuppressionStyleDidChange(const RenderStyle* other) const
+{
+    // https://drafts.csswg.org/css-scroll-anchoring/#suppression-triggers
+    // Determine if there are any style changes that should result in an scroll anchoring suppression
+    if (!other)
+        return false;
+
+    if (m_nonInheritedData->boxData.ptr() != other->m_nonInheritedData->boxData.ptr()) {
+        if (m_nonInheritedData->boxData->width() != other->m_nonInheritedData->boxData->width()
+            || m_nonInheritedData->boxData->minWidth() != other->m_nonInheritedData->boxData->minWidth()
+            || m_nonInheritedData->boxData->maxWidth() != other->m_nonInheritedData->boxData->maxWidth()
+            || m_nonInheritedData->boxData->height() != other->m_nonInheritedData->boxData->height()
+            || m_nonInheritedData->boxData->minHeight() != other->m_nonInheritedData->boxData->minHeight()
+            || m_nonInheritedData->boxData->maxHeight() != other->m_nonInheritedData->boxData->maxHeight())
+            return true;
+    }
+
+    if (overflowAnchor() != other->overflowAnchor() && overflowAnchor() == OverflowAnchor::None)
+        return true;
+
+    if (position() != other->position())
+        return true;
+
+    if (m_nonInheritedData->surroundData.ptr() && other->m_nonInheritedData->surroundData.ptr() && m_nonInheritedData->surroundData != other->m_nonInheritedData->surroundData) {
+        if (m_nonInheritedData->surroundData->margin != other->m_nonInheritedData->surroundData->margin)
+            return true;
+
+        if (m_nonInheritedData->surroundData->padding != other->m_nonInheritedData->surroundData->padding)
+            return true;
+    }
+
+    if (position() != PositionType::Static) {
+        if (m_nonInheritedData->surroundData->inset != other->m_nonInheritedData->surroundData->inset)
+            return true;
+    }
+
+    if (hasTransformRelatedProperty() != other->hasTransformRelatedProperty() || transform() != other->transform())
+        return true;
+
+    return false;
+}
+
+bool RenderStyle::outOfFlowPositionStyleDidChange(const RenderStyle* other) const
+{
+    // https://drafts.csswg.org/css-scroll-anchoring/#suppression-triggers
+    // Determine if there is a style change that causes an element to become or stop
+    // being absolutely or fixed positioned
+    return other && hasOutOfFlowPosition() != other->hasOutOfFlowPosition();
 }
 
 StyleDifference RenderStyle::diff(const RenderStyle& other, OptionSet<StyleDifferenceContextSensitiveProperty>& changedContextSensitiveProperties) const
 {
     changedContextSensitiveProperties = OptionSet<StyleDifferenceContextSensitiveProperty>();
 
-    StyleDifference svgChange = StyleDifference::Equal;
-    if (m_svgStyle != other.m_svgStyle) {
-        svgChange = m_svgStyle->diff(other.m_svgStyle.get());
-        if (svgChange == StyleDifference::Layout)
-            return svgChange;
-    }
-
     if (changeRequiresLayout(other, changedContextSensitiveProperties))
         return StyleDifference::Layout;
 
-    // SVGRenderStyle::diff() might have returned StyleDifference::Repaint, eg. if fill changes.
-    // If eg. the font-size changed at the same time, we're not allowed to return StyleDifference::Repaint,
-    // but have to return StyleDifference::Layout, that's why  this if branch comes after all branches
-    // that are relevant for SVG and might return StyleDifference::Layout.
-    if (svgChange != StyleDifference::Equal)
-        return svgChange;
-
-    if (changeRequiresPositionedLayoutOnly(other, changedContextSensitiveProperties))
-        return StyleDifference::LayoutPositionedMovementOnly;
+    if (changeRequiresOutOfFlowMovementLayoutOnly(other, changedContextSensitiveProperties))
+        return StyleDifference::LayoutOutOfFlowMovementOnly;
 
     if (changeRequiresLayerRepaint(other, changedContextSensitiveProperties))
         return StyleDifference::RepaintLayer;
@@ -1325,164 +1518,756 @@ bool RenderStyle::diffRequiresLayerRepaint(const RenderStyle& style, bool isComp
     return false;
 }
 
-void RenderStyle::setClip(Length&& top, Length&& right, Length&& bottom, Length&& left)
+void RenderStyle::conservativelyCollectChangedAnimatableProperties(const RenderStyle& other, CSSPropertiesBitSet& changingProperties) const
 {
-    auto& data = m_visualData.access();
-    data.clip.top() = WTFMove(top);
-    data.clip.right() = WTFMove(right);
-    data.clip.bottom() = WTFMove(bottom);
-    data.clip.left() = WTFMove(left);
+    // FIXME: Consider auto-generating this function from CSSProperties.json.
+
+    // This function conservatively answers what CSS properties we should visit for CSS transitions.
+    // We do not need to precisely check equivalence before saying "this property needs to be visited".
+    // Right now, we are designing this based on Speedometer3.0 data.
+
+    auto conservativelyCollectChangedAnimatablePropertiesViaInheritedFlags = [&](auto& first, auto& second) {
+        if (first.emptyCells != second.emptyCells)
+            changingProperties.m_properties.set(CSSPropertyEmptyCells);
+        if (first.captionSide != second.captionSide)
+            changingProperties.m_properties.set(CSSPropertyCaptionSide);
+        if (first.listStylePosition != second.listStylePosition)
+            changingProperties.m_properties.set(CSSPropertyListStylePosition);
+        if (first.visibility != second.visibility)
+            changingProperties.m_properties.set(CSSPropertyVisibility);
+        if (first.textAlign != second.textAlign)
+            changingProperties.m_properties.set(CSSPropertyTextAlign);
+        if (first.textTransform != second.textTransform)
+            changingProperties.m_properties.set(CSSPropertyTextTransform);
+        if (first.textDecorationLineInEffect != second.textDecorationLineInEffect)
+            changingProperties.m_properties.set(CSSPropertyTextDecorationLine);
+        if (first.cursorType != second.cursorType)
+            changingProperties.m_properties.set(CSSPropertyCursor);
+        if (first.whiteSpaceCollapse != second.whiteSpaceCollapse)
+            changingProperties.m_properties.set(CSSPropertyWhiteSpaceCollapse);
+        if (first.textWrapMode != second.textWrapMode)
+            changingProperties.m_properties.set(CSSPropertyTextWrapMode);
+        if (first.textWrapStyle != second.textWrapStyle)
+            changingProperties.m_properties.set(CSSPropertyTextWrapStyle);
+        if (first.borderCollapse != second.borderCollapse)
+            changingProperties.m_properties.set(CSSPropertyBorderCollapse);
+        if (first.printColorAdjust != second.printColorAdjust)
+            changingProperties.m_properties.set(CSSPropertyPrintColorAdjust);
+        if (first.pointerEvents != second.pointerEvents)
+            changingProperties.m_properties.set(CSSPropertyPointerEvents);
+
+        // Writing mode changes conversion of logical -> physical properties.
+        // Thus we need to list up all physical properties.
+        if (first.writingMode != second.writingMode) {
+            changingProperties.m_properties.merge(CSSProperty::physicalProperties);
+            if (WritingMode(first.writingMode).isVerticalTypographic() != WritingMode(second.writingMode).isVerticalTypographic())
+                changingProperties.m_properties.set(CSSPropertyTextEmphasisStyle);
+        }
+
+        // insideLink changes visited / non-visited colors.
+        // Thus we need to list up all color properties.
+        if (first.insideLink != second.insideLink)
+            changingProperties.m_properties.merge(CSSProperty::colorProperties);
+
+        // Non animated styles are followings.
+        // cursorVisibility
+        // boxDirection
+        // rtlOrdering
+        // autosizeStatus
+        // hasExplicitlySetColor
+    };
+
+    auto conservativelyCollectChangedAnimatablePropertiesViaNonInheritedFlags = [&](auto& first, auto& second) {
+        if (first.overflowX != second.overflowX)
+            changingProperties.m_properties.set(CSSPropertyOverflowX);
+        if (first.overflowY != second.overflowY)
+            changingProperties.m_properties.set(CSSPropertyOverflowY);
+        if (first.clear != second.clear)
+            changingProperties.m_properties.set(CSSPropertyClear);
+        if (first.position != second.position)
+            changingProperties.m_properties.set(CSSPropertyPosition);
+        if (first.effectiveDisplay != second.effectiveDisplay)
+            changingProperties.m_properties.set(CSSPropertyDisplay);
+        if (first.floating != second.floating)
+            changingProperties.m_properties.set(CSSPropertyFloat);
+        if (first.textDecorationLine != second.textDecorationLine)
+            changingProperties.m_properties.set(CSSPropertyTextDecorationLine);
+
+        // Non animated styles are followings.
+        // originalDisplay
+        // unicodeBidi
+        // usesViewportUnits
+        // usesContainerUnits
+        // useTreeCountingFunctions
+        // hasExplicitlyInheritedProperties
+        // disallowsFastPathInheritance
+        // hasContentNone
+        // emptyState
+        // firstChildState
+        // lastChildState
+        // isLink
+        // pseudoElementType
+        // pseudoBits
+    };
+
+    auto conservativelyCollectChangedAnimatablePropertiesViaTransformData = [&](auto& first, auto& second) {
+        if (first.origin.x != second.origin.x)
+            changingProperties.m_properties.set(CSSPropertyTransformOriginX);
+        if (first.origin.y != second.origin.y)
+            changingProperties.m_properties.set(CSSPropertyTransformOriginY);
+        if (first.origin.z != second.origin.z)
+            changingProperties.m_properties.set(CSSPropertyTransformOriginZ);
+        if (first.transformBox != second.transformBox)
+            changingProperties.m_properties.set(CSSPropertyTransformBox);
+        if (first.operations != second.operations)
+            changingProperties.m_properties.set(CSSPropertyTransform);
+    };
+
+    auto conservativelyCollectChangedAnimatablePropertiesViaNonInheritedBoxData = [&](auto& first, auto& second) {
+        if (first.width() != second.width())
+            changingProperties.m_properties.set(CSSPropertyWidth);
+        if (first.height() != second.height())
+            changingProperties.m_properties.set(CSSPropertyHeight);
+        if (first.minWidth() != second.minWidth())
+            changingProperties.m_properties.set(CSSPropertyMinWidth);
+        if (first.maxWidth() != second.maxWidth())
+            changingProperties.m_properties.set(CSSPropertyMaxWidth);
+        if (first.minHeight() != second.minHeight())
+            changingProperties.m_properties.set(CSSPropertyMinHeight);
+        if (first.maxHeight() != second.maxHeight())
+            changingProperties.m_properties.set(CSSPropertyMaxHeight);
+        if (first.verticalAlign() != second.verticalAlign())
+            changingProperties.m_properties.set(CSSPropertyVerticalAlign);
+        if (first.specifiedZIndex() != second.specifiedZIndex() || first.hasAutoSpecifiedZIndex() != second.hasAutoSpecifiedZIndex())
+            changingProperties.m_properties.set(CSSPropertyZIndex);
+        if (first.boxSizing() != second.boxSizing())
+            changingProperties.m_properties.set(CSSPropertyBoxSizing);
+        if (first.boxDecorationBreak() != second.boxDecorationBreak())
+            changingProperties.m_properties.set(CSSPropertyWebkitBoxDecorationBreak);
+        // Non animated styles are followings.
+        // usedZIndex
+        // hasAutoUsedZIndex
+    };
+
+    auto conservativelyCollectChangedAnimatablePropertiesViaNonInheritedBackgroundData = [&](auto& first, auto& second) {
+        if (first.background != second.background) {
+            changingProperties.m_properties.set(CSSPropertyBackgroundImage);
+            changingProperties.m_properties.set(CSSPropertyBackgroundPositionX);
+            changingProperties.m_properties.set(CSSPropertyBackgroundPositionY);
+            changingProperties.m_properties.set(CSSPropertyBackgroundSize);
+            changingProperties.m_properties.set(CSSPropertyBackgroundAttachment);
+            changingProperties.m_properties.set(CSSPropertyBackgroundClip);
+            changingProperties.m_properties.set(CSSPropertyBackgroundOrigin);
+            changingProperties.m_properties.set(CSSPropertyBackgroundRepeat);
+            changingProperties.m_properties.set(CSSPropertyBackgroundBlendMode);
+        }
+        if (first.color != second.color)
+            changingProperties.m_properties.set(CSSPropertyBackgroundColor);
+        if (first.outline != second.outline) {
+            changingProperties.m_properties.set(CSSPropertyOutlineColor);
+            changingProperties.m_properties.set(CSSPropertyOutlineStyle);
+            changingProperties.m_properties.set(CSSPropertyOutlineWidth);
+            changingProperties.m_properties.set(CSSPropertyOutlineOffset);
+        }
+    };
+
+    auto conservativelyCollectChangedAnimatablePropertiesViaNonInheritedSurroundData = [&](auto& first, auto& second) {
+        if (first.inset.top() != second.inset.top())
+            changingProperties.m_properties.set(CSSPropertyTop);
+        if (first.inset.left() != second.inset.left())
+            changingProperties.m_properties.set(CSSPropertyLeft);
+        if (first.inset.bottom() != second.inset.bottom())
+            changingProperties.m_properties.set(CSSPropertyBottom);
+        if (first.inset.right() != second.inset.right())
+            changingProperties.m_properties.set(CSSPropertyRight);
+
+        if (first.margin.top() != second.margin.top())
+            changingProperties.m_properties.set(CSSPropertyMarginTop);
+        if (first.margin.left() != second.margin.left())
+            changingProperties.m_properties.set(CSSPropertyMarginLeft);
+        if (first.margin.bottom() != second.margin.bottom())
+            changingProperties.m_properties.set(CSSPropertyMarginBottom);
+        if (first.margin.right() != second.margin.right())
+            changingProperties.m_properties.set(CSSPropertyMarginRight);
+
+        if (first.padding.top() != second.padding.top())
+            changingProperties.m_properties.set(CSSPropertyPaddingTop);
+        if (first.padding.left() != second.padding.left())
+            changingProperties.m_properties.set(CSSPropertyPaddingLeft);
+        if (first.padding.bottom() != second.padding.bottom())
+            changingProperties.m_properties.set(CSSPropertyPaddingBottom);
+        if (first.padding.right() != second.padding.right())
+            changingProperties.m_properties.set(CSSPropertyPaddingRight);
+
+        if (first.border != second.border) {
+            if (first.border.top() != second.border.top()) {
+                changingProperties.m_properties.set(CSSPropertyBorderTopWidth);
+                changingProperties.m_properties.set(CSSPropertyBorderTopColor);
+                changingProperties.m_properties.set(CSSPropertyBorderTopStyle);
+            }
+            if (first.border.left() != second.border.left()) {
+                changingProperties.m_properties.set(CSSPropertyBorderLeftWidth);
+                changingProperties.m_properties.set(CSSPropertyBorderLeftColor);
+                changingProperties.m_properties.set(CSSPropertyBorderLeftStyle);
+            }
+            if (first.border.bottom() != second.border.bottom()) {
+                changingProperties.m_properties.set(CSSPropertyBorderBottomWidth);
+                changingProperties.m_properties.set(CSSPropertyBorderBottomColor);
+                changingProperties.m_properties.set(CSSPropertyBorderBottomStyle);
+            }
+            if (first.border.right() != second.border.right()) {
+                changingProperties.m_properties.set(CSSPropertyBorderRightWidth);
+                changingProperties.m_properties.set(CSSPropertyBorderRightColor);
+                changingProperties.m_properties.set(CSSPropertyBorderRightStyle);
+            }
+            if (first.border.image() != second.border.image()) {
+                changingProperties.m_properties.set(CSSPropertyBorderImageSlice);
+                changingProperties.m_properties.set(CSSPropertyBorderImageWidth);
+                changingProperties.m_properties.set(CSSPropertyBorderImageRepeat);
+                changingProperties.m_properties.set(CSSPropertyBorderImageSource);
+                changingProperties.m_properties.set(CSSPropertyBorderImageOutset);
+            }
+            if (first.border.topLeftRadius() != second.border.topLeftRadius())
+                changingProperties.m_properties.set(CSSPropertyBorderTopLeftRadius);
+            if (first.border.topRightRadius() != second.border.topRightRadius())
+                changingProperties.m_properties.set(CSSPropertyBorderTopRightRadius);
+            if (first.border.bottomLeftRadius() != second.border.bottomLeftRadius())
+                changingProperties.m_properties.set(CSSPropertyBorderBottomLeftRadius);
+            if (first.border.bottomRightRadius() != second.border.bottomRightRadius())
+                changingProperties.m_properties.set(CSSPropertyBorderBottomRightRadius);
+
+            if (first.border.topLeftCornerShape() != second.border.topLeftCornerShape())
+                changingProperties.m_properties.set(CSSPropertyCornerTopLeftShape);
+            if (first.border.topRightCornerShape() != second.border.topRightCornerShape())
+                changingProperties.m_properties.set(CSSPropertyCornerTopRightShape);
+            if (first.border.bottomLeftCornerShape() != second.border.bottomLeftCornerShape())
+                changingProperties.m_properties.set(CSSPropertyCornerBottomLeftShape);
+            if (first.border.bottomRightCornerShape() != second.border.bottomRightCornerShape())
+                changingProperties.m_properties.set(CSSPropertyCornerBottomRightShape);
+        }
+
+        // Non animated styles are followings.
+        // hasExplicitlySetBorderBottomLeftRadius
+        // hasExplicitlySetBorderBottomRightRadius
+        // hasExplicitlySetBorderTopLeftRadius
+        // hasExplicitlySetBorderTopRightRadius
+    };
+
+    auto conservativelyCollectChangedAnimatablePropertiesViaNonInheritedMiscData = [&](auto& first, auto& second) {
+        if (first.opacity != second.opacity)
+            changingProperties.m_properties.set(CSSPropertyOpacity);
+
+        if (first.flexibleBox != second.flexibleBox) {
+            changingProperties.m_properties.set(CSSPropertyFlexBasis);
+            changingProperties.m_properties.set(CSSPropertyFlexDirection);
+            changingProperties.m_properties.set(CSSPropertyFlexGrow);
+            changingProperties.m_properties.set(CSSPropertyFlexShrink);
+            changingProperties.m_properties.set(CSSPropertyFlexWrap);
+        }
+
+        if (first.multiCol != second.multiCol) {
+            changingProperties.m_properties.set(CSSPropertyColumnCount);
+            changingProperties.m_properties.set(CSSPropertyColumnFill);
+            changingProperties.m_properties.set(CSSPropertyColumnSpan);
+            changingProperties.m_properties.set(CSSPropertyColumnWidth);
+            changingProperties.m_properties.set(CSSPropertyColumnRuleColor);
+            changingProperties.m_properties.set(CSSPropertyColumnRuleStyle);
+            changingProperties.m_properties.set(CSSPropertyColumnRuleWidth);
+        }
+
+        if (first.filter != second.filter)
+            changingProperties.m_properties.set(CSSPropertyFilter);
+
+        if (first.mask != second.mask) {
+            changingProperties.m_properties.set(CSSPropertyMaskImage);
+            changingProperties.m_properties.set(CSSPropertyMaskClip);
+            changingProperties.m_properties.set(CSSPropertyMaskComposite);
+            changingProperties.m_properties.set(CSSPropertyMaskMode);
+            changingProperties.m_properties.set(CSSPropertyMaskOrigin);
+            changingProperties.m_properties.set(CSSPropertyWebkitMaskPositionX);
+            changingProperties.m_properties.set(CSSPropertyWebkitMaskPositionY);
+            changingProperties.m_properties.set(CSSPropertyMaskSize);
+            changingProperties.m_properties.set(CSSPropertyMaskRepeat);
+        }
+
+        if (first.visitedLinkColor.ptr() != second.visitedLinkColor.ptr()) {
+            if (first.visitedLinkColor->background != second.visitedLinkColor->background)
+                changingProperties.m_properties.set(CSSPropertyBackgroundColor);
+            if (first.visitedLinkColor->borderLeft != second.visitedLinkColor->borderLeft)
+                changingProperties.m_properties.set(CSSPropertyBorderLeftColor);
+            if (first.visitedLinkColor->borderRight != second.visitedLinkColor->borderRight)
+                changingProperties.m_properties.set(CSSPropertyBorderRightColor);
+            if (first.visitedLinkColor->borderTop != second.visitedLinkColor->borderTop)
+                changingProperties.m_properties.set(CSSPropertyBorderTopColor);
+            if (first.visitedLinkColor->borderBottom != second.visitedLinkColor->borderBottom)
+                changingProperties.m_properties.set(CSSPropertyBorderBottomColor);
+            if (first.visitedLinkColor->textDecoration != second.visitedLinkColor->textDecoration)
+                changingProperties.m_properties.set(CSSPropertyTextDecorationColor);
+            if (first.visitedLinkColor->outline != second.visitedLinkColor->outline)
+                changingProperties.m_properties.set(CSSPropertyOutlineColor);
+        }
+
+        if (first.content != second.content)
+            changingProperties.m_properties.set(CSSPropertyContent);
+
+        if (first.boxShadow != second.boxShadow) {
+            changingProperties.m_properties.set(CSSPropertyBoxShadow);
+            changingProperties.m_properties.set(CSSPropertyWebkitBoxShadow);
+        }
+
+        if (first.aspectRatio != second.aspectRatio)
+            changingProperties.m_properties.set(CSSPropertyAspectRatio);
+        if (first.alignContent != second.alignContent)
+            changingProperties.m_properties.set(CSSPropertyAlignContent);
+        if (first.justifyContent != second.justifyContent)
+            changingProperties.m_properties.set(CSSPropertyJustifyContent);
+        if (first.alignItems != second.alignItems)
+            changingProperties.m_properties.set(CSSPropertyAlignItems);
+        if (first.alignSelf != second.alignSelf)
+            changingProperties.m_properties.set(CSSPropertyAlignSelf);
+        if (first.justifyItems != second.justifyItems)
+            changingProperties.m_properties.set(CSSPropertyJustifyItems);
+        if (first.justifySelf != second.justifySelf)
+            changingProperties.m_properties.set(CSSPropertyJustifySelf);
+        if (first.order != second.order)
+            changingProperties.m_properties.set(CSSPropertyOrder);
+        if (first.objectPosition != second.objectPosition)
+            changingProperties.m_properties.set(CSSPropertyObjectPosition);
+        if (first.textOverflow != second.textOverflow)
+            changingProperties.m_properties.set(CSSPropertyTextOverflow);
+        if (first.resize != second.resize)
+            changingProperties.m_properties.set(CSSPropertyResize);
+        if (first.objectFit != second.objectFit)
+            changingProperties.m_properties.set(CSSPropertyObjectFit);
+        if (first.appearance != second.appearance)
+            changingProperties.m_properties.set(CSSPropertyAppearance);
+        if (first.tableLayout != second.tableLayout)
+            changingProperties.m_properties.set(CSSPropertyTableLayout);
+
+        if (first.transform.ptr() != second.transform.ptr())
+            conservativelyCollectChangedAnimatablePropertiesViaTransformData(*first.transform, *second.transform);
+
+        // Non animated styles are followings.
+        // deprecatedFlexibleBox
+        // hasAttrContent
+        // hasExplicitlySetColorScheme
+        // hasExplicitlySetDirection
+        // hasExplicitlySetWritingMode
+        // usedAppearance
+        // userDrag
+    };
+
+    auto conservativelyCollectChangedAnimatablePropertiesViaNonInheritedRareData = [&](auto& first, auto& second) {
+        if (first.blockStepAlign != second.blockStepAlign)
+            changingProperties.m_properties.set(CSSPropertyBlockStepAlign);
+        if (first.blockStepInsert != second.blockStepInsert)
+            changingProperties.m_properties.set(CSSPropertyBlockStepInsert);
+        if (first.blockStepRound != second.blockStepRound)
+            changingProperties.m_properties.set(CSSPropertyBlockStepRound);
+        if (first.blockStepSize != second.blockStepSize)
+            changingProperties.m_properties.set(CSSPropertyBlockStepSize);
+        if (first.containIntrinsicWidth != second.containIntrinsicWidth)
+            changingProperties.m_properties.set(CSSPropertyContainIntrinsicWidth);
+        if (first.containIntrinsicHeight != second.containIntrinsicHeight)
+            changingProperties.m_properties.set(CSSPropertyContainIntrinsicHeight);
+        if (first.perspectiveOrigin.x != second.perspectiveOrigin.x)
+            changingProperties.m_properties.set(CSSPropertyPerspectiveOriginX);
+        if (first.perspectiveOrigin.y != second.perspectiveOrigin.y)
+            changingProperties.m_properties.set(CSSPropertyPerspectiveOriginY);
+        if (first.initialLetter != second.initialLetter)
+            changingProperties.m_properties.set(CSSPropertyWebkitInitialLetter);
+        if (first.backdropFilter != second.backdropFilter)
+            changingProperties.m_properties.set(CSSPropertyWebkitBackdropFilter);
+        if (first.grid != second.grid) {
+            changingProperties.m_properties.set(CSSPropertyGridAutoColumns);
+            changingProperties.m_properties.set(CSSPropertyGridAutoFlow);
+            changingProperties.m_properties.set(CSSPropertyGridAutoRows);
+            changingProperties.m_properties.set(CSSPropertyGridTemplateColumns);
+            changingProperties.m_properties.set(CSSPropertyGridTemplateRows);
+            changingProperties.m_properties.set(CSSPropertyGridTemplateAreas);
+        }
+        if (first.gridItem != second.gridItem) {
+            changingProperties.m_properties.set(CSSPropertyGridColumnStart);
+            changingProperties.m_properties.set(CSSPropertyGridColumnEnd);
+            changingProperties.m_properties.set(CSSPropertyGridRowStart);
+            changingProperties.m_properties.set(CSSPropertyGridRowEnd);
+        }
+        if (first.clip != second.clip)
+            changingProperties.m_properties.set(CSSPropertyClip);
+        if (first.counterDirectives != second.counterDirectives) {
+            changingProperties.m_properties.set(CSSPropertyCounterIncrement);
+            changingProperties.m_properties.set(CSSPropertyCounterReset);
+            changingProperties.m_properties.set(CSSPropertyCounterSet);
+        }
+        if (first.maskBorder != second.maskBorder) {
+            changingProperties.m_properties.set(CSSPropertyMaskBorderSource);
+            changingProperties.m_properties.set(CSSPropertyMaskBorderSlice);
+            changingProperties.m_properties.set(CSSPropertyMaskBorderWidth);
+            changingProperties.m_properties.set(CSSPropertyMaskBorderOutset);
+            changingProperties.m_properties.set(CSSPropertyMaskBorderRepeat);
+            changingProperties.m_properties.set(CSSPropertyWebkitMaskBoxImage);
+        }
+        if (first.shapeOutside != second.shapeOutside)
+            changingProperties.m_properties.set(CSSPropertyShapeOutside);
+        if (first.shapeMargin != second.shapeMargin)
+            changingProperties.m_properties.set(CSSPropertyShapeMargin);
+        if (first.shapeImageThreshold != second.shapeImageThreshold)
+            changingProperties.m_properties.set(CSSPropertyShapeImageThreshold);
+        if (first.perspective != second.perspective)
+            changingProperties.m_properties.set(CSSPropertyPerspective);
+        if (first.clip != second.clip)
+            changingProperties.m_properties.set(CSSPropertyClip);
+        if (first.clipPath != second.clipPath)
+            changingProperties.m_properties.set(CSSPropertyClipPath);
+        if (first.textDecorationColor != second.textDecorationColor)
+            changingProperties.m_properties.set(CSSPropertyTextDecorationColor);
+        if (first.rotate != second.rotate)
+            changingProperties.m_properties.set(CSSPropertyRotate);
+        if (first.scale != second.scale)
+            changingProperties.m_properties.set(CSSPropertyScale);
+        if (first.translate != second.translate)
+            changingProperties.m_properties.set(CSSPropertyTranslate);
+        if (first.columnGap != second.columnGap)
+            changingProperties.m_properties.set(CSSPropertyColumnGap);
+        if (first.rowGap != second.rowGap)
+            changingProperties.m_properties.set(CSSPropertyRowGap);
+        if (first.offsetPath != second.offsetPath)
+            changingProperties.m_properties.set(CSSPropertyOffsetPath);
+        if (first.offsetDistance != second.offsetDistance)
+            changingProperties.m_properties.set(CSSPropertyOffsetDistance);
+        if (first.offsetPosition != second.offsetPosition)
+            changingProperties.m_properties.set(CSSPropertyOffsetPosition);
+        if (first.offsetAnchor != second.offsetAnchor)
+            changingProperties.m_properties.set(CSSPropertyOffsetAnchor);
+        if (first.offsetRotate != second.offsetRotate)
+            changingProperties.m_properties.set(CSSPropertyOffsetRotate);
+        if (first.textDecorationThickness != second.textDecorationThickness)
+            changingProperties.m_properties.set(CSSPropertyTextDecorationThickness);
+        if (first.touchActions != second.touchActions)
+            changingProperties.m_properties.set(CSSPropertyTouchAction);
+        if (first.marginTrim != second.marginTrim)
+            changingProperties.m_properties.set(CSSPropertyMarginTrim);
+        if (first.scrollbarGutter != second.scrollbarGutter)
+            changingProperties.m_properties.set(CSSPropertyScrollbarGutter);
+        if (first.scrollbarWidth != second.scrollbarWidth)
+            changingProperties.m_properties.set(CSSPropertyScrollbarWidth);
+        if (first.transformStyle3D != second.transformStyle3D)
+            changingProperties.m_properties.set(CSSPropertyTransformStyle);
+        if (first.backfaceVisibility != second.backfaceVisibility)
+            changingProperties.m_properties.set(CSSPropertyBackfaceVisibility);
+        if (first.scrollBehavior != second.scrollBehavior)
+            changingProperties.m_properties.set(CSSPropertyScrollBehavior);
+        if (first.textDecorationStyle != second.textDecorationStyle)
+            changingProperties.m_properties.set(CSSPropertyTextDecorationStyle);
+        if (first.textGroupAlign != second.textGroupAlign)
+            changingProperties.m_properties.set(CSSPropertyTextGroupAlign);
+        if (first.effectiveBlendMode != second.effectiveBlendMode)
+            changingProperties.m_properties.set(CSSPropertyMixBlendMode);
+        if (first.isolation != second.isolation)
+            changingProperties.m_properties.set(CSSPropertyIsolation);
+        if (first.breakAfter != second.breakAfter)
+            changingProperties.m_properties.set(CSSPropertyBreakAfter);
+        if (first.breakBefore != second.breakBefore)
+            changingProperties.m_properties.set(CSSPropertyBreakBefore);
+        if (first.breakInside != second.breakInside)
+            changingProperties.m_properties.set(CSSPropertyBreakInside);
+        if (first.textBoxTrim != second.textBoxTrim)
+            changingProperties.m_properties.set(CSSPropertyTextBoxTrim);
+        if (first.overflowAnchor != second.overflowAnchor)
+            changingProperties.m_properties.set(CSSPropertyOverflowAnchor);
+        if (first.viewTransitionClasses != second.viewTransitionClasses)
+            changingProperties.m_properties.set(CSSPropertyViewTransitionClass);
+        if (first.viewTransitionName != second.viewTransitionName)
+            changingProperties.m_properties.set(CSSPropertyViewTransitionName);
+        if (first.contentVisibility != second.contentVisibility)
+            changingProperties.m_properties.set(CSSPropertyContentVisibility);
+        if (first.anchorNames != second.anchorNames)
+            changingProperties.m_properties.set(CSSPropertyAnchorName);
+        if (first.anchorScope != second.anchorScope)
+            changingProperties.m_properties.set(CSSPropertyAnchorScope);
+        if (first.positionAnchor != second.positionAnchor)
+            changingProperties.m_properties.set(CSSPropertyPositionAnchor);
+        if (first.positionArea != second.positionArea)
+            changingProperties.m_properties.set(CSSPropertyPositionArea);
+        if (first.positionTryFallbacks != second.positionTryFallbacks)
+            changingProperties.m_properties.set(CSSPropertyPositionTryFallbacks);
+        if (first.positionTryOrder != second.positionTryOrder)
+            changingProperties.m_properties.set(CSSPropertyPositionTryOrder);
+        if (first.positionVisibility != second.positionVisibility)
+            changingProperties.m_properties.set(CSSPropertyPositionVisibility);
+        if (first.scrollSnapAlign != second.scrollSnapAlign)
+            changingProperties.m_properties.set(CSSPropertyScrollSnapAlign);
+        if (first.scrollSnapStop != second.scrollSnapStop)
+            changingProperties.m_properties.set(CSSPropertyScrollSnapStop);
+        if (first.scrollSnapType != second.scrollSnapType)
+            changingProperties.m_properties.set(CSSPropertyScrollSnapType);
+        if (first.maxLines != second.maxLines)
+            changingProperties.m_properties.set(CSSPropertyMaxLines);
+        if (first.overflowContinue != second.overflowContinue)
+            changingProperties.m_properties.set(CSSPropertyContinue);
+
+        // Non animated styles are followings.
+        // customProperties
+        // customPaintWatchedProperties
+        // zoom
+        // contain
+        // containerNames
+        // scrollMargin
+        // scrollPadding
+        // lineClamp
+        // willChange
+        // marquee
+        // boxReflect
+        // pageSize
+        // pageSizeType
+        // overscrollBehaviorX
+        // overscrollBehaviorY
+        // applePayButtonStyle
+        // applePayButtonType
+        // inputSecurity
+        // containerType
+        // transformStyleForcedToFlat
+    };
+
+    auto conservativelyCollectChangedAnimatablePropertiesViaInheritedData = [&](auto& first, auto& second) {
+        if (first.lineHeight != second.lineHeight)
+            changingProperties.m_properties.set(CSSPropertyLineHeight);
+
+#if ENABLE(TEXT_AUTOSIZING)
+        if (first.specifiedLineHeight != second.specifiedLineHeight)
+            changingProperties.m_properties.set(CSSPropertyLineHeight);
+#endif
+
+        if (first.fontData != second.fontData) {
+            changingProperties.m_properties.set(CSSPropertyWordSpacing);
+            changingProperties.m_properties.set(CSSPropertyLetterSpacing);
+            changingProperties.m_properties.set(CSSPropertyTextRendering);
+            changingProperties.m_properties.set(CSSPropertyTextSpacingTrim);
+            changingProperties.m_properties.set(CSSPropertyTextAutospace);
+            changingProperties.m_properties.set(CSSPropertyFontStyle);
+#if ENABLE(VARIATION_FONTS)
+            changingProperties.m_properties.set(CSSPropertyFontOpticalSizing);
+            changingProperties.m_properties.set(CSSPropertyFontVariationSettings);
+#endif
+            changingProperties.m_properties.set(CSSPropertyFontWeight);
+            changingProperties.m_properties.set(CSSPropertyFontSizeAdjust);
+            changingProperties.m_properties.set(CSSPropertyFontFamily);
+            changingProperties.m_properties.set(CSSPropertyFontFeatureSettings);
+            changingProperties.m_properties.set(CSSPropertyFontVariantEastAsian);
+            changingProperties.m_properties.set(CSSPropertyFontVariantLigatures);
+            changingProperties.m_properties.set(CSSPropertyFontVariantNumeric);
+            changingProperties.m_properties.set(CSSPropertyFontSize);
+            changingProperties.m_properties.set(CSSPropertyFontWidth);
+            changingProperties.m_properties.set(CSSPropertyFontPalette);
+            changingProperties.m_properties.set(CSSPropertyFontKerning);
+            changingProperties.m_properties.set(CSSPropertyFontSynthesisWeight);
+            changingProperties.m_properties.set(CSSPropertyFontSynthesisStyle);
+            changingProperties.m_properties.set(CSSPropertyFontSynthesisSmallCaps);
+            changingProperties.m_properties.set(CSSPropertyFontVariantAlternates);
+            changingProperties.m_properties.set(CSSPropertyFontVariantPosition);
+            changingProperties.m_properties.set(CSSPropertyFontVariantCaps);
+            changingProperties.m_properties.set(CSSPropertyFontVariantEmoji);
+        }
+
+        if (first.borderHorizontalSpacing != second.borderHorizontalSpacing)
+            changingProperties.m_properties.set(CSSPropertyWebkitBorderHorizontalSpacing);
+
+        if (first.borderVerticalSpacing != second.borderVerticalSpacing)
+            changingProperties.m_properties.set(CSSPropertyWebkitBorderVerticalSpacing);
+
+        if (first.color != second.color || first.visitedLinkColor != second.visitedLinkColor)
+            changingProperties.m_properties.set(CSSPropertyColor);
+    };
+
+    auto conservativelyCollectChangedAnimatablePropertiesViaRareInheritedData = [&](auto& first, auto& second) {
+        if (first.textStrokeColor != second.textStrokeColor || first.visitedLinkTextStrokeColor != second.visitedLinkTextStrokeColor)
+            changingProperties.m_properties.set(CSSPropertyWebkitTextStrokeColor);
+        if (first.textFillColor != second.textFillColor || first.visitedLinkTextFillColor != second.visitedLinkTextFillColor)
+            changingProperties.m_properties.set(CSSPropertyWebkitTextFillColor);
+        if (first.textEmphasisColor != second.textEmphasisColor || first.visitedLinkTextEmphasisColor != second.visitedLinkTextEmphasisColor)
+            changingProperties.m_properties.set(CSSPropertyTextEmphasisColor);
+        if (first.caretColor != second.caretColor || first.visitedLinkCaretColor != second.visitedLinkCaretColor || first.hasAutoCaretColor != second.hasAutoCaretColor || first.hasVisitedLinkAutoCaretColor != second.hasVisitedLinkAutoCaretColor)
+            changingProperties.m_properties.set(CSSPropertyCaretColor);
+        if (first.accentColor != second.accentColor || first.hasAutoAccentColor != second.hasAutoAccentColor)
+            changingProperties.m_properties.set(CSSPropertyAccentColor);
+        if (first.textShadow != second.textShadow)
+            changingProperties.m_properties.set(CSSPropertyTextShadow);
+        if (first.textIndent != second.textIndent)
+            changingProperties.m_properties.set(CSSPropertyTextIndent);
+        if (first.textUnderlineOffset != second.textUnderlineOffset)
+            changingProperties.m_properties.set(CSSPropertyTextUnderlineOffset);
+        if (first.wordSpacing != second.wordSpacing)
+            changingProperties.m_properties.set(CSSPropertyWordSpacing);
+        if (first.miterLimit != second.miterLimit)
+            changingProperties.m_properties.set(CSSPropertyStrokeMiterlimit);
+        if (first.widows != second.widows || first.hasAutoWidows != second.hasAutoWidows)
+            changingProperties.m_properties.set(CSSPropertyWidows);
+        if (first.orphans != second.orphans || first.hasAutoOrphans != second.hasAutoOrphans)
+            changingProperties.m_properties.set(CSSPropertyOrphans);
+        if (first.wordBreak != second.wordBreak)
+            changingProperties.m_properties.set(CSSPropertyWordBreak);
+        if (first.overflowWrap != second.overflowWrap)
+            changingProperties.m_properties.set(CSSPropertyOverflowWrap);
+        if (first.lineBreak != second.lineBreak)
+            changingProperties.m_properties.set(CSSPropertyLineBreak);
+        if (first.hangingPunctuation != second.hangingPunctuation)
+            changingProperties.m_properties.set(CSSPropertyHangingPunctuation);
+        if (first.hyphens != second.hyphens)
+            changingProperties.m_properties.set(CSSPropertyHyphens);
+        if (first.textEmphasisPosition != second.textEmphasisPosition)
+            changingProperties.m_properties.set(CSSPropertyTextEmphasisPosition);
+#if ENABLE(DARK_MODE_CSS)
+        if (first.colorScheme != second.colorScheme)
+            changingProperties.m_properties.set(CSSPropertyColorScheme);
+#endif
+        if (first.dynamicRangeLimit != second.dynamicRangeLimit)
+            changingProperties.m_properties.set(CSSPropertyDynamicRangeLimit);
+        if (first.textEmphasisStyle != second.textEmphasisStyle)
+            changingProperties.m_properties.set(CSSPropertyTextEmphasisStyle);
+        if (first.quotes != second.quotes)
+            changingProperties.m_properties.set(CSSPropertyQuotes);
+        if (first.appleColorFilter != second.appleColorFilter)
+            changingProperties.m_properties.set(CSSPropertyAppleColorFilter);
+        if (first.tabSize != second.tabSize)
+            changingProperties.m_properties.set(CSSPropertyTabSize);
+        if (first.imageOrientation != second.imageOrientation)
+            changingProperties.m_properties.set(CSSPropertyImageOrientation);
+        if (first.imageRendering != second.imageRendering)
+            changingProperties.m_properties.set(CSSPropertyImageRendering);
+        if (first.textAlignLast != second.textAlignLast)
+            changingProperties.m_properties.set(CSSPropertyTextAlignLast);
+        if (first.textBoxEdge != second.textBoxEdge)
+            changingProperties.m_properties.set(CSSPropertyTextBoxEdge);
+        if (first.lineFitEdge != second.lineFitEdge)
+            changingProperties.m_properties.set(CSSPropertyLineFitEdge);
+        if (first.textJustify != second.textJustify)
+            changingProperties.m_properties.set(CSSPropertyTextJustify);
+        if (first.textDecorationSkipInk != second.textDecorationSkipInk)
+            changingProperties.m_properties.set(CSSPropertyTextDecorationSkipInk);
+        if (first.textUnderlinePosition != second.textUnderlinePosition)
+            changingProperties.m_properties.set(CSSPropertyTextUnderlinePosition);
+        if (first.rubyPosition != second.rubyPosition)
+            changingProperties.m_properties.set(CSSPropertyRubyPosition);
+        if (first.rubyAlign != second.rubyAlign)
+            changingProperties.m_properties.set(CSSPropertyRubyAlign);
+        if (first.rubyOverhang != second.rubyOverhang)
+            changingProperties.m_properties.set(CSSPropertyRubyOverhang);
+        if (first.strokeColor != second.strokeColor)
+            changingProperties.m_properties.set(CSSPropertyStrokeColor);
+        if (first.paintOrder != second.paintOrder)
+            changingProperties.m_properties.set(CSSPropertyPaintOrder);
+        if (first.capStyle != second.capStyle)
+            changingProperties.m_properties.set(CSSPropertyStrokeLinecap);
+        if (first.joinStyle != second.joinStyle)
+            changingProperties.m_properties.set(CSSPropertyStrokeLinejoin);
+        if (first.hasSetStrokeWidth != second.hasSetStrokeWidth || first.strokeWidth != second.strokeWidth)
+            changingProperties.m_properties.set(CSSPropertyStrokeWidth);
+        if (!arePointingToEqualData(first.listStyleImage, second.listStyleImage))
+            changingProperties.m_properties.set(CSSPropertyListStyleImage);
+        if (first.scrollbarColor != second.scrollbarColor)
+            changingProperties.m_properties.set(CSSPropertyScrollbarColor);
+        if (first.listStyleType != second.listStyleType)
+            changingProperties.m_properties.set(CSSPropertyListStyleType);
+        if (first.hyphenateCharacter != second.hyphenateCharacter)
+            changingProperties.m_properties.set(CSSPropertyHyphenateCharacter);
+        if (first.blockEllipsis != second.blockEllipsis)
+            changingProperties.m_properties.set(CSSPropertyBlockEllipsis);
+
+        // customProperties is handled separately.
+        // Non animated styles are followings.
+        //
+        // textStrokeWidth
+        // mathStyle
+        // hyphenateLimitBefore
+        // hyphenateLimitAfter
+        // hyphenateLimitLines
+        // tapHighlightColor
+        // nbspMode
+        // webkitOverflowScrolling
+        // textSizeAdjust
+        // userSelect
+        // isInSubtreeWithBlendMode
+        // usedTouchActions
+        // eventListenerRegionTypes
+        // effectiveInert
+        // usedContentVisibility
+        // visitedLinkStrokeColor
+        // hasSetStrokeColor
+        // usedZoom
+        // textSecurity
+        // userModify
+        // speakAs
+        // textCombine
+        // lineBoxContain
+        // webkitTouchCallout
+        // lineGrid
+        // textZoom
+        // lineSnap
+        // lineAlign
+        // cursorData
+        // insideDefaultButton
+        // insideDisabledSubmitButton
+    };
+
+    if (m_inheritedFlags != other.m_inheritedFlags)
+        conservativelyCollectChangedAnimatablePropertiesViaInheritedFlags(m_inheritedFlags, other.m_inheritedFlags);
+
+    if (m_nonInheritedFlags != other.m_nonInheritedFlags)
+        conservativelyCollectChangedAnimatablePropertiesViaNonInheritedFlags(m_nonInheritedFlags, other.m_nonInheritedFlags);
+
+    if (m_nonInheritedData.ptr() != other.m_nonInheritedData.ptr()) {
+        if (m_nonInheritedData->boxData.ptr() != other.m_nonInheritedData->boxData.ptr())
+            conservativelyCollectChangedAnimatablePropertiesViaNonInheritedBoxData(*m_nonInheritedData->boxData, *other.m_nonInheritedData->boxData);
+
+        if (m_nonInheritedData->backgroundData.ptr() != other.m_nonInheritedData->backgroundData.ptr())
+            conservativelyCollectChangedAnimatablePropertiesViaNonInheritedBackgroundData(*m_nonInheritedData->backgroundData, *other.m_nonInheritedData->backgroundData);
+
+        if (m_nonInheritedData->surroundData.ptr() != other.m_nonInheritedData->surroundData.ptr())
+            conservativelyCollectChangedAnimatablePropertiesViaNonInheritedSurroundData(*m_nonInheritedData->surroundData, *other.m_nonInheritedData->surroundData);
+
+        if (m_nonInheritedData->miscData.ptr() != other.m_nonInheritedData->miscData.ptr())
+            conservativelyCollectChangedAnimatablePropertiesViaNonInheritedMiscData(*m_nonInheritedData->miscData, *other.m_nonInheritedData->miscData);
+
+        if (m_nonInheritedData->rareData.ptr() != other.m_nonInheritedData->rareData.ptr())
+            conservativelyCollectChangedAnimatablePropertiesViaNonInheritedRareData(*m_nonInheritedData->rareData, *other.m_nonInheritedData->rareData);
+    }
+
+    if (m_rareInheritedData.ptr() != other.m_rareInheritedData.ptr())
+        conservativelyCollectChangedAnimatablePropertiesViaRareInheritedData(*m_rareInheritedData, *other.m_rareInheritedData);
+
+    if (m_inheritedData.ptr() != other.m_inheritedData.ptr())
+        conservativelyCollectChangedAnimatablePropertiesViaInheritedData(*m_inheritedData, *other.m_inheritedData);
+
+    if (m_svgStyle.ptr() != other.m_svgStyle.ptr())
+        m_svgStyle->conservativelyCollectChangedAnimatableProperties(*other.m_svgStyle, changingProperties);
 }
 
-void RenderStyle::addCursor(RefPtr<StyleImage>&& image, const std::optional<IntPoint>& hotSpot)
+void RenderStyle::setQuotes(Style::Quotes&& quotes)
 {
-    auto& cursorData = m_rareInheritedData.access().cursorData;
-    if (!cursorData)
-        cursorData = CursorList::create();
-    // Point outside the image is how we tell the cursor machinery there is no hot spot, and it should generate one (done in the Cursor class).
-    // FIXME: Would it be better to extend the concept of "no hot spot" deeper, into CursorData and beyond, rather than using -1/-1 for it?
-    cursorData->append(CursorData(WTFMove(image), hotSpot.value_or(IntPoint { -1, -1 })));
-}
-
-void RenderStyle::setCursorList(RefPtr<CursorList>&& list)
-{
-    m_rareInheritedData.access().cursorData = WTFMove(list);
-}
-
-void RenderStyle::setQuotes(RefPtr<QuotesData>&& q)
-{
-    if (m_rareInheritedData->quotes == q || (m_rareInheritedData->quotes && q && *m_rareInheritedData->quotes == *q))
-        return;
-
-    m_rareInheritedData.access().quotes = WTFMove(q);
+    if (m_rareInheritedData->quotes != quotes)
+    m_rareInheritedData.access().quotes = WTFMove(quotes);
 }
 
 void RenderStyle::setWillChange(RefPtr<WillChangeData>&& willChangeData)
 {
-    if (arePointingToEqualData(m_rareNonInheritedData->willChange.get(), willChangeData.get()))
+    if (arePointingToEqualData(m_nonInheritedData->rareData->willChange.get(), willChangeData.get()))
         return;
 
-    m_rareNonInheritedData.access().willChange = WTFMove(willChangeData);
-}
-
-void RenderStyle::setScale(RefPtr<ScaleTransformOperation>&& t)
-{
-    m_rareNonInheritedData.access().scale = WTFMove(t);
-}
-
-void RenderStyle::setRotate(RefPtr<RotateTransformOperation>&& t)
-{
-    m_rareNonInheritedData.access().rotate = WTFMove(t);
-}
-
-void RenderStyle::setTranslate(RefPtr<TranslateTransformOperation>&& t)
-{
-    m_rareNonInheritedData.access().translate = WTFMove(t);
-}
-
-void RenderStyle::clearCursorList()
-{
-    if (m_rareInheritedData->cursorData)
-        m_rareInheritedData.access().cursorData = nullptr;
-}
-
-void RenderStyle::clearContent()
-{
-    if (m_rareNonInheritedData->content)
-        m_rareNonInheritedData.access().content = nullptr;
-}
-
-static inline ContentData& lastContent(ContentData& firstContent)
-{
-    auto* lastContent = &firstContent;
-    for (auto* content = &firstContent; content; content = content->next())
-        lastContent = content;
-    return *lastContent;
-}
-
-void RenderStyle::setContent(std::unique_ptr<ContentData> contentData, bool add)
-{
-    auto& data = m_rareNonInheritedData.access();
-    if (add && data.content)
-        lastContent(*data.content).setNext(WTFMove(contentData));
-    else {
-        data.content = WTFMove(contentData);
-        auto& altText = data.altText;
-        if (!altText.isNull())
-            data.content->setAltText(altText);
-    }
-}
-
-void RenderStyle::setContent(RefPtr<StyleImage>&& image, bool add)
-{
-    if (!image)
-        return;
-    setContent(makeUnique<ImageContentData>(image.releaseNonNull()), add);
-}
-
-void RenderStyle::setContent(const String& string, bool add)
-{
-    auto& data = m_rareNonInheritedData.access();
-    if (add && data.content) {
-        auto& last = lastContent(*data.content);
-        if (!is<TextContentData>(last))
-            last.setNext(makeUnique<TextContentData>(string));
-        else {
-            auto& textContent = downcast<TextContentData>(last);
-            textContent.setText(textContent.text() + string);
-        }
-    } else {
-        data.content = makeUnique<TextContentData>(string);
-        auto& altText = data.altText;
-        if (!altText.isNull())
-            data.content->setAltText(altText);
-    }
-}
-
-void RenderStyle::setContent(std::unique_ptr<CounterContent> counter, bool add)
-{
-    if (!counter)
-        return;
-    setContent(makeUnique<CounterContentData>(WTFMove(counter)), add);
-}
-
-void RenderStyle::setContent(QuoteType quote, bool add)
-{
-    setContent(makeUnique<QuoteContentData>(quote), add);
-}
-
-void RenderStyle::setContentAltText(const String& string)
-{
-    auto& data = m_rareNonInheritedData.access();
-    data.altText = string;
-    if (data.content)
-        data.content->setAltText(string);
-}
-
-const String& RenderStyle::contentAltText() const
-{
-    return m_rareNonInheritedData->altText;
-}
-
-void RenderStyle::setHasAttrContent()
-{
-    setUnique();
-    SET_VAR(m_rareNonInheritedData, hasAttrContent, true);
+    m_nonInheritedData.access().rareData.access().willChange = WTFMove(willChangeData);
 }
 
 bool RenderStyle::affectedByTransformOrigin() const
 {
-    if (m_rareNonInheritedData->rotate && !m_rareNonInheritedData->rotate->isIdentity())
+    if (rotate().affectedByTransformOrigin())
         return true;
 
-    if (m_rareNonInheritedData->scale && !m_rareNonInheritedData->scale->isIdentity())
+    if (scale().affectedByTransformOrigin())
         return true;
 
-    auto& transformOperations = m_rareNonInheritedData->transform->operations;
-    if (transformOperations.affectedByTransformOrigin())
+    if (transform().affectedByTransformOrigin())
         return true;
 
-    if (offsetPath())
+    if (hasOffsetPath())
         return true;
 
     return false;
@@ -1490,10 +2275,10 @@ bool RenderStyle::affectedByTransformOrigin() const
 
 FloatPoint RenderStyle::computePerspectiveOrigin(const FloatRect& boundingBox) const
 {
-    return boundingBox.location() + floatPointForLengthPoint(perspectiveOrigin(), boundingBox.size());
+    return boundingBox.location() + Style::evaluate(perspectiveOrigin(), boundingBox.size());
 }
 
-void RenderStyle::applyPerspective(TransformationMatrix& transform, const RenderObject& renderer, const FloatPoint& originTranslate) const
+void RenderStyle::applyPerspective(TransformationMatrix& transform, const FloatPoint& originTranslate) const
 {
     // https://www.w3.org/TR/css-transforms-2/#perspective
     // The perspective matrix is computed as follows:
@@ -1503,7 +2288,7 @@ void RenderStyle::applyPerspective(TransformationMatrix& transform, const Render
     transform.translate(originTranslate.x(), originTranslate.y());
 
     // 3. Multiply by the matrix that would be obtained from the perspective() transform function, where the length is provided by the value of the perspective property
-    transform.applyPerspective(usedPerspective(renderer));
+    transform.applyPerspective(usedPerspective());
 
     // 4. Translate by the negated computed X and Y values of perspective-origin
     transform.translate(-originTranslate.x(), -originTranslate.y());
@@ -1512,8 +2297,8 @@ void RenderStyle::applyPerspective(TransformationMatrix& transform, const Render
 FloatPoint3D RenderStyle::computeTransformOrigin(const FloatRect& boundingBox) const
 {
     FloatPoint3D originTranslate;
-    originTranslate.setXY(boundingBox.location() + floatPointForLengthPoint(transformOriginXY(), boundingBox.size()));
-    originTranslate.setZ(transformOriginZ());
+    originTranslate.setXY(boundingBox.location() + floatPointForLengthPoint(Style::toPlatform(transformOrigin().xy()), boundingBox.size()));
+    originTranslate.setZ(transformOriginZ().value);
     return originTranslate;
 }
 
@@ -1529,20 +2314,25 @@ void RenderStyle::unapplyTransformOrigin(TransformationMatrix& transform, const 
         transform.translate3d(-originTranslate.x(), -originTranslate.y(), -originTranslate.z());
 }
 
-void RenderStyle::applyTransform(TransformationMatrix& transform, const FloatRect& boundingBox, OptionSet<RenderStyle::TransformOperationOption> options) const
+void RenderStyle::applyTransform(TransformationMatrix& transform, const TransformOperationData& transformData, OptionSet<RenderStyle::TransformOperationOption> options) const
 {
     if (!options.contains(RenderStyle::TransformOperationOption::TransformOrigin) || !affectedByTransformOrigin()) {
-        applyCSSTransform(transform, boundingBox, options);
+        applyCSSTransform(transform, transformData, options);
         return;
     }
 
-    auto originTranslate = computeTransformOrigin(boundingBox);
+    auto originTranslate = computeTransformOrigin(transformData.boundingBox);
     applyTransformOrigin(transform, originTranslate);
-    applyCSSTransform(transform, boundingBox, options);
+    applyCSSTransform(transform, transformData, options);
     unapplyTransformOrigin(transform, originTranslate);
 }
 
-void RenderStyle::applyCSSTransform(TransformationMatrix& transform, const FloatRect& boundingBox, OptionSet<RenderStyle::TransformOperationOption> options) const
+void RenderStyle::applyTransform(TransformationMatrix& transform, const TransformOperationData& transformData) const
+{
+    applyTransform(transform, transformData, allTransformOperations());
+}
+
+void RenderStyle::applyCSSTransform(TransformationMatrix& transform, const TransformOperationData& operationData, OptionSet<RenderStyle::TransformOperationOption> options) const
 {
     // https://www.w3.org/TR/css-transforms-2/#ctm
     // The transformation matrix is computed from the transform, transform-origin, translate, rotate, scale, and offset properties as follows:
@@ -1550,135 +2340,39 @@ void RenderStyle::applyCSSTransform(TransformationMatrix& transform, const Float
 
     // 2. Translate by the computed X, Y, and Z values of transform-origin.
     // (implemented in applyTransformOrigin)
+    auto& boundingBox = operationData.boundingBox;
 
     // 3. Translate by the computed X, Y, and Z values of translate.
-    if (options.contains(RenderStyle::TransformOperationOption::Translate)) {
-        if (TransformOperation* translate = m_rareNonInheritedData->translate.get())
-            translate->apply(transform, boundingBox.size());
-    }
+    if (options.contains(RenderStyle::TransformOperationOption::Translate))
+        translate().apply(transform, boundingBox.size());
 
     // 4. Rotate by the computed <angle> about the specified axis of rotate.
-    if (options.contains(RenderStyle::TransformOperationOption::Rotate)) {
-        if (TransformOperation* rotate = m_rareNonInheritedData->rotate.get())
-            rotate->apply(transform, boundingBox.size());
-    }
+    if (options.contains(RenderStyle::TransformOperationOption::Rotate))
+        rotate().apply(transform, boundingBox.size());
 
     // 5. Scale by the computed X, Y, and Z values of scale.
-    if (options.contains(RenderStyle::TransformOperationOption::Scale)) {
-        if (TransformOperation* scale = m_rareNonInheritedData->scale.get())
-            scale->apply(transform, boundingBox.size());
-    }
+    if (options.contains(RenderStyle::TransformOperationOption::Scale))
+        scale().apply(transform, boundingBox.size());
 
     // 6. Translate and rotate by the transform specified by offset.
     if (options.contains(RenderStyle::TransformOperationOption::Offset))
-        applyMotionPathTransform(transform, boundingBox);
+        MotionPath::applyMotionPathTransform(*this, operationData, transform);
 
     // 7. Multiply by each of the transform functions in transform from left to right.
-    auto& transformOperations = m_rareNonInheritedData->transform->operations;
-    for (auto& operation : transformOperations.operations())
-        operation->apply(transform, boundingBox.size());
+    this->transform().apply(transform, boundingBox.size());
 
     // 8. Translate by the negated computed X, Y and Z values of transform-origin.
     // (implemented in unapplyTransformOrigin)
-}
-
-static PathTraversalState getTraversalStateAtDistance(const Path& path, const Length& distance)
-{
-    auto pathLength = path.length();
-    auto distanceValue = floatValueForLength(distance, pathLength);
-
-    float resolvedLength = 0;
-    if (path.isClosed()) {
-        if (pathLength) {
-            resolvedLength = fmod(distanceValue, pathLength);
-            if (resolvedLength < 0)
-                resolvedLength += pathLength;
-        }
-    } else
-        resolvedLength = clampTo<float>(distanceValue, 0, pathLength);
-
-    ASSERT(resolvedLength >= 0);
-    return path.traversalStateAtLength(resolvedLength);
-}
-
-void RenderStyle::applyMotionPathTransform(TransformationMatrix& transform, const FloatRect& boundingBox) const
-{
-    if (!offsetPath())
-        return;
-
-    auto transformOrigin = computeTransformOrigin(boundingBox).xy();
-    auto anchor = transformOrigin;
-    if (!offsetAnchor().x().isAuto())
-        anchor = floatPointForLengthPoint(offsetAnchor(), boundingBox.size()) + boundingBox.location();
-
-    // Shift element to the point on path specified by offset-path and offset-distance.
-    auto path = offsetPath()->getPath(boundingBox, anchor, offsetRotate());
-    if (!path)
-        return;
-    auto traversalState = getTraversalStateAtDistance(*path, offsetDistance());
-    transform.translate(traversalState.current().x(), traversalState.current().y());
-
-    // Shift element to the anchor specified by offset-anchor.
-    transform.translate(-anchor.x(), -anchor.y());
-
-    auto shiftToOrigin = anchor - transformOrigin;
-    transform.translate(shiftToOrigin.width(), shiftToOrigin.height());
-
-    // Apply rotation.
-    auto rotation = offsetRotate();
-    if (rotation.hasAuto())
-        transform.rotate(traversalState.normalAngle() + rotation.angle());
-    else
-        transform.rotate(rotation.angle());
-
-    transform.translate(-shiftToOrigin.width(), -shiftToOrigin.height());
 }
 
 void RenderStyle::setPageScaleTransform(float scale)
 {
     if (scale == 1)
         return;
-    TransformOperations transform;
-    transform.operations().append(ScaleTransformOperation::create(scale, scale, ScaleTransformOperation::SCALE));
-    setTransform(transform);
-    setTransformOriginX(Length(0, LengthType::Fixed));
-    setTransformOriginY(Length(0, LengthType::Fixed));
-}
 
-void RenderStyle::setTextShadow(std::unique_ptr<ShadowData> shadowData, bool add)
-{
-    ASSERT(!shadowData || (shadowData->spread().isZero() && shadowData->style() == ShadowStyle::Normal));
-
-    auto& rareData = m_rareInheritedData.access();
-    if (!add) {
-        rareData.textShadow = WTFMove(shadowData);
-        return;
-    }
-
-    shadowData->setNext(WTFMove(rareData.textShadow));
-    rareData.textShadow = WTFMove(shadowData);
-}
-
-void RenderStyle::setBoxShadow(std::unique_ptr<ShadowData> shadowData, bool add)
-{
-    auto& rareData = m_rareNonInheritedData.access();
-    if (!add) {
-        rareData.boxShadow = WTFMove(shadowData);
-        return;
-    }
-
-    shadowData->setNext(WTFMove(rareData.boxShadow));
-    rareData.boxShadow = WTFMove(shadowData);
-}
-
-static RoundedRect::Radii calcRadiiFor(const BorderData& border, const LayoutSize& size)
-{
-    return {
-        sizeForLengthSize(border.topLeftRadius(), size),
-        sizeForLengthSize(border.topRightRadius(), size),
-        sizeForLengthSize(border.bottomLeftRadius(), size),
-        sizeForLengthSize(border.bottomRightRadius(), size)
-    };
+    setTransform(TransformOperations { ScaleTransformOperation::create(scale, scale, TransformOperation::Type::Scale) });
+    setTransformOriginX(0_css_px);
+    setTransformOriginY(0_css_px);
 }
 
 StyleImage* RenderStyle::listStyleImage() const
@@ -1702,161 +2396,65 @@ const Color& RenderStyle::visitedLinkColor() const
     return m_inheritedData->visitedLinkColor;
 }
 
-void RenderStyle::setColor(const Color& v)
+void RenderStyle::setColor(Color&& v)
 {
-    SET_VAR(m_inheritedData, color, v);
+    SET_VAR(m_inheritedData, color, WTFMove(v));
 }
 
-void RenderStyle::setVisitedLinkColor(const Color& v)
+void RenderStyle::setVisitedLinkColor(Color&& v)
 {
-    SET_VAR(m_inheritedData, visitedLinkColor, v);
+    SET_VAR(m_inheritedData, visitedLinkColor, WTFMove(v));
 }
 
-float RenderStyle::horizontalBorderSpacing() const
+bool RenderStyle::hasEntirelyFixedBackground() const
 {
-    return m_inheritedData->horizontalBorderSpacing;
-}
-
-float RenderStyle::verticalBorderSpacing() const
-{
-    return m_inheritedData->verticalBorderSpacing;
-}
-
-void RenderStyle::setHorizontalBorderSpacing(float v)
-{
-    SET_VAR(m_inheritedData, horizontalBorderSpacing, v);
-}
-
-void RenderStyle::setVerticalBorderSpacing(float v)
-{
-    SET_VAR(m_inheritedData, verticalBorderSpacing, v);
-}
-
-RoundedRect RenderStyle::getRoundedBorderFor(const LayoutRect& borderRect, bool includeLogicalLeftEdge, bool includeLogicalRightEdge) const
-{
-    RoundedRect roundedRect(borderRect);
-    if (hasBorderRadius()) {
-        RoundedRect::Radii radii = calcRadiiFor(m_surroundData->border, borderRect.size());
-        radii.scale(calcBorderRadiiConstraintScaleFor(borderRect, radii));
-        roundedRect.includeLogicalEdges(radii, isHorizontalWritingMode(), includeLogicalLeftEdge, includeLogicalRightEdge);
-    }
-    return roundedRect;
-}
-
-RoundedRect RenderStyle::getRoundedInnerBorderFor(const LayoutRect& borderRect, bool includeLogicalLeftEdge, bool includeLogicalRightEdge) const
-{
-    bool horizontal = isHorizontalWritingMode();
-    LayoutUnit leftWidth { (!horizontal || includeLogicalLeftEdge) ? borderLeftWidth() : 0 };
-    LayoutUnit rightWidth { (!horizontal || includeLogicalRightEdge) ? borderRightWidth() : 0 };
-    LayoutUnit topWidth { (horizontal || includeLogicalLeftEdge) ? borderTopWidth() : 0 };
-    LayoutUnit bottomWidth { (horizontal || includeLogicalRightEdge) ? borderBottomWidth() : 0 };
-    return getRoundedInnerBorderFor(borderRect, topWidth, bottomWidth, leftWidth, rightWidth, includeLogicalLeftEdge, includeLogicalRightEdge);
-}
-
-RoundedRect RenderStyle::getRoundedInnerBorderFor(const LayoutRect& borderRect, LayoutUnit topWidth, LayoutUnit bottomWidth,
-    LayoutUnit leftWidth, LayoutUnit rightWidth, bool includeLogicalLeftEdge, bool includeLogicalRightEdge) const
-{
-    auto width = std::max(0_lu, borderRect.width() - leftWidth - rightWidth);
-    auto height = std::max(0_lu, borderRect.height() - topWidth - bottomWidth);
-    auto roundedRect = RoundedRect {
-        borderRect.x() + leftWidth,
-        borderRect.y() + topWidth,
-        width,
-        height
-    };
-    if (hasBorderRadius()) {
-        auto radii = getRoundedBorderFor(borderRect).radii();
-        radii.shrink(topWidth, bottomWidth, leftWidth, rightWidth);
-        roundedRect.includeLogicalEdges(radii, isHorizontalWritingMode(), includeLogicalLeftEdge, includeLogicalRightEdge);
-    }
-    return roundedRect;
-}
-
-static bool allLayersAreFixed(const FillLayer& layers)
-{
-    for (auto* layer = &layers; layer; layer = layer->next()) {
+    for (auto* layer = &backgroundLayers(); layer; layer = layer->next()) {
         if (!(layer->image() && layer->attachment() == FillAttachment::FixedBackground))
             return false;
     }
     return true;
 }
 
-bool RenderStyle::hasEntirelyFixedBackground() const
+bool RenderStyle::hasAnyBackgroundClipText() const
 {
-    return allLayersAreFixed(backgroundLayers());
+    for (auto* layer = &backgroundLayers(); layer; layer = layer->next()) {
+        if (layer->clip() == FillBox::Text)
+            return true;
+    }
+    return false;
 }
 
-const CounterDirectiveMap* RenderStyle::counterDirectives() const
+const CounterDirectiveMap& RenderStyle::counterDirectives() const
 {
-    return m_rareNonInheritedData->counterDirectives.get();
+    return m_nonInheritedData->rareData->counterDirectives;
 }
 
 CounterDirectiveMap& RenderStyle::accessCounterDirectives()
 {
-    auto& map = m_rareNonInheritedData.access().counterDirectives;
-    if (!map)
-        map = makeUnique<CounterDirectiveMap>();
-    return *map;
+    return m_nonInheritedData.access().rareData.access().counterDirectives;
 }
 
 const AtomString& RenderStyle::hyphenString() const
 {
     ASSERT(hyphens() != Hyphens::None);
 
-    auto& hyphenationString = m_rareInheritedData->hyphenationString;
-    if (!hyphenationString.isNull())
-        return hyphenationString;
-
+    return WTF::switchOn(m_rareInheritedData->hyphenateCharacter,
+        [&](const CSS::Keyword::Auto&) -> const AtomString& {
     // FIXME: This should depend on locale.
-    static MainThreadNeverDestroyed<const AtomString> hyphenMinusString(&hyphenMinus, 1);
-    static MainThreadNeverDestroyed<const AtomString> hyphenString(&hyphen, 1);
-    return fontCascade().primaryFont().glyphForCharacter(hyphen) ? hyphenString : hyphenMinusString;
-}
+    static MainThreadNeverDestroyed<const AtomString> hyphenMinusString(span(hyphenMinus));
+    static MainThreadNeverDestroyed<const AtomString> hyphenString(span(hyphen));
 
-const AtomString& RenderStyle::textEmphasisMarkString() const
-{
-    switch (textEmphasisMark()) {
-    case TextEmphasisMark::None:
-        return nullAtom();
-    case TextEmphasisMark::Custom:
-        return textEmphasisCustomMark();
-    case TextEmphasisMark::Dot: {
-        static MainThreadNeverDestroyed<const AtomString> filledDotString(&bullet, 1);
-        static MainThreadNeverDestroyed<const AtomString> openDotString(&whiteBullet, 1);
-        return textEmphasisFill() == TextEmphasisFill::Filled ? filledDotString : openDotString;
+    return fontCascade().primaryFont()->glyphForCharacter(hyphen) ? hyphenString : hyphenMinusString;
+        },
+        [](const AtomString& string) -> const AtomString& {
+            return string;
     }
-    case TextEmphasisMark::Circle: {
-        static MainThreadNeverDestroyed<const AtomString> filledCircleString(&blackCircle, 1);
-        static MainThreadNeverDestroyed<const AtomString> openCircleString(&whiteCircle, 1);
-        return textEmphasisFill() == TextEmphasisFill::Filled ? filledCircleString : openCircleString;
-    }
-    case TextEmphasisMark::DoubleCircle: {
-        static MainThreadNeverDestroyed<const AtomString> filledDoubleCircleString(&fisheye, 1);
-        static MainThreadNeverDestroyed<const AtomString> openDoubleCircleString(&bullseye, 1);
-        return textEmphasisFill() == TextEmphasisFill::Filled ? filledDoubleCircleString : openDoubleCircleString;
-    }
-    case TextEmphasisMark::Triangle: {
-        static MainThreadNeverDestroyed<const AtomString> filledTriangleString(&blackUpPointingTriangle, 1);
-        static MainThreadNeverDestroyed<const AtomString> openTriangleString(&whiteUpPointingTriangle, 1);
-        return textEmphasisFill() == TextEmphasisFill::Filled ? filledTriangleString : openTriangleString;
-    }
-    case TextEmphasisMark::Sesame: {
-        static MainThreadNeverDestroyed<const AtomString> filledSesameString(&sesameDot, 1);
-        static MainThreadNeverDestroyed<const AtomString> openSesameString(&whiteSesameDot, 1);
-        return textEmphasisFill() == TextEmphasisFill::Filled ? filledSesameString : openSesameString;
-    }
-    case TextEmphasisMark::Auto:
-        ASSERT_NOT_REACHED();
-        return nullAtom();
-    }
-
-    ASSERT_NOT_REACHED();
-    return nullAtom();
+    );
 }
 
 void RenderStyle::adjustAnimations()
 {
-    auto* animationList = m_rareNonInheritedData->animations.get();
+    auto* animationList = m_nonInheritedData->miscData->animations.get();
     if (!animationList)
         return;
 
@@ -1879,7 +2477,7 @@ void RenderStyle::adjustAnimations()
 
 void RenderStyle::adjustTransitions()
 {
-    auto* transitionList = m_rareNonInheritedData->transitions.get();
+    auto* transitionList = m_nonInheritedData->miscData->transitions.get();
     if (!transitionList)
         return;
 
@@ -1902,36 +2500,39 @@ void RenderStyle::adjustTransitions()
 
 AnimationList& RenderStyle::ensureAnimations()
 {
-    if (!m_rareNonInheritedData.access().animations)
-        m_rareNonInheritedData.access().animations = AnimationList::create();
-    return *m_rareNonInheritedData->animations;
+    auto& animations = m_nonInheritedData.access().miscData.access().animations;
+    if (!animations)
+        animations = AnimationList::create();
+    return *animations;
 }
 
 AnimationList& RenderStyle::ensureTransitions()
 {
-    if (!m_rareNonInheritedData.access().transitions)
-        m_rareNonInheritedData.access().transitions = AnimationList::create();
-    return *m_rareNonInheritedData->transitions;
-}
-
-float RenderStyle::usedPerspective(const RenderObject& object) const
-{
-    return object.document().settings().css3DTransformInteroperabilityEnabled() ? std::max(1.0f, perspective()) : perspective();
-}
-
-const FontCascade& RenderStyle::fontCascade() const
-{
-    return m_inheritedData->fontCascade;
+    auto& transitions = m_nonInheritedData.access().miscData.access().transitions;
+    if (!transitions)
+        transitions = AnimationList::create();
+    return *transitions;
 }
 
 const FontMetrics& RenderStyle::metricsOfPrimaryFont() const
 {
-    return m_inheritedData->fontCascade.metricsOfPrimaryFont();
+    return m_inheritedData->fontData->fontCascade.metricsOfPrimaryFont();
 }
 
 const FontCascadeDescription& RenderStyle::fontDescription() const
 {
-    return m_inheritedData->fontCascade.fontDescription();
+    return m_inheritedData->fontData->fontCascade.fontDescription();
+}
+
+FontCascadeDescription& RenderStyle::mutableFontDescriptionWithoutUpdate()
+{
+    auto& cascade = m_inheritedData.access().fontData.access().fontCascade;
+    return cascade.mutableFontDescription();
+}
+
+FontCascade& RenderStyle::mutableFontCascadeWithoutUpdate()
+{
+    return m_inheritedData.access().fontData.access().fontCascade;
 }
 
 float RenderStyle::specifiedFontSize() const
@@ -1944,27 +2545,54 @@ float RenderStyle::computedFontSize() const
     return fontDescription().computedSize();
 }
 
-unsigned RenderStyle::computedFontPixelSize() const
+const Length& RenderStyle::computedLetterSpacing() const
 {
-    return fontDescription().computedPixelSize();
+    return fontCascade().computedLetterSpacing();
 }
 
-const Length& RenderStyle::wordSpacing() const
+const Length& RenderStyle::computedWordSpacing() const
 {
-    return m_rareInheritedData->wordSpacing;
+    return fontCascade().computedWordSpacing();
 }
 
-float RenderStyle::letterSpacing() const
+TextSpacingTrim RenderStyle::textSpacingTrim() const
 {
-    return m_inheritedData->fontCascade.letterSpacing();
+    return fontDescription().textSpacingTrim();
 }
 
-bool RenderStyle::setFontDescription(FontCascadeDescription&& description)
+TextAutospace RenderStyle::textAutospace() const
 {
-    if (m_inheritedData->fontCascade.fontDescription() == description)
+    return fontDescription().textAutospace();
+}
+
+void RenderStyle::setFontCascade(FontCascade&& fontCascade)
+{
+    if (fontCascade == this->fontCascade())
+        return;
+
+    m_inheritedData.access().fontData.access().fontCascade = fontCascade;
+}
+
+void RenderStyle::setFontDescription(FontCascadeDescription&& description)
+{
+    if (fontDescription() == description)
+        return;
+
+    auto existingFontCascade = this->fontCascade();
+    RefPtr fontSelector = existingFontCascade.fontSelector();
+
+    auto newCascade = FontCascade { WTFMove(description), existingFontCascade };
+    newCascade.update(WTFMove(fontSelector));
+    setFontCascade(WTFMove(newCascade));
+}
+
+bool RenderStyle::setFontDescriptionWithoutUpdate(FontCascadeDescription&& description)
+{
+    if (fontDescription() == description)
         return false;
-    auto& cascade = m_inheritedData.access().fontCascade;
-    cascade = { WTFMove(description), cascade.letterSpacing(), cascade.wordSpacing() };
+
+    auto& cascade = m_inheritedData.access().fontData.access().fontCascade;
+    cascade = { WTFMove(description), cascade };
     return true;
 }
 
@@ -1996,62 +2624,60 @@ void RenderStyle::setLineHeight(Length&& height)
     SET_VAR(m_inheritedData, lineHeight, WTFMove(height));
 }
 
-int RenderStyle::computedLineHeight() const
+float RenderStyle::computedLineHeight() const
 {
     return computeLineHeight(lineHeight());
 }
 
-int RenderStyle::computeLineHeight(const Length& lineHeightLength) const
+float RenderStyle::computeLineHeight(const Length& lineHeightLength) const
 {
-    // Negative value means the line height is not set. Use the font's built-in spacing.
-    if (lineHeightLength.isNegative())
+    if (lineHeightLength.isNormal())
         return metricsOfPrimaryFont().lineSpacing();
 
     if (lineHeightLength.isPercentOrCalculated())
-        return minimumValueForLength(lineHeightLength, computedFontPixelSize());
+        return minimumValueForLength(lineHeightLength, computedFontSize()).toFloat();
 
-    return clampTo<int>(lineHeightLength.value());
+    return lineHeightLength.value();
 }
 
-void RenderStyle::setWordSpacing(Length&& value)
+void RenderStyle::setLetterSpacing(Length&& spacing)
 {
-    float fontWordSpacing;
-    switch (value.type()) {
-    case LengthType::Auto:
-        fontWordSpacing = 0;
-        break;
-    case LengthType::Percent:
-        fontWordSpacing = value.percent() * fontCascade().widthOfSpaceString() / 100;
-        break;
-    case LengthType::Fixed:
-        fontWordSpacing = value.value();
-        break;
-    case LengthType::Calculated:
-        fontWordSpacing = value.nonNanCalculatedValue(maxValueForCssLength);
-        break;
-    default:
-        ASSERT_NOT_REACHED();
-        fontWordSpacing = 0;
-        break;
+    if (fontCascade().computedLetterSpacing() == spacing)
+        return;
+
+    bool oldShouldDisableLigatures = fontDescription().shouldDisableLigaturesForSpacing();
+    m_inheritedData.access().fontData.access().fontCascade.setLetterSpacing(WTFMove(spacing));
+
+    // Switching letter-spacing between zero and non-zero requires updating fonts (to enable/disable ligatures)
+    bool shouldDisableLigatures = fontCascade().letterSpacing();
+    if (oldShouldDisableLigatures != shouldDisableLigatures) {
+        auto description = fontDescription();
+        description.setShouldDisableLigaturesForSpacing(fontCascade().letterSpacing());
+        setFontDescription(WTFMove(description));
     }
-    m_inheritedData.access().fontCascade.setWordSpacing(fontWordSpacing);
-    m_rareInheritedData.access().wordSpacing = WTFMove(value);
 }
 
-void RenderStyle::setLetterSpacing(float letterSpacing)
+void RenderStyle::setWordSpacing(Length&& spacing)
 {
-    FontSelector* currentFontSelector = fontCascade().fontSelector();
+    ASSERT(LengthType::Normal != spacing); // should have converted to 0 already
+    if (fontCascade().computedWordSpacing() == spacing)
+        return;
+
+    m_inheritedData.access().fontData.access().fontCascade.setWordSpacing(WTFMove(spacing));
+}
+
+void RenderStyle::setTextSpacingTrim(TextSpacingTrim value)
+{
     auto description = fontDescription();
-    description.setShouldDisableLigaturesForSpacing(letterSpacing);
+    description.setTextSpacingTrim(value);
     setFontDescription(WTFMove(description));
-    fontCascade().update(currentFontSelector);
-
-    setLetterSpacingWithoutUpdatingFontDescription(letterSpacing);
 }
 
-void RenderStyle::setLetterSpacingWithoutUpdatingFontDescription(float letterSpacing)
+void RenderStyle::setTextAutospace(TextAutospace value)
 {
-    m_inheritedData.access().fontCascade.setLetterSpacing(letterSpacing);
+    auto description = fontDescription();
+    description.setTextAutospace(value);
+    setFontDescription(WTFMove(description));
 }
 
 void RenderStyle::setFontSize(float size)
@@ -2065,144 +2691,67 @@ void RenderStyle::setFontSize(float size)
     else
         size = std::min(maximumAllowedFontSize, size);
 
-    FontSelector* currentFontSelector = fontCascade().fontSelector();
     auto description = fontDescription();
     description.setSpecifiedSize(size);
     description.setComputedSize(size);
-
     setFontDescription(WTFMove(description));
-    fontCascade().update(currentFontSelector);
+}
+
+void RenderStyle::setFontSizeAdjust(FontSizeAdjust sizeAdjust)
+{
+    auto description = fontDescription();
+    description.setFontSizeAdjust(sizeAdjust);
+    setFontDescription(WTFMove(description));
+}
+
+void RenderStyle::setFontOpticalSizing(FontOpticalSizing opticalSizing)
+{
+    auto description = fontDescription();
+    description.setOpticalSizing(opticalSizing);
+    setFontDescription(WTFMove(description));
 }
 
 void RenderStyle::setFontVariationSettings(FontVariationSettings settings)
 {
-    FontSelector* currentFontSelector = fontCascade().fontSelector();
     auto description = fontDescription();
     description.setVariationSettings(WTFMove(settings));
-
     setFontDescription(WTFMove(description));
-    fontCascade().update(currentFontSelector);
 }
 
 void RenderStyle::setFontWeight(FontSelectionValue value)
 {
-    FontSelector* currentFontSelector = fontCascade().fontSelector();
     auto description = fontDescription();
     description.setWeight(value);
-
     setFontDescription(WTFMove(description));
-    fontCascade().update(currentFontSelector);
 }
 
-void RenderStyle::setFontStretch(FontSelectionValue value)
+void RenderStyle::setFontWidth(FontSelectionValue value)
 {
-    FontSelector* currentFontSelector = fontCascade().fontSelector();
     auto description = fontDescription();
-    description.setStretch(value);
+    description.setWidth(value);
 
     setFontDescription(WTFMove(description));
-    fontCascade().update(currentFontSelector);
 }
 
 void RenderStyle::setFontItalic(std::optional<FontSelectionValue> value)
 {
-    FontSelector* currentFontSelector = fontCascade().fontSelector();
     auto description = fontDescription();
     description.setItalic(value);
-
     setFontDescription(WTFMove(description));
-    fontCascade().update(currentFontSelector);
 }
 
-void RenderStyle::setFontPalette(FontPalette value)
+void RenderStyle::setFontPalette(const FontPalette& value)
 {
-    FontSelector* currentFontSelector = fontCascade().fontSelector();
     auto description = fontDescription();
     description.setFontPalette(value);
-
     setFontDescription(WTFMove(description));
-    fontCascade().update(currentFontSelector);
 }
 
-LayoutBoxExtent RenderStyle::shadowExtent(const ShadowData* shadow)
-{
-    LayoutUnit top;
-    LayoutUnit right;
-    LayoutUnit bottom;
-    LayoutUnit left;
-
-    for ( ; shadow; shadow = shadow->next()) {
-        if (shadow->style() == ShadowStyle::Inset)
-            continue;
-
-        auto extentAndSpread = shadow->paintingExtent() + LayoutUnit(shadow->spread().value());
-        top = std::min<LayoutUnit>(top, LayoutUnit(shadow->y().value()) - extentAndSpread);
-        right = std::max<LayoutUnit>(right, LayoutUnit(shadow->x().value()) + extentAndSpread);
-        bottom = std::max<LayoutUnit>(bottom, LayoutUnit(shadow->y().value()) + extentAndSpread);
-        left = std::min<LayoutUnit>(left, LayoutUnit(shadow->x().value()) - extentAndSpread);
-    }
-
-    return { top, right, bottom, left };
-}
-
-LayoutBoxExtent RenderStyle::shadowInsetExtent(const ShadowData* shadow)
-{
-    LayoutUnit top;
-    LayoutUnit right;
-    LayoutUnit bottom;
-    LayoutUnit left;
-
-    for ( ; shadow; shadow = shadow->next()) {
-        if (shadow->style() == ShadowStyle::Normal)
-            continue;
-
-        auto extentAndSpread = shadow->paintingExtent() + LayoutUnit(shadow->spread().value());
-        top = std::max<LayoutUnit>(top, LayoutUnit(shadow->y().value()) + extentAndSpread);
-        right = std::min<LayoutUnit>(right, LayoutUnit(shadow->x().value()) - extentAndSpread);
-        bottom = std::min<LayoutUnit>(bottom, LayoutUnit(shadow->y().value()) - extentAndSpread);
-        left = std::max<LayoutUnit>(left, LayoutUnit(shadow->x().value()) + extentAndSpread);
-    }
-
-    return { top, right, bottom, left };
-}
-
-void RenderStyle::getShadowHorizontalExtent(const ShadowData* shadow, LayoutUnit &left, LayoutUnit &right)
-{
-    left = 0;
-    right = 0;
-
-    for ( ; shadow; shadow = shadow->next()) {
-        if (shadow->style() == ShadowStyle::Inset)
-            continue;
-
-        auto extentAndSpread = shadow->paintingExtent() + LayoutUnit(shadow->spread().value());
-        left = std::min<LayoutUnit>(left, LayoutUnit(shadow->x().value()) - extentAndSpread);
-        right = std::max<LayoutUnit>(right, LayoutUnit(shadow->x().value()) + extentAndSpread);
-    }
-}
-
-void RenderStyle::getShadowVerticalExtent(const ShadowData* shadow, LayoutUnit &top, LayoutUnit &bottom)
-{
-    top = 0;
-    bottom = 0;
-
-    for ( ; shadow; shadow = shadow->next()) {
-        if (shadow->style() == ShadowStyle::Inset)
-            continue;
-
-        auto extentAndSpread = shadow->paintingExtent() + LayoutUnit(shadow->spread().value());
-        top = std::min<LayoutUnit>(top, LayoutUnit(shadow->y().intValue()) - extentAndSpread);
-        bottom = std::max<LayoutUnit>(bottom, LayoutUnit(shadow->y().intValue()) + extentAndSpread);
-    }
-}
-
-Color RenderStyle::unresolvedColorForProperty(CSSPropertyID colorProperty, bool visitedLink) const
+const Style::Color& RenderStyle::unresolvedColorForProperty(CSSPropertyID colorProperty, bool visitedLink) const
 {
     switch (colorProperty) {
     case CSSPropertyAccentColor:
         return accentColor();
-    case CSSPropertyColor:
-        return visitedLink ? visitedLinkColor() : color();
     case CSSPropertyBackgroundColor:
         return visitedLink ? visitedLinkBackgroundColor() : backgroundColor();
     case CSSPropertyBorderBottomColor:
@@ -2214,7 +2763,7 @@ Color RenderStyle::unresolvedColorForProperty(CSSPropertyID colorProperty, bool 
     case CSSPropertyBorderTopColor:
         return visitedLink ? visitedLinkBorderTopColor() : borderTopColor();
     case CSSPropertyFill:
-        return fillPaintColor();
+        return fill().color;
     case CSSPropertyFloodColor:
         return floodColor();
     case CSSPropertyLightingColor:
@@ -2224,14 +2773,14 @@ Color RenderStyle::unresolvedColorForProperty(CSSPropertyID colorProperty, bool 
     case CSSPropertyStopColor:
         return stopColor();
     case CSSPropertyStroke:
-        return strokePaintColor();
+        return stroke().color;
     case CSSPropertyStrokeColor:
         return visitedLink ? visitedLinkStrokeColor() : strokeColor();
     case CSSPropertyBorderBlockEndColor:
     case CSSPropertyBorderBlockStartColor:
     case CSSPropertyBorderInlineEndColor:
     case CSSPropertyBorderInlineStartColor:
-        return unresolvedColorForProperty(CSSProperty::resolveDirectionAwareProperty(colorProperty, direction(), writingMode()));
+        return unresolvedColorForProperty(CSSProperty::resolveDirectionAwareProperty(colorProperty, writingMode()));
     case CSSPropertyColumnRuleColor:
         return visitedLink ? visitedLinkColumnRuleColor() : columnRuleColor();
     case CSSPropertyTextEmphasisColor:
@@ -2249,33 +2798,21 @@ Color RenderStyle::unresolvedColorForProperty(CSSPropertyID colorProperty, bool 
         break;
     }
 
-    return { };
+    static NeverDestroyed<Style::Color> defaultColor { };
+    return defaultColor;
 }
 
 Color RenderStyle::colorResolvingCurrentColor(CSSPropertyID colorProperty, bool visitedLink) const
 {
-    auto computeBorderStyle = [&] {
-        switch (colorProperty) {
-        case CSSPropertyBorderLeftColor:
-            return borderLeftStyle();
-        case CSSPropertyBorderRightColor:
-            return borderRightStyle();
-        case CSSPropertyBorderTopColor:
-            return borderTopStyle();
-        case CSSPropertyBorderBottomColor:
-            return borderBottomStyle();
-        default:
-            return BorderStyle::None;
-        }
-    };
+    if (colorProperty == CSSPropertyColor)
+        return visitedLink ? visitedLinkColor() : color();
 
-    auto result = unresolvedColorForProperty(colorProperty, visitedLink);
-
-    if (isCurrentColor(result)) {
+    auto& result = unresolvedColorForProperty(colorProperty, visitedLink);
+    if (result.isCurrentColor()) {
         if (colorProperty == CSSPropertyTextDecorationColor) {
             if (hasPositiveStrokeWidth()) {
                 // Prefer stroke color if possible but not if it's fully transparent.
-                auto strokeColor = colorResolvingCurrentColor(effectiveStrokeColorProperty(), visitedLink);
+                auto strokeColor = colorResolvingCurrentColor(usedStrokeColorProperty(), visitedLink);
                 if (strokeColor.isVisible())
                     return strokeColor;
             }
@@ -2283,34 +2820,28 @@ Color RenderStyle::colorResolvingCurrentColor(CSSPropertyID colorProperty, bool 
             return colorResolvingCurrentColor(CSSPropertyWebkitTextFillColor, visitedLink);
         }
 
-        auto borderStyle = computeBorderStyle();
-        if (!visitedLink && (borderStyle == BorderStyle::Inset || borderStyle == BorderStyle::Outset || borderStyle == BorderStyle::Ridge || borderStyle == BorderStyle::Groove))
-            return SRGBA<uint8_t> { 238, 238, 238 };
-
         return visitedLink ? visitedLinkColor() : color();
     }
 
-    return result;
+    return colorResolvingCurrentColor(result, visitedLink);
 }
 
-Color RenderStyle::colorResolvingCurrentColor(const Color& color) const
+Color RenderStyle::colorResolvingCurrentColor(const Style::Color& color, bool visitedLink) const
 {
-    if (isCurrentColor(color))
-        return this->color();
-
-    return color;
+    return color.resolveColor(visitedLink ? visitedLinkColor() : this->color());
 }
 
-Color RenderStyle::visitedDependentColor(CSSPropertyID colorProperty) const
+Color RenderStyle::visitedDependentColor(CSSPropertyID colorProperty, OptionSet<PaintBehavior> paintBehavior) const
 {
     Color unvisitedColor = colorResolvingCurrentColor(colorProperty, false);
     if (insideLink() != InsideLink::InsideVisited)
         return unvisitedColor;
 
-#if ENABLE(CSS_COMPOSITING)
+    if (paintBehavior.contains(PaintBehavior::DontShowVisitedLinks))
+        return unvisitedColor;
+
     if (isInSubtreeWithBlendMode())
         return unvisitedColor;
-#endif
 
     Color visitedColor = colorResolvingCurrentColor(colorProperty, true);
 
@@ -2326,12 +2857,12 @@ Color RenderStyle::visitedDependentColor(CSSPropertyID colorProperty) const
     return visitedColor.colorWithAlpha(unvisitedColor.alphaAsFloat());
 }
 
-Color RenderStyle::visitedDependentColorWithColorFilter(CSSPropertyID colorProperty) const
+Color RenderStyle::visitedDependentColorWithColorFilter(CSSPropertyID colorProperty, OptionSet<PaintBehavior> paintBehavior) const
 {
     if (!hasAppleColorFilter())
-        return visitedDependentColor(colorProperty);
+        return visitedDependentColor(colorProperty, paintBehavior);
 
-    return colorByApplyingColorFilter(visitedDependentColor(colorProperty));
+    return colorByApplyingColorFilter(visitedDependentColor(colorProperty, paintBehavior));
 }
 
 Color RenderStyle::colorByApplyingColorFilter(const Color& color) const
@@ -2341,176 +2872,297 @@ Color RenderStyle::colorByApplyingColorFilter(const Color& color) const
     return transformedColor;
 }
 
-Color RenderStyle::effectiveAccentColor() const
+Color RenderStyle::colorWithColorFilter(const Style::Color& color) const
+{
+    return colorByApplyingColorFilter(colorResolvingCurrentColor(color));
+}
+
+Color RenderStyle::usedAccentColor(OptionSet<StyleColorOptions> styleColorOptions) const
 {
     if (hasAutoAccentColor())
         return { };
 
-    if (hasAppleColorFilter())
-        return colorByApplyingColorFilter(colorResolvingCurrentColor(accentColor()));
+    auto resolvedAccentColor = colorResolvingCurrentColor(accentColor());
 
-    return colorResolvingCurrentColor(accentColor());
+    if (!resolvedAccentColor.isOpaque()) {
+        auto computedCanvasColor = RenderTheme::singleton().systemColor(CSSValueCanvas, styleColorOptions);
+        resolvedAccentColor = blendSourceOver(computedCanvasColor, resolvedAccentColor);
+    }
+
+    if (hasAppleColorFilter())
+        return colorByApplyingColorFilter(resolvedAccentColor);
+
+    return resolvedAccentColor;
 }
 
-const BorderValue& RenderStyle::borderBefore() const
+Color RenderStyle::usedScrollbarThumbColor() const
 {
-    switch (writingMode()) {
-    case WritingMode::TopToBottom:
+    return WTF::switchOn(scrollbarColor(),
+        [&](const CSS::Keyword::Auto&) -> Color {
+        return { };
+        },
+        [&](const auto& parts) -> Color {
+    if (hasAppleColorFilter())
+                return colorByApplyingColorFilter(colorResolvingCurrentColor(parts.thumb));
+            return colorResolvingCurrentColor(parts.thumb);
+        }
+    );
+}
+
+Color RenderStyle::usedScrollbarTrackColor() const
+{
+    return WTF::switchOn(scrollbarColor(),
+        [&](const CSS::Keyword::Auto&) -> Color {
+        return { };
+        },
+        [&](const auto& parts) -> Color {
+    if (hasAppleColorFilter())
+                return colorByApplyingColorFilter(colorResolvingCurrentColor(parts.track));
+            return colorResolvingCurrentColor(parts.track);
+        }
+    );
+}
+
+const BorderValue& RenderStyle::borderBefore(const WritingMode writingMode) const
+{
+    switch (writingMode.blockDirection()) {
+    case FlowDirection::TopToBottom:
         return borderTop();
-    case WritingMode::BottomToTop:
+    case FlowDirection::BottomToTop:
         return borderBottom();
-    case WritingMode::LeftToRight:
+    case FlowDirection::LeftToRight:
         return borderLeft();
-    case WritingMode::RightToLeft:
+    case FlowDirection::RightToLeft:
         return borderRight();
     }
     ASSERT_NOT_REACHED();
     return borderTop();
 }
 
-const BorderValue& RenderStyle::borderAfter() const
+const BorderValue& RenderStyle::borderAfter(const WritingMode writingMode) const
 {
-    switch (writingMode()) {
-    case WritingMode::TopToBottom:
+    switch (writingMode.blockDirection()) {
+    case FlowDirection::TopToBottom:
         return borderBottom();
-    case WritingMode::BottomToTop:
+    case FlowDirection::BottomToTop:
         return borderTop();
-    case WritingMode::LeftToRight:
+    case FlowDirection::LeftToRight:
         return borderRight();
-    case WritingMode::RightToLeft:
+    case FlowDirection::RightToLeft:
         return borderLeft();
     }
     ASSERT_NOT_REACHED();
     return borderBottom();
 }
 
-const BorderValue& RenderStyle::borderStart() const
+const BorderValue& RenderStyle::borderStart(const WritingMode writingMode) const
 {
-    if (isHorizontalWritingMode())
-        return isLeftToRightDirection() ? borderLeft() : borderRight();
-    return isLeftToRightDirection() ? borderTop() : borderBottom();
+    if (writingMode.isHorizontal())
+        return writingMode.isInlineLeftToRight() ? borderLeft() : borderRight();
+    return writingMode.isInlineTopToBottom() ? borderTop() : borderBottom();
 }
 
-const BorderValue& RenderStyle::borderEnd() const
+const BorderValue& RenderStyle::borderEnd(const WritingMode writingMode) const
 {
-    if (isHorizontalWritingMode())
-        return isLeftToRightDirection() ? borderRight() : borderLeft();
-    return isLeftToRightDirection() ? borderBottom() : borderTop();
+    if (writingMode.isHorizontal())
+        return writingMode.isInlineLeftToRight() ? borderRight() : borderLeft();
+    return writingMode.isInlineTopToBottom() ? borderBottom() : borderTop();
 }
 
-float RenderStyle::borderBeforeWidth() const
+Style::LineWidth RenderStyle::borderBeforeWidth(const WritingMode writingMode) const
 {
-    switch (writingMode()) {
-    case WritingMode::TopToBottom:
+    switch (writingMode.blockDirection()) {
+    case FlowDirection::TopToBottom:
         return borderTopWidth();
-    case WritingMode::BottomToTop:
+    case FlowDirection::BottomToTop:
         return borderBottomWidth();
-    case WritingMode::LeftToRight:
+    case FlowDirection::LeftToRight:
         return borderLeftWidth();
-    case WritingMode::RightToLeft:
+    case FlowDirection::RightToLeft:
         return borderRightWidth();
     }
     ASSERT_NOT_REACHED();
     return borderTopWidth();
 }
 
-float RenderStyle::borderAfterWidth() const
+Style::LineWidth RenderStyle::borderAfterWidth(const WritingMode writingMode) const
 {
-    switch (writingMode()) {
-    case WritingMode::TopToBottom:
+    switch (writingMode.blockDirection()) {
+    case FlowDirection::TopToBottom:
         return borderBottomWidth();
-    case WritingMode::BottomToTop:
+    case FlowDirection::BottomToTop:
         return borderTopWidth();
-    case WritingMode::LeftToRight:
+    case FlowDirection::LeftToRight:
         return borderRightWidth();
-    case WritingMode::RightToLeft:
+    case FlowDirection::RightToLeft:
         return borderLeftWidth();
     }
     ASSERT_NOT_REACHED();
     return borderBottomWidth();
 }
 
-float RenderStyle::borderStartWidth() const
+Style::LineWidth RenderStyle::borderStartWidth(const WritingMode writingMode) const
 {
-    if (isHorizontalWritingMode())
-        return isLeftToRightDirection() ? borderLeftWidth() : borderRightWidth();
-    return isLeftToRightDirection() ? borderTopWidth() : borderBottomWidth();
+    if (writingMode.isHorizontal())
+        return writingMode.isInlineLeftToRight() ? borderLeftWidth() : borderRightWidth();
+    return writingMode.isInlineTopToBottom() ? borderTopWidth() : borderBottomWidth();
 }
 
-float RenderStyle::borderEndWidth() const
+Style::LineWidth RenderStyle::borderEndWidth(const WritingMode writingMode) const
 {
-    if (isHorizontalWritingMode())
-        return isLeftToRightDirection() ? borderRightWidth() : borderLeftWidth();
-    return isLeftToRightDirection() ? borderBottomWidth() : borderTopWidth();
+    if (writingMode.isHorizontal())
+        return writingMode.isInlineLeftToRight() ? borderRightWidth() : borderLeftWidth();
+    return writingMode.isInlineTopToBottom() ? borderBottomWidth() : borderTopWidth();
 }
 
-void RenderStyle::setMarginStart(Length&& margin)
+void RenderStyle::setMarginStart(Style::MarginEdge&& margin)
 {
-    if (isHorizontalWritingMode()) {
-        if (isLeftToRightDirection())
+    if (writingMode().isHorizontal()) {
+        if (writingMode().isInlineLeftToRight())
             setMarginLeft(WTFMove(margin));
         else
             setMarginRight(WTFMove(margin));
     } else {
-        if (isLeftToRightDirection())
+        if (writingMode().isInlineTopToBottom())
             setMarginTop(WTFMove(margin));
         else
             setMarginBottom(WTFMove(margin));
     }
 }
 
-void RenderStyle::setMarginEnd(Length&& margin)
+void RenderStyle::setMarginEnd(Style::MarginEdge&& margin)
 {
-    if (isHorizontalWritingMode()) {
-        if (isLeftToRightDirection())
+    if (writingMode().isHorizontal()) {
+        if (writingMode().isInlineLeftToRight())
             setMarginRight(WTFMove(margin));
         else
             setMarginLeft(WTFMove(margin));
     } else {
-        if (isLeftToRightDirection())
+        if (writingMode().isInlineTopToBottom())
             setMarginBottom(WTFMove(margin));
         else
             setMarginTop(WTFMove(margin));
     }
 }
 
-TextEmphasisMark RenderStyle::textEmphasisMark() const
+void RenderStyle::setMarginBefore(Style::MarginEdge&& margin)
 {
-    auto mark = static_cast<TextEmphasisMark>(m_rareInheritedData->textEmphasisMark);
-    if (mark != TextEmphasisMark::Auto)
-        return mark;
-    if (isHorizontalWritingMode())
-        return TextEmphasisMark::Dot;
-    return TextEmphasisMark::Sesame;
+    switch (writingMode().blockDirection()) {
+    case FlowDirection::TopToBottom:
+        return setMarginTop(WTFMove(margin));
+    case FlowDirection::BottomToTop:
+        return setMarginBottom(WTFMove(margin));
+    case FlowDirection::LeftToRight:
+        return setMarginLeft(WTFMove(margin));
+    case FlowDirection::RightToLeft:
+        return setMarginRight(WTFMove(margin));
+    }
+}
+
+void RenderStyle::setMarginAfter(Style::MarginEdge&& margin)
+{
+    switch (writingMode().blockDirection()) {
+    case FlowDirection::TopToBottom:
+        return setMarginBottom(WTFMove(margin));
+    case FlowDirection::BottomToTop:
+        return setMarginTop(WTFMove(margin));
+    case FlowDirection::LeftToRight:
+        return setMarginRight(WTFMove(margin));
+    case FlowDirection::RightToLeft:
+        return setMarginLeft(WTFMove(margin));
+    }
+}
+
+void RenderStyle::setPaddingStart(Style::PaddingEdge&& padding)
+{
+    if (writingMode().isHorizontal()) {
+        if (writingMode().isInlineLeftToRight())
+            setPaddingLeft(WTFMove(padding));
+        else
+            setPaddingRight(WTFMove(padding));
+    } else {
+        if (writingMode().isInlineTopToBottom())
+            setPaddingTop(WTFMove(padding));
+        else
+            setPaddingBottom(WTFMove(padding));
+    }
+}
+
+void RenderStyle::setPaddingEnd(Style::PaddingEdge&& padding)
+{
+    if (writingMode().isHorizontal()) {
+        if (writingMode().isInlineLeftToRight())
+            setPaddingRight(WTFMove(padding));
+        else
+            setPaddingLeft(WTFMove(padding));
+    } else {
+        if (writingMode().isInlineTopToBottom())
+            setPaddingBottom(WTFMove(padding));
+        else
+            setPaddingTop(WTFMove(padding));
+    }
+}
+
+void RenderStyle::setPaddingBefore(Style::PaddingEdge&& padding)
+{
+    switch (writingMode().blockDirection()) {
+    case FlowDirection::TopToBottom:
+        return setPaddingTop(WTFMove(padding));
+    case FlowDirection::BottomToTop:
+        return setPaddingBottom(WTFMove(padding));
+    case FlowDirection::LeftToRight:
+        return setPaddingLeft(WTFMove(padding));
+    case FlowDirection::RightToLeft:
+        return setPaddingRight(WTFMove(padding));
+    }
+}
+
+void RenderStyle::setPaddingAfter(Style::PaddingEdge&& padding)
+{
+    switch (writingMode().blockDirection()) {
+    case FlowDirection::TopToBottom:
+        return setPaddingBottom(WTFMove(padding));
+    case FlowDirection::BottomToTop:
+        return setPaddingTop(WTFMove(padding));
+    case FlowDirection::LeftToRight:
+        return setPaddingRight(WTFMove(padding));
+    case FlowDirection::RightToLeft:
+        return setPaddingLeft(WTFMove(padding));
+    }
 }
 
 #if ENABLE(TOUCH_EVENTS)
 
-Color RenderStyle::initialTapHighlightColor()
+Style::Color RenderStyle::initialTapHighlightColor()
 {
     return RenderTheme::tapHighlightColor();
 }
 
 #endif
 
+String RenderStyle::altFromContent() const
+{
+    if (auto* contentData = content().tryData())
+        return contentData->altText.value_or(nullString());
+    return { };
+}
+
 LayoutBoxExtent RenderStyle::imageOutsets(const NinePieceImage& image) const
 {
     return {
-        NinePieceImage::computeOutset(image.outset().top(), LayoutUnit(borderTopWidth())),
-        NinePieceImage::computeOutset(image.outset().right(), LayoutUnit(borderRightWidth())),
-        NinePieceImage::computeOutset(image.outset().bottom(), LayoutUnit(borderBottomWidth())),
-        NinePieceImage::computeOutset(image.outset().left(), LayoutUnit(borderLeftWidth()))
+        NinePieceImage::computeOutset(image.outset().top(), LayoutUnit(Style::evaluate(borderTopWidth()))),
+        NinePieceImage::computeOutset(image.outset().right(), LayoutUnit(Style::evaluate(borderRightWidth()))),
+        NinePieceImage::computeOutset(image.outset().bottom(), LayoutUnit(Style::evaluate(borderBottomWidth()))),
+        NinePieceImage::computeOutset(image.outset().left(), LayoutUnit(Style::evaluate(borderLeftWidth())))
     };
 }
 
 std::pair<FontOrientation, NonCJKGlyphOrientation> RenderStyle::fontAndGlyphOrientation()
 {
-    // FIXME: TextOrientationSideways should map to sideways-left in vertical-lr, which is not supported yet.
-
-    if (isHorizontalWritingMode())
+    if (!writingMode().isVerticalTypographic())
         return { FontOrientation::Horizontal, NonCJKGlyphOrientation::Mixed };
 
-    switch (textOrientation()) {
+    switch (writingMode().computedTextOrientation()) {
     case TextOrientation::Mixed:
         return { FontOrientation::Vertical, NonCJKGlyphOrientation::Mixed };
     case TextOrientation::Upright:
@@ -2525,214 +3177,294 @@ std::pair<FontOrientation, NonCJKGlyphOrientation> RenderStyle::fontAndGlyphOrie
 
 void RenderStyle::setBorderImageSource(RefPtr<StyleImage>&& image)
 {
-    if (m_surroundData->border.m_image.image() == image.get())
+    if (m_nonInheritedData->surroundData->border.m_image.image() == image.get())
         return;
-    m_surroundData.access().border.m_image.setImage(WTFMove(image));
+    m_nonInheritedData.access().surroundData.access().border.m_image.setImage(WTFMove(image));
 }
 
 void RenderStyle::setBorderImageSliceFill(bool fill)
 {
-    if (m_surroundData->border.m_image.fill() == fill)
+    if (m_nonInheritedData->surroundData->border.m_image.fill() == fill)
         return;
-    m_surroundData.access().border.m_image.setFill(fill);
+    m_nonInheritedData.access().surroundData.access().border.m_image.setFill(fill);
 }
 
-void RenderStyle::setBorderImageSlices(LengthBox&& slices)
+void RenderStyle::setBorderImageSlice(LengthBox&& slices)
 {
-    if (m_surroundData->border.m_image.imageSlices() == slices)
+    if (m_nonInheritedData->surroundData->border.m_image.imageSlices() == slices)
         return;
-    m_surroundData.access().border.m_image.setImageSlices(WTFMove(slices));
+    m_nonInheritedData.access().surroundData.access().border.m_image.setImageSlices(WTFMove(slices));
 }
 
 void RenderStyle::setBorderImageWidth(LengthBox&& slices)
 {
-    if (m_surroundData->border.m_image.borderSlices() == slices)
+    if (m_nonInheritedData->surroundData->border.m_image.borderSlices() == slices)
         return;
-    m_surroundData.access().border.m_image.setBorderSlices(WTFMove(slices));
+    m_nonInheritedData.access().surroundData.access().border.m_image.setBorderSlices(WTFMove(slices));
 }
 
 void RenderStyle::setBorderImageWidthOverridesBorderWidths(bool overridesBorderWidths)
 {
-    if (m_surroundData->border.m_image.overridesBorderWidths() == overridesBorderWidths)
+    if (m_nonInheritedData->surroundData->border.m_image.overridesBorderWidths() == overridesBorderWidths)
         return;
-    m_surroundData.access().border.m_image.setOverridesBorderWidths(overridesBorderWidths);
+    m_nonInheritedData.access().surroundData.access().border.m_image.setOverridesBorderWidths(overridesBorderWidths);
 }
 
 void RenderStyle::setBorderImageOutset(LengthBox&& outset)
 {
-    if (m_surroundData->border.m_image.outset() == outset)
+    if (m_nonInheritedData->surroundData->border.m_image.outset() == outset)
         return;
-    m_surroundData.access().border.m_image.setOutset(WTFMove(outset));
+    m_nonInheritedData.access().surroundData.access().border.m_image.setOutset(WTFMove(outset));
 }
 
 void RenderStyle::setBorderImageHorizontalRule(NinePieceImageRule rule)
 {
-    if (m_surroundData->border.m_image.horizontalRule() == rule)
+    if (m_nonInheritedData->surroundData->border.m_image.horizontalRule() == rule)
         return;
-    m_surroundData.access().border.m_image.setHorizontalRule(rule);
+    m_nonInheritedData.access().surroundData.access().border.m_image.setHorizontalRule(rule);
 }
 
 void RenderStyle::setBorderImageVerticalRule(NinePieceImageRule rule)
 {
-    if (m_surroundData->border.m_image.verticalRule() == rule)
+    if (m_nonInheritedData->surroundData->border.m_image.verticalRule() == rule)
         return;
-    m_surroundData.access().border.m_image.setVerticalRule(rule);
+    m_nonInheritedData.access().surroundData.access().border.m_image.setVerticalRule(rule);
 }
 
-void RenderStyle::setColumnStylesFromPaginationMode(const Pagination::Mode& paginationMode)
+void RenderStyle::setMaskBorderSource(RefPtr<StyleImage>&& image)
 {
-    if (paginationMode == Pagination::Unpaginated)
+    if (m_nonInheritedData.access().rareData.access().maskBorder.image() == image.get())
+        return;
+    m_nonInheritedData.access().rareData.access().maskBorder.setImage(WTFMove(image));
+}
+
+void RenderStyle::setMaskBorderSliceFill(bool fill)
+{
+    if (m_nonInheritedData->rareData->maskBorder.fill() == fill)
+        return;
+    m_nonInheritedData.access().rareData.access().maskBorder.setFill(fill);
+}
+
+void RenderStyle::setMaskBorderSlice(LengthBox&& slices)
+{
+    if (m_nonInheritedData->rareData->maskBorder.imageSlices() == slices)
+        return;
+    m_nonInheritedData.access().rareData.access().maskBorder.setImageSlices(WTFMove(slices));
+}
+
+void RenderStyle::setMaskBorderWidth(LengthBox&& slices)
+{
+    if (m_nonInheritedData->rareData->maskBorder.borderSlices() == slices)
+        return;
+    m_nonInheritedData.access().rareData.access().maskBorder.setBorderSlices(WTFMove(slices));
+}
+
+void RenderStyle::setMaskBorderOutset(LengthBox&& outset)
+{
+    if (m_nonInheritedData->rareData->maskBorder.outset() == outset)
+        return;
+    m_nonInheritedData.access().rareData.access().maskBorder.setOutset(WTFMove(outset));
+}
+
+void RenderStyle::setMaskBorderHorizontalRule(NinePieceImageRule rule)
+{
+    if (m_nonInheritedData->rareData->maskBorder.horizontalRule() == rule)
+        return;
+    m_nonInheritedData.access().rareData.access().maskBorder.setHorizontalRule(rule);
+}
+
+void RenderStyle::setMaskBorderVerticalRule(NinePieceImageRule rule)
+{
+    if (m_nonInheritedData->rareData->maskBorder.verticalRule() == rule)
+        return;
+    m_nonInheritedData.access().rareData.access().maskBorder.setVerticalRule(rule);
+}
+
+void RenderStyle::setColumnStylesFromPaginationMode(PaginationMode paginationMode)
+{
+    if (paginationMode == Pagination::Mode::Unpaginated)
         return;
 
     setColumnFill(ColumnFill::Auto);
 
     switch (paginationMode) {
-    case Pagination::LeftToRightPaginated:
+    case Pagination::Mode::LeftToRightPaginated:
         setColumnAxis(ColumnAxis::Horizontal);
-        if (isHorizontalWritingMode())
-            setColumnProgression(isLeftToRightDirection() ? ColumnProgression::Normal : ColumnProgression::Reverse);
+        if (writingMode().isHorizontal())
+            setColumnProgression(writingMode().isBidiLTR() ? ColumnProgression::Normal : ColumnProgression::Reverse);
         else
-            setColumnProgression(isFlippedBlocksWritingMode() ? ColumnProgression::Reverse : ColumnProgression::Normal);
+            setColumnProgression(writingMode().isBlockFlipped() ? ColumnProgression::Reverse : ColumnProgression::Normal);
         break;
-    case Pagination::RightToLeftPaginated:
+    case Pagination::Mode::RightToLeftPaginated:
         setColumnAxis(ColumnAxis::Horizontal);
-        if (isHorizontalWritingMode())
-            setColumnProgression(isLeftToRightDirection() ? ColumnProgression::Reverse : ColumnProgression::Normal);
+        if (writingMode().isHorizontal())
+            setColumnProgression(writingMode().isBidiLTR() ? ColumnProgression::Reverse : ColumnProgression::Normal);
         else
-            setColumnProgression(isFlippedBlocksWritingMode() ? ColumnProgression::Normal : ColumnProgression::Reverse);
+            setColumnProgression(writingMode().isBlockFlipped() ? ColumnProgression::Normal : ColumnProgression::Reverse);
         break;
-    case Pagination::TopToBottomPaginated:
+    case Pagination::Mode::TopToBottomPaginated:
         setColumnAxis(ColumnAxis::Vertical);
-        if (isHorizontalWritingMode())
-            setColumnProgression(isFlippedBlocksWritingMode() ? ColumnProgression::Reverse : ColumnProgression::Normal);
+        if (writingMode().isHorizontal())
+            setColumnProgression(writingMode().isBlockFlipped() ? ColumnProgression::Reverse : ColumnProgression::Normal);
         else
-            setColumnProgression(isLeftToRightDirection() ? ColumnProgression::Normal : ColumnProgression::Reverse);
+            setColumnProgression(writingMode().isBidiLTR() ? ColumnProgression::Normal : ColumnProgression::Reverse);
         break;
-    case Pagination::BottomToTopPaginated:
+    case Pagination::Mode::BottomToTopPaginated:
         setColumnAxis(ColumnAxis::Vertical);
-        if (isHorizontalWritingMode())
-            setColumnProgression(isFlippedBlocksWritingMode() ? ColumnProgression::Normal : ColumnProgression::Reverse);
+        if (writingMode().isHorizontal())
+            setColumnProgression(writingMode().isBlockFlipped() ? ColumnProgression::Normal : ColumnProgression::Reverse);
         else
-            setColumnProgression(isLeftToRightDirection() ? ColumnProgression::Reverse : ColumnProgression::Normal);
+            setColumnProgression(writingMode().isBidiLTR() ? ColumnProgression::Reverse : ColumnProgression::Normal);
         break;
-    case Pagination::Unpaginated:
+    case Pagination::Mode::Unpaginated:
         ASSERT_NOT_REACHED();
         break;
     }
 }
 
-void RenderStyle::deduplicateInheritedCustomProperties(const RenderStyle& other)
+void RenderStyle::deduplicateCustomProperties(const RenderStyle& other)
 {
-    auto& properties = const_cast<DataRef<StyleCustomPropertyData>&>(m_rareInheritedData->customProperties);
-    auto& otherProperties = other.m_rareInheritedData->customProperties;
-    if (properties.ptr() != otherProperties.ptr() && *properties == *otherProperties)
+    auto deduplicate = [&] <typename T> (const DataRef<T>& data, const DataRef<T>& otherData) {
+        auto& properties = const_cast<DataRef<Style::CustomPropertyData>&>(data->customProperties);
+        auto& otherProperties = otherData->customProperties;
+        if (properties.ptr() == otherProperties.ptr() || *properties != *otherProperties)
+            return;
         properties = otherProperties;
+    };
+
+    deduplicate(m_rareInheritedData, other.m_rareInheritedData);
+    deduplicate(m_nonInheritedData->rareData, other.m_nonInheritedData->rareData);
 }
 
-void RenderStyle::setInheritedCustomPropertyValue(const AtomString& name, Ref<CSSCustomPropertyValue>&& value)
+void RenderStyle::setCustomPropertyValue(Ref<const Style::CustomProperty>&& value, bool isInherited)
 {
-    auto* existingValue = m_rareInheritedData->customProperties->values.get(name);
-    if (existingValue && existingValue->equals(value.get()))
-        return;
-    m_rareInheritedData.access().customProperties.access().setCustomPropertyValue(name, WTFMove(value));
+    auto& name = value->name();
+    if (isInherited) {
+        if (auto* existingValue = m_rareInheritedData->customProperties->get(name); !existingValue || *existingValue != value.get())
+            m_rareInheritedData.access().customProperties.access().set(name, WTFMove(value));
+    } else {
+        if (auto* existingValue = m_nonInheritedData->rareData->customProperties->get(name); !existingValue || *existingValue != value.get())
+            m_nonInheritedData.access().rareData.access().customProperties.access().set(name, WTFMove(value));
+    }
 }
 
-void RenderStyle::setNonInheritedCustomPropertyValue(const AtomString& name, Ref<CSSCustomPropertyValue>&& value)
+const Style::CustomProperty* RenderStyle::customPropertyValue(const AtomString& name) const
 {
-    auto* existingValue = m_rareNonInheritedData->customProperties->values.get(name);
-    if (existingValue && existingValue->equals(value.get()))
-        return;
-    m_rareNonInheritedData.access().customProperties.access().setCustomPropertyValue(name, WTFMove(value));
+    for (auto* map : { &nonInheritedCustomProperties(), &inheritedCustomProperties() }) {
+        if (auto* value = map->get(name))
+            return value;
+    }
+    return nullptr;
 }
 
-const LengthBox& RenderStyle::scrollMargin() const
+bool RenderStyle::customPropertyValueEqual(const RenderStyle& other, const AtomString& name) const
 {
-    return m_rareNonInheritedData->scrollMargin;
+    if (&nonInheritedCustomProperties() == &other.nonInheritedCustomProperties() && &inheritedCustomProperties() == &other.inheritedCustomProperties())
+        return true;
+
+    auto* value = customPropertyValue(name);
+    auto* otherValue = other.customPropertyValue(name);
+    if (value == otherValue)
+        return true;
+    if (!value || !otherValue)
+        return false;
+    return *value == *otherValue;
 }
 
-const Length& RenderStyle::scrollMarginTop() const
+bool RenderStyle::customPropertiesEqual(const RenderStyle& other) const
 {
-    return scrollMargin().top();
+    return m_nonInheritedData->rareData->customProperties == other.m_nonInheritedData->rareData->customProperties
+        && m_rareInheritedData->customProperties == other.m_rareInheritedData->customProperties;
 }
 
-const Length& RenderStyle::scrollMarginBottom() const
+const Style::ScrollMarginBox& RenderStyle::scrollMarginBox() const
 {
-    return scrollMargin().bottom();
+    return m_nonInheritedData->rareData->scrollMargin;
 }
 
-const Length& RenderStyle::scrollMarginLeft() const
+const Style::ScrollMarginEdge& RenderStyle::scrollMarginTop() const
 {
-    return scrollMargin().left();
+    return scrollMarginBox().top();
 }
 
-const Length& RenderStyle::scrollMarginRight() const
+const Style::ScrollMarginEdge& RenderStyle::scrollMarginBottom() const
 {
-    return scrollMargin().right();
+    return scrollMarginBox().bottom();
 }
 
-void RenderStyle::setScrollMarginTop(Length&& length)
+const Style::ScrollMarginEdge& RenderStyle::scrollMarginLeft() const
 {
-    SET_VAR(m_rareNonInheritedData, scrollMargin.top(), WTFMove(length));
+    return scrollMarginBox().left();
 }
 
-void RenderStyle::setScrollMarginBottom(Length&& length)
+const Style::ScrollMarginEdge& RenderStyle::scrollMarginRight() const
 {
-    SET_VAR(m_rareNonInheritedData, scrollMargin.bottom(), WTFMove(length));
+    return scrollMarginBox().right();
 }
 
-void RenderStyle::setScrollMarginLeft(Length&& length)
+void RenderStyle::setScrollMarginTop(Style::ScrollMarginEdge&& edge)
 {
-    SET_VAR(m_rareNonInheritedData, scrollMargin.left(), WTFMove(length));
+    SET_NESTED_VAR(m_nonInheritedData, rareData, scrollMargin.top(), WTFMove(edge));
 }
 
-void RenderStyle::setScrollMarginRight(Length&& length)
+void RenderStyle::setScrollMarginBottom(Style::ScrollMarginEdge&& edge)
 {
-    SET_VAR(m_rareNonInheritedData, scrollMargin.right(), WTFMove(length));
+    SET_NESTED_VAR(m_nonInheritedData, rareData, scrollMargin.bottom(), WTFMove(edge));
 }
 
-const LengthBox& RenderStyle::scrollPadding() const
+void RenderStyle::setScrollMarginLeft(Style::ScrollMarginEdge&& edge)
 {
-    return m_rareNonInheritedData->scrollPadding;
+    SET_NESTED_VAR(m_nonInheritedData, rareData, scrollMargin.left(), WTFMove(edge));
 }
 
-const Length& RenderStyle::scrollPaddingTop() const
+void RenderStyle::setScrollMarginRight(Style::ScrollMarginEdge&& edge)
 {
-    return scrollPadding().top();
+    SET_NESTED_VAR(m_nonInheritedData, rareData, scrollMargin.right(), WTFMove(edge));
 }
 
-const Length& RenderStyle::scrollPaddingBottom() const
+const Style::ScrollPaddingBox& RenderStyle::scrollPaddingBox() const
 {
-    return scrollPadding().bottom();
+    return m_nonInheritedData->rareData->scrollPadding;
 }
 
-const Length& RenderStyle::scrollPaddingLeft() const
+const Style::ScrollPaddingEdge& RenderStyle::scrollPaddingTop() const
 {
-    return scrollPadding().left();
+    return scrollPaddingBox().top();
 }
 
-const Length& RenderStyle::scrollPaddingRight() const
+const Style::ScrollPaddingEdge& RenderStyle::scrollPaddingBottom() const
 {
-    return scrollPadding().right();
+    return scrollPaddingBox().bottom();
 }
 
-void RenderStyle::setScrollPaddingTop(Length&& length)
+const Style::ScrollPaddingEdge& RenderStyle::scrollPaddingLeft() const
 {
-    SET_VAR(m_rareNonInheritedData, scrollPadding.top(), WTFMove(length));
+    return scrollPaddingBox().left();
 }
 
-void RenderStyle::setScrollPaddingBottom(Length&& length)
+const Style::ScrollPaddingEdge& RenderStyle::scrollPaddingRight() const
 {
-    SET_VAR(m_rareNonInheritedData, scrollPadding.bottom(), WTFMove(length));
+    return scrollPaddingBox().right();
 }
 
-void RenderStyle::setScrollPaddingLeft(Length&& length)
+void RenderStyle::setScrollPaddingTop(Style::ScrollPaddingEdge&& edge)
 {
-    SET_VAR(m_rareNonInheritedData, scrollPadding.left(), WTFMove(length));
+    SET_NESTED_VAR(m_nonInheritedData, rareData, scrollPadding.top(), WTFMove(edge));
 }
 
-void RenderStyle::setScrollPaddingRight(Length&& length)
+void RenderStyle::setScrollPaddingBottom(Style::ScrollPaddingEdge&& edge)
 {
-    SET_VAR(m_rareNonInheritedData, scrollPadding.right(), WTFMove(length));
+    SET_NESTED_VAR(m_nonInheritedData, rareData, scrollPadding.bottom(), WTFMove(edge));
+}
+
+void RenderStyle::setScrollPaddingLeft(Style::ScrollPaddingEdge&& edge)
+{
+    SET_NESTED_VAR(m_nonInheritedData, rareData, scrollPadding.left(), WTFMove(edge));
+}
+
+void RenderStyle::setScrollPaddingRight(Style::ScrollPaddingEdge&& edge)
+{
+    SET_NESTED_VAR(m_nonInheritedData, rareData, scrollPadding.right(), WTFMove(edge));
 }
 
 ScrollSnapType RenderStyle::initialScrollSnapType()
@@ -2750,34 +3482,46 @@ ScrollSnapStop RenderStyle::initialScrollSnapStop()
     return ScrollSnapStop::Normal;
 }
 
-const ScrollSnapType RenderStyle::scrollSnapType() const
+ScrollSnapType RenderStyle::scrollSnapType() const
 {
-    return m_rareNonInheritedData->scrollSnapType;
+    return m_nonInheritedData->rareData->scrollSnapType;
 }
 
 const ScrollSnapAlign& RenderStyle::scrollSnapAlign() const
 {
-    return m_rareNonInheritedData->scrollSnapAlign;
+    return m_nonInheritedData->rareData->scrollSnapAlign;
 }
 
 ScrollSnapStop RenderStyle::scrollSnapStop() const
 {
-    return m_rareNonInheritedData->scrollSnapStop;
+    return m_nonInheritedData->rareData->scrollSnapStop;
 }
 
-void RenderStyle::setScrollSnapType(const ScrollSnapType type)
+bool RenderStyle::scrollSnapDataEquivalent(const RenderStyle& other) const
 {
-    SET_VAR(m_rareNonInheritedData, scrollSnapType, type);
+    if (m_nonInheritedData.ptr() == other.m_nonInheritedData.ptr()
+        || m_nonInheritedData->rareData.ptr() == other.m_nonInheritedData->rareData.ptr())
+        return true;
+
+    return m_nonInheritedData->rareData->scrollMargin == other.m_nonInheritedData->rareData->scrollMargin
+        && m_nonInheritedData->rareData->scrollSnapAlign == other.m_nonInheritedData->rareData->scrollSnapAlign
+        && m_nonInheritedData->rareData->scrollSnapStop == other.m_nonInheritedData->rareData->scrollSnapStop
+        && m_nonInheritedData->rareData->scrollSnapAlign == other.m_nonInheritedData->rareData->scrollSnapAlign;
+}
+
+void RenderStyle::setScrollSnapType(ScrollSnapType type)
+{
+    SET_NESTED_VAR(m_nonInheritedData, rareData, scrollSnapType, type);
 }
 
 void RenderStyle::setScrollSnapAlign(const ScrollSnapAlign& alignment)
 {
-    SET_VAR(m_rareNonInheritedData, scrollSnapAlign, alignment);
+    SET_NESTED_VAR(m_nonInheritedData, rareData, scrollSnapAlign, alignment);
 }
 
-void RenderStyle::setScrollSnapStop(const ScrollSnapStop stop)
+void RenderStyle::setScrollSnapStop(ScrollSnapStop stop)
 {
-    SET_VAR(m_rareNonInheritedData, scrollSnapStop, stop);
+    SET_NESTED_VAR(m_nonInheritedData, rareData, scrollSnapStop, stop);
 }
 
 bool RenderStyle::hasSnapPosition() const
@@ -2786,73 +3530,102 @@ bool RenderStyle::hasSnapPosition() const
     return alignment.blockAlign != ScrollSnapAxisAlignType::None || alignment.inlineAlign != ScrollSnapAxisAlignType::None;
 }
 
+TextEdge RenderStyle::textBoxEdge() const
+{
+    return m_rareInheritedData->textBoxEdge;
+}
+
+void RenderStyle::setTextBoxEdge(TextEdge value)
+{
+    SET_VAR(m_rareInheritedData, textBoxEdge, value);
+}
+
+TextEdge RenderStyle::initialTextBoxEdge()
+{
+    return { TextEdgeType::Auto, TextEdgeType::Auto };
+}
+
+TextEdge RenderStyle::lineFitEdge() const
+{
+    return m_rareInheritedData->lineFitEdge;
+}
+
+void RenderStyle::setLineFitEdge(TextEdge value)
+{
+    SET_VAR(m_rareInheritedData, lineFitEdge, value);
+}
+
+TextEdge RenderStyle::initialLineFitEdge()
+{
+    return { TextEdgeType::Leading, TextEdgeType::Leading };
+}
+
 bool RenderStyle::hasReferenceFilterOnly() const
 {
     if (!hasFilter())
         return false;
-    auto& filterOperations = m_rareNonInheritedData->filter->operations;
-    return filterOperations.size() == 1 && filterOperations.at(0)->type() == FilterOperation::REFERENCE;
+    auto& filterOperations = m_nonInheritedData->miscData->filter->operations;
+    return filterOperations.size() == 1 && filterOperations.at(0)->type() == FilterOperation::Type::Reference;
 }
 
-float RenderStyle::outlineWidth() const
+Style::LineWidth RenderStyle::outlineWidth() const
 {
-    if (m_backgroundData->outline.style() == BorderStyle::None)
-        return 0;
-    if (outlineStyleIsAuto() == OutlineIsAuto::On)
-        return std::max(m_backgroundData->outline.width(), RenderTheme::platformFocusRingWidth());
-    return m_backgroundData->outline.width();
+    auto& outline = m_nonInheritedData->backgroundData->outline;
+    if (outline.style() == OutlineStyle::None)
+        return 0_css_px;
+    if (outlineStyle() == OutlineStyle::Auto)
+        return Style::LineWidth { std::max(Style::evaluate(outline.width()), RenderTheme::platformFocusRingWidth()) };
+    return outline.width();
 }
 
-float RenderStyle::outlineOffset() const
+Style::Length<> RenderStyle::outlineOffset() const
 {
-    if (outlineStyleIsAuto() == OutlineIsAuto::On)
-        return (m_backgroundData->outline.offset() + RenderTheme::platformFocusRingOffset(outlineWidth()));
-    return m_backgroundData->outline.offset();
+    auto& outline = m_nonInheritedData->backgroundData->outline;
+    if (outlineStyle() == OutlineStyle::Auto)
+        return Style::Length<> { static_cast<float>(Style::evaluate(outline.offset()) + RenderTheme::platformFocusRingOffset(Style::evaluate(outline.width()))) };
+    return outline.offset();
+}
+
+float RenderStyle::outlineSize() const
+{
+    return std::max<float>(0, Style::evaluate(outlineWidth()) + Style::evaluate(outlineOffset()));
+}
+
+CheckedRef<const FontCascade> RenderStyle::checkedFontCascade() const
+{
+    return fontCascade();
 }
 
 bool RenderStyle::shouldPlaceVerticalScrollbarOnLeft() const
 {
-    return (!isLeftToRightDirection() && isHorizontalWritingMode()) || writingMode() == WritingMode::RightToLeft;
+    return !writingMode().isAnyLeftToRight();
 }
 
-Vector<PaintType, 3> RenderStyle::paintTypesForPaintOrder(PaintOrder order)
+std::span<const PaintType, 3> RenderStyle::paintTypesForPaintOrder(PaintOrder order)
 {
-    Vector<PaintType, 3> paintOrder;
+    static constexpr std::array fill { PaintType::Fill, PaintType::Stroke, PaintType::Markers };
+    static constexpr std::array fillMarkers { PaintType::Fill, PaintType::Markers, PaintType::Stroke };
+    static constexpr std::array stroke { PaintType::Stroke, PaintType::Fill, PaintType::Markers };
+    static constexpr std::array strokeMarkers { PaintType::Stroke, PaintType::Markers, PaintType::Fill };
+    static constexpr std::array markers { PaintType::Markers, PaintType::Fill, PaintType::Stroke };
+    static constexpr std::array markersStroke { PaintType::Markers, PaintType::Stroke, PaintType::Fill };
     switch (order) {
     case PaintOrder::Normal:
-        FALLTHROUGH;
     case PaintOrder::Fill:
-        paintOrder.append(PaintType::Fill);
-        paintOrder.append(PaintType::Stroke);
-        paintOrder.append(PaintType::Markers);
-        break;
+        return fill;
     case PaintOrder::FillMarkers:
-        paintOrder.append(PaintType::Fill);
-        paintOrder.append(PaintType::Markers);
-        paintOrder.append(PaintType::Stroke);
-        break;
+        return fillMarkers;
     case PaintOrder::Stroke:
-        paintOrder.append(PaintType::Stroke);
-        paintOrder.append(PaintType::Fill);
-        paintOrder.append(PaintType::Markers);
-        break;
+        return stroke;
     case PaintOrder::StrokeMarkers:
-        paintOrder.append(PaintType::Stroke);
-        paintOrder.append(PaintType::Markers);
-        paintOrder.append(PaintType::Fill);
-        break;
+        return strokeMarkers;
     case PaintOrder::Markers:
-        paintOrder.append(PaintType::Markers);
-        paintOrder.append(PaintType::Fill);
-        paintOrder.append(PaintType::Stroke);
-        break;
+        return markers;
     case PaintOrder::MarkersStroke:
-        paintOrder.append(PaintType::Markers);
-        paintOrder.append(PaintType::Stroke);
-        paintOrder.append(PaintType::Fill);
-        break;
+        return markersStroke;
     };
-    return paintOrder;
+    ASSERT_NOT_REACHED();
+    return fill;
 }
 
 float RenderStyle::computedStrokeWidth(const IntSize& viewportSize) const
@@ -2861,83 +3634,79 @@ float RenderStyle::computedStrokeWidth(const IntSize& viewportSize) const
     // Since there will be no visible stroke when stroke-color is not specified (transparent by default), we fall
     // back to the legacy Webkit text stroke combination in that case.
     if (!hasExplicitlySetStrokeColor())
-        return textStrokeWidth();
+        return Style::evaluate(textStrokeWidth());
 
-    const Length& length = strokeWidth();
-
-    if (length.isPercent()) {
+    return WTF::switchOn(strokeWidth(),
+        [&](const Style::StrokeWidth::Fixed& fixedStrokeWidth) -> float {
+            return fixedStrokeWidth.value;
+        },
+        [&](const Style::StrokeWidth::Percentage& percentageStrokeWidth) -> float {
         // According to the spec, https://drafts.fxtf.org/paint/#stroke-width, the percentage is relative to the scaled viewport size.
         // The scaled viewport size is the geometric mean of the viewport width and height.
-        ExceptionOr<float> result = length.value() * (viewportSize.width() + viewportSize.height()) / 200.0f;
-        if (result.hasException())
-            return 0;
-        return result.releaseReturnValue();
+            return percentageStrokeWidth.value * (viewportSize.width() + viewportSize.height()) / 200.0f;
+        },
+        [&](const Style::StrokeWidth::Calc& calcStrokeWidth) -> float {
+            // FIXME: It is almost certainly wrong that calc and percentage are being handled differently - https://bugs.webkit.org/show_bug.cgi?id=296482
+            return Style::evaluate(calcStrokeWidth, viewportSize.width());
     }
-
-    if (length.isAuto() || !length.isSpecified())
-        return 0;
-
-    return floatValueForLength(length, viewportSize.width());
+    );
 }
 
 bool RenderStyle::hasPositiveStrokeWidth() const
 {
     if (!hasExplicitlySetStrokeWidth())
-        return textStrokeWidth() > 0;
-
+        return textStrokeWidth().isPositive();
     return strokeWidth().isPositive();
 }
 
 Color RenderStyle::computedStrokeColor() const
 {
-    return visitedDependentColor(effectiveStrokeColorProperty());
+    return visitedDependentColor(usedStrokeColorProperty());
 }
 
-UsedClear RenderStyle::usedClear(const RenderObject& renderer)
+UsedClear RenderStyle::usedClear(const RenderElement& renderer)
 {
-    auto computedValue = renderer.style().clear();
-    switch (computedValue) {
+    auto computedClear = renderer.style().clear();
+    auto writingMode = renderer.containingBlock()->writingMode();
+    switch (computedClear) {
     case Clear::None:
         return UsedClear::None;
-    case Clear::Left:
-        return UsedClear::Left;
-    case Clear::Right:
-        return UsedClear::Right;
     case Clear::Both:
         return UsedClear::Both;
+    case Clear::Left:
+        return writingMode.isLogicalLeftLineLeft() ? UsedClear::Left : UsedClear::Right;
+    case Clear::Right:
+        return writingMode.isLogicalLeftLineLeft() ? UsedClear::Right : UsedClear::Left;
     case Clear::InlineStart:
+        return writingMode.isLogicalLeftInlineStart() ? UsedClear::Left : UsedClear::Right;
     case Clear::InlineEnd:
-        auto containingBlockDirection = renderer.containingBlock()->style().direction();
-        if (containingBlockDirection == TextDirection::RTL)
-            return computedValue == Clear::InlineStart ? UsedClear::Right : UsedClear::Left;
-        return computedValue == Clear::InlineStart ? UsedClear::Left : UsedClear::Right;
+        return writingMode.isLogicalLeftInlineStart() ? UsedClear::Right : UsedClear::Left;
     }
 
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-UsedFloat RenderStyle::usedFloat(const RenderObject& renderer)
+UsedFloat RenderStyle::usedFloat(const RenderElement& renderer)
 {
-    auto computedValue = renderer.style().floating();
-    switch (computedValue) {
+    auto computedFloat = renderer.style().floating();
+    auto writingMode = renderer.containingBlock()->writingMode();
+    switch (computedFloat) {
     case Float::None:
         return UsedFloat::None;
     case Float::Left:
-        return UsedFloat::Left;
+        return writingMode.isLogicalLeftLineLeft() ? UsedFloat::Left : UsedFloat::Right;
     case Float::Right:
-        return UsedFloat::Right;
+        return writingMode.isLogicalLeftLineLeft() ? UsedFloat::Right : UsedFloat::Left;
     case Float::InlineStart:
+        return writingMode.isLogicalLeftInlineStart() ? UsedFloat::Left : UsedFloat::Right;
     case Float::InlineEnd:
-        auto containingBlockDirection = renderer.containingBlock()->style().direction();
-        if (containingBlockDirection == TextDirection::RTL)
-            return computedValue == Float::InlineStart ? UsedFloat::Right : UsedFloat::Left;
-        return computedValue == Float::InlineStart ? UsedFloat::Left : UsedFloat::Right;
+        return writingMode.isLogicalLeftInlineStart() ? UsedFloat::Right : UsedFloat::Left;
     }
 
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-UserSelect RenderStyle::effectiveUserSelect() const
+UserSelect RenderStyle::usedUserSelect() const
 {
     if (effectiveInert())
         return UserSelect::None;
@@ -2949,4 +3718,143 @@ UserSelect RenderStyle::effectiveUserSelect() const
     return value;
 }
 
+const FixedVector<Style::PositionTryFallback>& RenderStyle::positionTryFallbacks() const
+{
+    return m_nonInheritedData->rareData->positionTryFallbacks;
+}
+
+void RenderStyle::setPositionTryFallbacks(FixedVector<Style::PositionTryFallback>&& fallbacks)
+{
+    SET_NESTED_VAR(m_nonInheritedData, rareData, positionTryFallbacks, WTFMove(fallbacks));
+}
+
+std::optional<Style::PseudoElementIdentifier> RenderStyle::pseudoElementIdentifier() const
+{
+    if (pseudoElementType() == PseudoId::None)
+        return { };
+    return Style::PseudoElementIdentifier { pseudoElementType(), pseudoElementNameArgument() };
+}
+
+void RenderStyle::adjustScrollTimelines()
+{
+    auto& names = scrollTimelineNames();
+    if (names.isNone() && scrollTimelines().isEmpty())
+        return;
+
+    auto& axes = scrollTimelineAxes();
+    auto numberOfAxes = axes.size();
+    ASSERT(numberOfAxes > 0);
+
+    m_nonInheritedData.access().rareData.access().scrollTimelines = { FixedVector<Ref<ScrollTimeline>>::createWithSizeFromGenerator(names.size(), [&](auto i) {
+        return ScrollTimeline::create(names[i].value.value, axes[i % numberOfAxes]);
+    }) };
+}
+
+void RenderStyle::adjustViewTimelines()
+{
+    auto& names = viewTimelineNames();
+    if (names.isNone() && viewTimelines().isEmpty())
+        return;
+
+    auto& axes = viewTimelineAxes();
+    auto numberOfAxes = axes.size();
+    ASSERT(numberOfAxes > 0);
+
+    auto& insets = viewTimelineInsets();
+    auto numberOfInsets = insets.size();
+    ASSERT(numberOfInsets > 0);
+
+    m_nonInheritedData.access().rareData.access().viewTimelines = { FixedVector<Ref<ViewTimeline>>::createWithSizeFromGenerator(names.size(), [&](auto i) {
+        return ViewTimeline::create(names[i].value.value, axes[i % numberOfAxes], insets[i % numberOfInsets]);
+    }) };
+}
+
+#if !LOG_DISABLED
+void RenderStyle::NonInheritedFlags::dumpDifferences(TextStream& ts, const NonInheritedFlags& other) const
+{
+    if (*this == other)
+        return;
+
+    LOG_IF_DIFFERENT_WITH_CAST(DisplayType, effectiveDisplay);
+    LOG_IF_DIFFERENT_WITH_CAST(DisplayType, originalDisplay);
+    LOG_IF_DIFFERENT_WITH_CAST(Overflow, overflowX);
+    LOG_IF_DIFFERENT_WITH_CAST(Overflow, overflowY);
+    LOG_IF_DIFFERENT_WITH_CAST(Clear, clear);
+    LOG_IF_DIFFERENT_WITH_CAST(PositionType, position);
+    LOG_IF_DIFFERENT_WITH_CAST(UnicodeBidi, unicodeBidi);
+    LOG_IF_DIFFERENT_WITH_CAST(Float, floating);
+
+    LOG_IF_DIFFERENT(usesViewportUnits);
+    LOG_IF_DIFFERENT(usesContainerUnits);
+    LOG_IF_DIFFERENT(useTreeCountingFunctions);
+
+    LOG_IF_DIFFERENT_WITH_CAST(TextDecorationLine, textDecorationLine);
+
+    LOG_IF_DIFFERENT(hasExplicitlyInheritedProperties);
+    LOG_IF_DIFFERENT(disallowsFastPathInheritance);
+
+    LOG_IF_DIFFERENT(emptyState);
+    LOG_IF_DIFFERENT(firstChildState);
+    LOG_IF_DIFFERENT(lastChildState);
+    LOG_IF_DIFFERENT(isLink);
+
+    LOG_IF_DIFFERENT_WITH_CAST(PseudoId, pseudoElementType);
+    LOG_IF_DIFFERENT_WITH_CAST(unsigned, pseudoBits);
+}
+
+void RenderStyle::InheritedFlags::dumpDifferences(TextStream& ts, const InheritedFlags& other) const
+{
+    if (*this == other)
+        return;
+
+    LOG_IF_DIFFERENT(writingMode);
+
+    LOG_IF_DIFFERENT_WITH_CAST(WhiteSpaceCollapse, whiteSpaceCollapse);
+    LOG_IF_DIFFERENT_WITH_CAST(TextWrapMode, textWrapMode);
+    LOG_IF_DIFFERENT_WITH_CAST(TextAlignMode, textAlign);
+    LOG_IF_DIFFERENT_WITH_CAST(TextWrapStyle, textWrapStyle);
+
+    LOG_RAW_OPTIONSET_IF_DIFFERENT(TextTransform, textTransform);
+    LOG_RAW_OPTIONSET_IF_DIFFERENT(TextDecorationLine, textDecorationLineInEffect);
+
+    LOG_IF_DIFFERENT_WITH_CAST(PointerEvents, pointerEvents);
+    LOG_IF_DIFFERENT_WITH_CAST(Visibility, visibility);
+    LOG_IF_DIFFERENT_WITH_CAST(CursorType, cursorType);
+
+#if ENABLE(CURSOR_VISIBILITY)
+    LOG_IF_DIFFERENT_WITH_CAST(CursorVisibility, cursorVisibility);
+#endif
+
+    LOG_IF_DIFFERENT_WITH_CAST(ListStylePosition, listStylePosition);
+    LOG_IF_DIFFERENT_WITH_CAST(EmptyCell, emptyCells);
+    LOG_IF_DIFFERENT_WITH_CAST(BorderCollapse, borderCollapse);
+    LOG_IF_DIFFERENT_WITH_CAST(CaptionSide, captionSide);
+    LOG_IF_DIFFERENT_WITH_CAST(BoxDirection, boxDirection);
+    LOG_IF_DIFFERENT_WITH_CAST(Order, rtlOrdering);
+    LOG_IF_DIFFERENT_WITH_CAST(bool, hasExplicitlySetColor);
+    LOG_IF_DIFFERENT_WITH_CAST(PrintColorAdjust, printColorAdjust);
+    LOG_IF_DIFFERENT_WITH_CAST(InsideLink, insideLink);
+
+#if ENABLE(TEXT_AUTOSIZING)
+    LOG_IF_DIFFERENT_WITH_CAST(unsigned, autosizeStatus);
+#endif
+}
+
+void RenderStyle::dumpDifferences(TextStream& ts, const RenderStyle& other) const
+{
+    m_nonInheritedData->dumpDifferences(ts, *other.m_nonInheritedData);
+    m_nonInheritedFlags.dumpDifferences(ts, other.m_nonInheritedFlags);
+
+    m_rareInheritedData->dumpDifferences(ts, *other.m_rareInheritedData);
+    m_inheritedData->dumpDifferences(ts, *other.m_inheritedData);
+    m_inheritedFlags.dumpDifferences(ts, other.m_inheritedFlags);
+
+    m_svgStyle->dumpDifferences(ts, other.m_svgStyle);
+}
+#endif
+
+
 } // namespace WebCore
+
+#undef SET_VAR
+#undef SET_NESTED_VAR

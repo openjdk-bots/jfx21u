@@ -2,7 +2,7 @@
  *  Copyright (C) 2000 Harri Porten (porten@kde.org)
  *  Copyright (c) 2000 Daniel Molkentin (molkentin@kde.org)
  *  Copyright (c) 2000 Stefan Schimanski (schimmi@kde.org)
- *  Copyright (C) 2003-2022 Apple Inc.
+ *  Copyright (C) 2003-2025 Apple Inc. All rights reserved.
  *  Copyright (C) 2008 Nokia Corporation and/or its subsidiary(-ies)
  *
  *  This library is free software; you can redistribute it and/or
@@ -23,23 +23,26 @@
 #include "config.h"
 #include "Navigator.h"
 
+#include "BadgeClient.h"
 #include "Chrome.h"
 #include "CookieJar.h"
 #include "DOMMimeType.h"
 #include "DOMMimeTypeArray.h"
 #include "DOMPlugin.h"
 #include "DOMPluginArray.h"
-#include "DeprecatedGlobalSettings.h"
 #include "Document.h"
-#include "FeaturePolicy.h"
-#include "Frame.h"
+#include "DocumentInlines.h"
 #include "FrameLoader.h"
-#include "FrameLoaderClient.h"
 #include "GPU.h"
 #include "Geolocation.h"
 #include "JSDOMPromiseDeferred.h"
 #include "LoaderStrategy.h"
+#include "LocalFrame.h"
+#include "LocalFrameLoaderClient.h"
+#include "LocalizedStrings.h"
+#include "NavigatorUAData.h"
 #include "Page.h"
+#include "PermissionsPolicy.h"
 #include "PlatformStrategies.h"
 #include "PluginData.h"
 #include "Quirks.h"
@@ -50,18 +53,20 @@
 #include "ShareData.h"
 #include "ShareDataReader.h"
 #include "SharedBuffer.h"
-#include <wtf/IsoMallocInlines.h>
+#include <JavaScriptCore/ConsoleTypes.h>
 #include <wtf/Language.h>
+#include <wtf/RunLoop.h>
 #include <wtf/StdLibExtras.h>
+#include <wtf/TZoneMallocInlines.h>
 #include <wtf/WeakPtr.h>
 
 namespace WebCore {
 
-WTF_MAKE_ISO_ALLOCATED_IMPL(Navigator);
+WTF_MAKE_TZONE_OR_ISO_ALLOCATED_IMPL(Navigator);
 
-Navigator::Navigator(ScriptExecutionContext* context, DOMWindow& window)
+Navigator::Navigator(ScriptExecutionContext* context, LocalDOMWindow& window)
     : NavigatorBase(context)
-    , DOMWindowProperty(&window)
+    , LocalDOMWindowProperty(&window)
 {
 }
 
@@ -69,21 +74,21 @@ Navigator::~Navigator() = default;
 
 String Navigator::appVersion() const
 {
-    auto* frame = this->frame();
+    RefPtr frame = this->frame();
     if (!frame)
         return String();
-    if (DeprecatedGlobalSettings::webAPIStatisticsEnabled())
-        ResourceLoadObserver::shared().logNavigatorAPIAccessed(*frame->document(), ResourceLoadStatistics::NavigatorAPI::AppVersion);
+    if (frame->settings().webAPIStatisticsEnabled())
+        ResourceLoadObserver::shared().logNavigatorAPIAccessed(*frame->protectedDocument(), NavigatorAPIsAccessed::AppVersion);
     return NavigatorBase::appVersion();
 }
 
 const String& Navigator::userAgent() const
 {
-    auto* frame = this->frame();
+    RefPtr frame = this->frame();
     if (!frame || !frame->page())
         return m_userAgent;
-    if (DeprecatedGlobalSettings::webAPIStatisticsEnabled())
-        ResourceLoadObserver::shared().logNavigatorAPIAccessed(*frame->document(), ResourceLoadStatistics::NavigatorAPI::UserAgent);
+    if (frame->settings().webAPIStatisticsEnabled())
+        ResourceLoadObserver::shared().logNavigatorAPIAccessed(*frame->protectedDocument(), NavigatorAPIsAccessed::UserAgent);
     if (m_userAgent.isNull())
         m_userAgent = frame->loader().userAgent(frame->document()->url());
     return m_userAgent;
@@ -91,7 +96,7 @@ const String& Navigator::userAgent() const
 
 String Navigator::platform() const
 {
-    auto* frame = this->frame();
+    RefPtr frame = this->frame();
     if (!frame || !frame->page())
         return m_platform;
 
@@ -129,7 +134,7 @@ static std::optional<URL> shareableURLForShareData(ScriptExecutionContext& conte
 
 static bool validateWebSharePolicy(Document& document)
 {
-    return isFeaturePolicyAllowedByDocumentAndAllOwners(FeaturePolicy::Type::WebShare, document, LogFeaturePolicyFailure::Yes);
+    return PermissionsPolicy::isFeatureEnabled(PermissionsPolicy::Feature::WebShare, document);
 }
 
 bool Navigator::canShare(Document& document, const ShareData& data)
@@ -137,11 +142,7 @@ bool Navigator::canShare(Document& document, const ShareData& data)
     if (!document.isFullyActive() || !validateWebSharePolicy(document))
         return false;
 
-#if ENABLE(FILE_SHARE)
     bool hasShareableFiles = document.settings().webShareFileAPIEnabled() && !data.files.isEmpty();
-#else
-    bool hasShareableFiles = false;
-#endif
 
     if (data.title.isNull() && data.text.isNull() && data.url.isNull() && !hasShareableFiles)
         return false;
@@ -152,28 +153,28 @@ bool Navigator::canShare(Document& document, const ShareData& data)
 void Navigator::share(Document& document, const ShareData& data, Ref<DeferredPromise>&& promise)
 {
     if (!document.isFullyActive()) {
-        promise->reject(InvalidStateError);
+        promise->reject(ExceptionCode::InvalidStateError);
         return;
     }
 
     if (!validateWebSharePolicy(document)) {
-        promise->reject(NotAllowedError, "Third-party iframes are not allowed to call share() unless explicitly allowed via Feature-Policy (web-share)"_s);
+        promise->reject(ExceptionCode::NotAllowedError, "Third-party iframes are not allowed to call share() unless explicitly allowed via Feature-Policy (web-share)"_s);
         return;
     }
 
     if (m_hasPendingShare) {
-        promise->reject(NotAllowedError);
+        promise->reject(ExceptionCode::InvalidStateError, "share() is already in progress"_s);
         return;
     }
 
-    auto* window = this->window();
+    RefPtr window = this->window();
     if (!window || !window->consumeTransientActivation()) {
-        promise->reject(NotAllowedError);
+        promise->reject(ExceptionCode::NotAllowedError);
         return;
     }
 
     if (!canShare(document, data)) {
-        promise->reject(TypeError);
+        promise->reject(ExceptionCode::TypeError);
         return;
     }
 
@@ -182,8 +183,8 @@ void Navigator::share(Document& document, const ShareData& data, Ref<DeferredPro
         data,
         url,
         { },
+        ShareDataOriginator::Web,
     };
-#if ENABLE(FILE_SHARE)
     if (document.settings().webShareFileAPIEnabled() && !data.files.isEmpty()) {
         if (m_loader)
             m_loader->cancel();
@@ -194,7 +195,6 @@ void Navigator::share(Document& document, const ShareData& data, Ref<DeferredPro
         m_loader->start(&document, WTFMove(shareData));
         return;
     }
-#endif
     this->showShareData(shareData, WTFMove(promise));
 }
 
@@ -205,26 +205,49 @@ void Navigator::showShareData(ExceptionOr<ShareDataWithParsedURL&> readData, Ref
         return;
     }
 
-    auto* frame = this->frame();
+    RefPtr frame = this->frame();
     if (!frame || !frame->page())
         return;
 
+    m_hasPendingShare = true;
+
     if (frame->page()->isControlledByAutomation()) {
+        RunLoop::mainSingleton().dispatch([promise = WTFMove(promise), weakThis = WeakPtr { *this }] {
+            if (weakThis)
+                weakThis->m_hasPendingShare = false;
         promise->resolve();
+        });
         return;
     }
 
-    m_hasPendingShare = true;
     auto shareData = readData.returnValue();
 
-    frame->page()->chrome().showShareSheet(shareData, [promise = WTFMove(promise), this] (bool completed) {
-        m_hasPendingShare = false;
+    frame->page()->chrome().showShareSheet(WTFMove(shareData), [promise = WTFMove(promise), weakThis = WeakPtr { *this }] (bool completed) {
+        if (weakThis)
+            weakThis->m_hasPendingShare = false;
         if (completed) {
             promise->resolve();
             return;
         }
-        promise->reject(Exception { AbortError, "Abort due to cancellation of share."_s });
+        promise->reject(Exception { ExceptionCode::AbortError, "Abort due to cancellation of share."_s });
     });
+}
+
+// https://html.spec.whatwg.org/multipage/system-state.html#pdf-viewing-support
+// Section 8.9.1.6 states that if pdfViewerEnabled is true, we must return a list
+// of exactly five PDF view plugins, in a particular order.
+constexpr ASCIILiteral genericPDFViewerName { "PDF Viewer"_s };
+
+static const Vector<String>& dummyPDFPluginNames()
+{
+    static NeverDestroyed<Vector<String>> dummyPluginNames(std::initializer_list<String> {
+        genericPDFViewerName,
+        "Chrome PDF Viewer"_s,
+        "Chromium PDF Viewer"_s,
+        "Microsoft Edge PDF Viewer"_s,
+        "WebKit built-in PDF"_s,
+    });
+    return dummyPluginNames;
 }
 
 void Navigator::initializePluginAndMimeTypeArrays()
@@ -232,127 +255,214 @@ void Navigator::initializePluginAndMimeTypeArrays()
     if (m_plugins)
         return;
 
-    auto* frame = this->frame();
-    if (!frame || !frame->page()) {
+    RefPtr frame = this->frame();
+    bool needsEmptyNavigatorPluginsQuirk = frame && frame->document() && frame->document()->quirks().shouldNavigatorPluginsBeEmpty();
+    if (!frame || !frame->page() || needsEmptyNavigatorPluginsQuirk) {
+        if (needsEmptyNavigatorPluginsQuirk)
+            frame->protectedDocument()->addConsoleMessage(MessageSource::Other, MessageLevel::Info, "QUIRK: Navigator plugins / mimeTypes empty on marcus.com. More information at https://bugs.webkit.org/show_bug.cgi?id=248798"_s);
         m_plugins = DOMPluginArray::create(*this);
         m_mimeTypes = DOMMimeTypeArray::create(*this);
         return;
     }
 
-    auto [publiclyVisiblePlugins, additionalWebVisiblePlugins] = frame->page()->pluginData().publiclyVisiblePluginsAndAdditionalWebVisiblePlugins();
-
-    Vector<Ref<DOMPlugin>> publiclyVisibleDOMPlugins;
-    Vector<Ref<DOMPlugin>> additionalWebVisibleDOMPlugins;
-    Vector<Ref<DOMMimeType>> webVisibleDOMMimeTypes;
-
-    publiclyVisibleDOMPlugins.reserveInitialCapacity(publiclyVisiblePlugins.size());
-    for (auto& plugin : publiclyVisiblePlugins) {
-        auto wrapper = DOMPlugin::create(*this, plugin);
-        webVisibleDOMMimeTypes.appendVector(wrapper->mimeTypes());
-        publiclyVisibleDOMPlugins.uncheckedAppend(WTFMove(wrapper));
+    m_pdfViewerEnabled = frame->loader().client().canShowMIMEType("application/pdf"_s);
+    if (!m_pdfViewerEnabled) {
+        m_plugins = DOMPluginArray::create(*this);
+        m_mimeTypes = DOMMimeTypeArray::create(*this);
+        return;
     }
 
-    additionalWebVisibleDOMPlugins.reserveInitialCapacity(additionalWebVisiblePlugins.size());
-    for (auto& plugin : additionalWebVisiblePlugins) {
-        auto wrapper = DOMPlugin::create(*this, plugin);
-        webVisibleDOMMimeTypes.appendVector(wrapper->mimeTypes());
-        additionalWebVisibleDOMPlugins.uncheckedAppend(WTFMove(wrapper));
+    // macOS uses a PDF Plugin (which may be disabled). Other ports handle PDF's through native
+    // platform views outside the engine, or use pdf.js.
+    PluginInfo pdfPluginInfo = frame->page()->pluginData().builtInPDFPlugin().value_or(PluginData::dummyPDFPluginInfo());
+
+    Vector<Ref<DOMPlugin>> domPlugins;
+    Vector<Ref<DOMMimeType>> domMimeTypes;
+
+    // https://html.spec.whatwg.org/multipage/system-state.html#pdf-viewing-support
+    // Section 8.9.1.6 states that if pdfViewerEnabled is true, we must return a list
+    // of exactly five PDF view plugins, in a particular order. They also must return
+    // a specific plain English string for 'Navigator.plugins[x].description':
+    constexpr auto navigatorPDFDescription = "Portable Document Format"_s;
+    for (auto& currentDummyName : dummyPDFPluginNames()) {
+        pdfPluginInfo.name = currentDummyName;
+        pdfPluginInfo.desc = navigatorPDFDescription;
+        domPlugins.append(DOMPlugin::create(*this, pdfPluginInfo));
+
+        // Register the copy of the PluginInfo using the generic 'PDF Viewer' name
+        // as the handler for PDF MIME type to match the specification.
+        if (currentDummyName == genericPDFViewerName)
+            domMimeTypes.appendVector(domPlugins.last()->mimeTypes());
     }
 
-    std::sort(publiclyVisibleDOMPlugins.begin(), publiclyVisibleDOMPlugins.end(), [](const Ref<DOMPlugin>& a, const Ref<DOMPlugin>& b) {
-        if (auto nameComparison = codePointCompare(a->info().name, b->info().name))
-            return nameComparison < 0;
-        return codePointCompareLessThan(a->info().bundleIdentifier, b->info().bundleIdentifier);
-    });
-
-    std::sort(webVisibleDOMMimeTypes.begin(), webVisibleDOMMimeTypes.end(), [](const Ref<DOMMimeType>& a, const Ref<DOMMimeType>& b) {
-        if (auto typeComparison = codePointCompare(a->type(), b->type()))
-            return typeComparison < 0;
-        return codePointCompareLessThan(a->enabledPlugin()->info().bundleIdentifier, b->enabledPlugin()->info().bundleIdentifier);
-    });
-
-    // NOTE: It is not necessary to sort additionalWebVisibleDOMPlugins, as they are only accessible via
-    // named property look up, so their order is not exposed.
-
-    m_plugins = DOMPluginArray::create(*this, WTFMove(publiclyVisibleDOMPlugins), WTFMove(additionalWebVisibleDOMPlugins));
-    m_mimeTypes = DOMMimeTypeArray::create(*this, WTFMove(webVisibleDOMMimeTypes));
+    m_plugins = DOMPluginArray::create(*this, WTFMove(domPlugins));
+    m_mimeTypes = DOMMimeTypeArray::create(*this, WTFMove(domMimeTypes));
 }
 
 DOMPluginArray& Navigator::plugins()
 {
-    if (DeprecatedGlobalSettings::webAPIStatisticsEnabled()) {
-        if (auto* frame = this->frame())
-            ResourceLoadObserver::shared().logNavigatorAPIAccessed(*frame->document(), ResourceLoadStatistics::NavigatorAPI::Plugins);
-    }
+    if (RefPtr frame = this->frame(); frame && frame->settings().webAPIStatisticsEnabled())
+        ResourceLoadObserver::shared().logNavigatorAPIAccessed(*frame->protectedDocument(), NavigatorAPIsAccessed::Plugins);
+
     initializePluginAndMimeTypeArrays();
     return *m_plugins;
 }
 
 DOMMimeTypeArray& Navigator::mimeTypes()
 {
-    if (DeprecatedGlobalSettings::webAPIStatisticsEnabled()) {
-        if (auto* frame = this->frame())
-            ResourceLoadObserver::shared().logNavigatorAPIAccessed(*frame->document(), ResourceLoadStatistics::NavigatorAPI::MimeTypes);
-    }
+    if (RefPtr frame = this->frame(); frame && frame->settings().webAPIStatisticsEnabled())
+        ResourceLoadObserver::shared().logNavigatorAPIAccessed(*frame->protectedDocument(), NavigatorAPIsAccessed::MimeTypes);
+
     initializePluginAndMimeTypeArrays();
     return *m_mimeTypes;
 }
 
+bool Navigator::pdfViewerEnabled()
+{
+    // https://html.spec.whatwg.org/multipage/system-state.html#pdf-viewing-support
+    initializePluginAndMimeTypeArrays();
+    return m_pdfViewerEnabled;
+}
+
 bool Navigator::cookieEnabled() const
 {
-    auto* frame = this->frame();
+    RefPtr frame = this->frame();
     if (!frame)
         return false;
 
-    if (DeprecatedGlobalSettings::webAPIStatisticsEnabled())
-        ResourceLoadObserver::shared().logNavigatorAPIAccessed(*frame->document(), ResourceLoadStatistics::NavigatorAPI::CookieEnabled);
+    if (frame->settings().webAPIStatisticsEnabled())
+        ResourceLoadObserver::shared().logNavigatorAPIAccessed(*frame->protectedDocument(), NavigatorAPIsAccessed::CookieEnabled);
 
-    auto* page = frame->page();
+    RefPtr page = frame->page();
     if (!page)
         return false;
 
     if (!page->settings().cookieEnabled())
         return false;
 
-    auto* document = frame->document();
+    RefPtr document = frame->document();
     if (!document)
         return false;
 
     return page->cookieJar().cookiesEnabled(*document);
 }
 
-#if PLATFORM(IOS_FAMILY)
+#if ENABLE(NAVIGATOR_STANDALONE)
 
 bool Navigator::standalone() const
 {
-    auto* frame = this->frame();
+    RefPtr frame = this->frame();
     return frame && frame->settings().standalone();
 }
 
 #endif
 
-void Navigator::getStorageUpdates()
-{
-}
-
 GPU* Navigator::gpu()
 {
+#if HAVE(WEBGPU_IMPLEMENTATION)
     if (!m_gpuForWebGPU) {
-        auto* frame = this->frame();
+        RefPtr frame = this->frame();
         if (!frame)
             return nullptr;
-        auto* page = frame->page();
+        if (!frame->settings().webGPUEnabled())
+            return nullptr;
+        RefPtr page = frame->page();
         if (!page)
             return nullptr;
-        auto gpu = page->chrome().createGPUForWebGPU();
+        RefPtr gpu = page->chrome().createGPUForWebGPU();
         if (!gpu)
             return nullptr;
 
-        m_gpuForWebGPU = GPU::create();
-        m_gpuForWebGPU->setBacking(*gpu);
+        m_gpuForWebGPU = GPU::create(*gpu);
     }
+#endif
 
     return m_gpuForWebGPU.get();
 }
+
+Page* Navigator::page()
+{
+    RefPtr frame = this->frame();
+    return frame ? frame->page() : nullptr;
+}
+
+RefPtr<Page> Navigator::protectedPage()
+{
+    return page();
+}
+
+const Document* Navigator::document() const
+{
+    RefPtr frame = this->frame();
+    return frame ? frame->document() : nullptr;
+}
+
+Document* Navigator::document()
+{
+    RefPtr frame = this->frame();
+    return frame ? frame->document() : nullptr;
+}
+
+RefPtr<Document> Navigator::protectedDocument()
+{
+    return document();
+}
+
+void Navigator::setAppBadge(std::optional<unsigned long long> badge, Ref<DeferredPromise>&& promise)
+{
+    RefPtr frame = this->frame();
+    if (!frame) {
+        promise->reject(ExceptionCode::InvalidStateError);
+        return;
+    }
+
+    RefPtr page = frame->page();
+    if (!page) {
+        promise->reject(ExceptionCode::InvalidStateError);
+        return;
+    }
+
+    RefPtr document = frame->document();
+    if (document && !document->isFullyActive()) {
+        promise->reject(ExceptionCode::InvalidStateError);
+        return;
+    }
+
+    page->badgeClient().setAppBadge(frame.get(), SecurityOriginData::fromFrame(frame.get()), badge);
+    promise->resolve();
+}
+
+void Navigator::clearAppBadge(Ref<DeferredPromise>&& promise)
+{
+    setAppBadge(0, WTFMove(promise));
+}
+
+int Navigator::maxTouchPoints() const
+{
+#if ENABLE(IOS_TOUCH_EVENTS) && !PLATFORM(MACCATALYST)
+    RefPtr document = this->document();
+    if (!document || !document->quirks().needsZeroMaxTouchPointsQuirk())
+        return 5;
+#endif
+
+    return 0;
+}
+
+void Navigator::initializeNavigatorUAData() const
+{
+    if (m_navigatorUAData)
+        return;
+
+    // FIXME(296489): populate the data structure
+    return;
+}
+
+NavigatorUAData& Navigator::userAgentData() const
+{
+    if (!m_navigatorUAData)
+        initializeNavigatorUAData();
+
+    return *m_navigatorUAData;
+};
 
 } // namespace WebCore

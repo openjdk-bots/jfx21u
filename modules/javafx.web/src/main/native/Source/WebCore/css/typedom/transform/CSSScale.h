@@ -25,19 +25,21 @@
 
 #pragma once
 
-#if ENABLE(CSS_TYPED_OM)
-
 #include "CSSNumericValue.h"
 #include "CSSTransformComponent.h"
 
 namespace WebCore {
 
+class CSSFunctionValue;
+class Document;
+
 template<typename> class ExceptionOr;
 
 class CSSScale : public CSSTransformComponent {
-    WTF_MAKE_ISO_ALLOCATED(CSSScale);
+    WTF_MAKE_TZONE_OR_ISO_ALLOCATED(CSSScale);
 public:
-    static ExceptionOr<Ref<CSSScale>> create(CSSNumberish x, CSSNumberish y, std::optional<CSSNumberish> z);
+    static ExceptionOr<Ref<CSSScale>> create(CSSNumberish x, CSSNumberish y, std::optional<CSSNumberish>&& z);
+    static ExceptionOr<Ref<CSSScale>> create(Ref<const CSSFunctionValue>, Document&);
 
     void serialize(StringBuilder&) const final;
     ExceptionOr<Ref<DOMMatrix>> toMatrix() final;
@@ -52,6 +54,8 @@ public:
 
     CSSTransformType getType() const final { return CSSTransformType::Scale; }
 
+    RefPtr<CSSValue> toCSSValue() const final;
+
 private:
     CSSScale(CSSTransformComponent::Is2D, Ref<CSSNumericValue>, Ref<CSSNumericValue>, Ref<CSSNumericValue>);
 
@@ -65,5 +69,3 @@ private:
 SPECIALIZE_TYPE_TRAITS_BEGIN(WebCore::CSSScale)
     static bool isType(const WebCore::CSSTransformComponent& transform) { return transform.getType() == WebCore::CSSTransformType::Scale; }
 SPECIALIZE_TYPE_TRAITS_END()
-
-#endif

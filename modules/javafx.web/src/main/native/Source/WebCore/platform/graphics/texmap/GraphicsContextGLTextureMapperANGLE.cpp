@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2021 Apple Inc. All rights reserved.
+ * Copyright (C) 2021-2023 Apple Inc. All rights reserved.
  * Copyright (C) 2019 Google Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -27,33 +27,50 @@
 #include "config.h"
 #include "GraphicsContextGLTextureMapperANGLE.h"
 
-#if ENABLE(WEBGL) && USE(TEXTURE_MAPPER) && !USE(NICOSIA) && USE(ANGLE)
+#if ENABLE(WEBGL) && USE(TEXTURE_MAPPER)
 
 #include "ANGLEHeaders.h"
 #include "ANGLEUtilities.h"
+#include "GLContext.h"
 #include "Logging.h"
 #include "PixelBuffer.h"
-#include "PlatformLayerDisplayDelegate.h"
-
-#include "GLContext.h"
 #include "PlatformDisplay.h"
-#include "TextureMapperGCGLPlatformLayer.h"
+#include <wtf/StdLibExtras.h>
 
-#if USE(GSTREAMER) && ENABLE(MEDIA_STREAM)
+#if ENABLE(MEDIA_STREAM) || ENABLE(WEB_CODECS)
+#include "VideoFrame.h"
+#if USE(GSTREAMER)
+#include "VideoFrameContentHint.h"
 #include "VideoFrameGStreamer.h"
+#endif
+#endif
+
+#if USE(COORDINATED_GRAPHICS)
+#include "CoordinatedPlatformLayerBufferRGB.h"
+#include "GraphicsLayerContentsDisplayDelegateCoordinated.h"
+#include "TextureMapperFlags.h"
+#else
+#include "PlatformLayerDisplayDelegate.h"
+#include "TextureMapperGCGLPlatformLayer.h"
+#endif
+
+#if USE(GBM)
+#include "GraphicsContextGLTextureMapperGBM.h"
+#endif
+
+#if PLATFORM(GTK) || PLATFORM(WPE)
+#include "GLFence.h"
 #endif
 
 namespace WebCore {
 
-GraphicsContextGLANGLE::GraphicsContextGLANGLE(GraphicsContextGLAttributes attributes)
-    : GraphicsContextGL(attributes)
-{
-}
-
 GraphicsContextGLANGLE::~GraphicsContextGLANGLE()
 {
-    bool success = makeContextCurrent();
-    ASSERT_UNUSED(success, success);
+    if (!makeContextCurrent())
+        return;
+
+    GL_Disable(DEBUG_OUTPUT);
+
     if (m_texture)
         GL_DeleteTextures(1, &m_texture);
 
@@ -64,28 +81,54 @@ GraphicsContextGLANGLE::~GraphicsContextGLANGLE()
         if (attributes.stencil || attributes.depth)
             GL_DeleteRenderbuffers(1, &m_multisampleDepthStencilBuffer);
         GL_DeleteFramebuffers(1, &m_multisampleFBO);
-    } else if (attributes.stencil || attributes.depth) {
-        if (m_depthStencilBuffer)
-            GL_DeleteRenderbuffers(1, &m_depthStencilBuffer);
+    } else {
+        if (attributes.stencil || attributes.depth) {
+            if (m_depthStencilBuffer)
+                GL_DeleteRenderbuffers(1, &m_depthStencilBuffer);
+        }
+
+        if (m_preserveDrawingBufferTexture)
+            GL_DeleteTextures(1, &m_preserveDrawingBufferTexture);
+        if (m_preserveDrawingBufferFBO)
+            GL_DeleteFramebuffers(1, &m_preserveDrawingBufferFBO);
     }
     GL_DeleteFramebuffers(1, &m_fbo);
-}
 
-GCGLDisplay GraphicsContextGLANGLE::platformDisplay() const
-{
-    return m_displayObj;
-}
+    if (m_contextObj) {
+        for (auto* image : m_eglImages.values()) {
+            bool result = EGL_DestroyImageKHR(m_displayObj, image);
+            ASSERT_UNUSED(result, !!result);
+        }
+        for (auto* sync : m_eglSyncs.values()) {
+            bool result = EGL_DestroySync(m_displayObj, sync);
+            ASSERT_UNUSED(result, !!result);
+        }
+        EGL_DestroyContext(m_displayObj, m_contextObj);
+    }
 
-GCGLConfig GraphicsContextGLANGLE::platformConfig() const
-{
-    return m_configObj;
+    if (m_angleSharingContextObj)
+        EGL_DestroyContext(m_displayObj, m_angleSharingContextObj);
+
+    // Ideally this should go before the m_contextObj destruction, but there are platforms where it breaks
+    // the destruction m_contextObj. Putting it here works for all the platforms that I've tested.
+    EGL_MakeCurrent(m_displayObj, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+
+    if (m_surfaceObj)
+        EGL_DestroySurface(m_displayObj, m_surfaceObj);
 }
 
 bool GraphicsContextGLANGLE::makeContextCurrent()
 {
-    if (EGL_GetCurrentContext() == m_contextObj)
+    auto* texmapContext = static_cast<GraphicsContextGLTextureMapperANGLE*>(this);
+    if (texmapContext->isCurrent())
         return true;
-    return !!EGL_MakeCurrent(m_displayObj, EGL_NO_SURFACE, EGL_NO_SURFACE, m_contextObj);
+
+    if (EGL_MakeCurrent(m_displayObj, m_surfaceObj, m_surfaceObj, m_contextObj)) {
+        texmapContext->didMakeContextCurrent();
+        return true;
+    }
+
+    return false;
 }
 
 void GraphicsContextGLANGLE::checkGPUStatus()
@@ -96,13 +139,25 @@ void GraphicsContextGLANGLE::platformReleaseThreadResources()
 {
 }
 
-RefPtr<PixelBuffer> GraphicsContextGLANGLE::readCompositedResults()
+RefPtr<PixelBuffer> GraphicsContextGLTextureMapperANGLE::readCompositedResults()
 {
-    return readRenderingResults();
+    return readRenderingResultsForPainting();
 }
 
 RefPtr<GraphicsContextGL> createWebProcessGraphicsContextGL(const GraphicsContextGLAttributes& attributes)
 {
+#if USE(GBM)
+    auto& display = PlatformDisplay::sharedDisplay();
+    if (display.type() == PlatformDisplay::Type::GBM && display.eglExtensions().KHR_image_base && display.eglExtensions().EXT_image_dma_buf_import) {
+        static const char* disableGBM = getenv("WEBKIT_WEBGL_DISABLE_GBM");
+        if (!disableGBM || *disableGBM == '0') {
+            RefPtr delegate = GraphicsLayerContentsDisplayDelegateCoordinated::create();
+            if (auto context = GraphicsContextGLTextureMapperGBM::create(GraphicsContextGLAttributes { attributes }, WTFMove(delegate)))
+                return context;
+            WTFLogAlways("Failed to create a graphics context for WebGL using GBM, falling back to textures");
+        }
+    }
+#endif
     return GraphicsContextGLTextureMapperANGLE::create(GraphicsContextGLAttributes { attributes });
 }
 
@@ -121,15 +176,11 @@ GraphicsContextGLTextureMapperANGLE::GraphicsContextGLTextureMapperANGLE(Graphic
 
 GraphicsContextGLTextureMapperANGLE::~GraphicsContextGLTextureMapperANGLE()
 {
-    bool success = makeContextCurrent();
-    ASSERT_UNUSED(success, success);
-
-    if (m_compositorTexture)
+    if (m_compositorTexture) {
+        if (!makeContextCurrent())
+            return;
         GL_DeleteTextures(1, &m_compositorTexture);
-#if USE(COORDINATED_GRAPHICS)
-    if (m_intermediateTexture)
-        GL_DeleteTextures(1, &m_intermediateTexture);
-#endif
+    }
 }
 
 RefPtr<GraphicsLayerContentsDisplayDelegate> GraphicsContextGLTextureMapperANGLE::layerContentsDisplayDelegate()
@@ -138,19 +189,23 @@ RefPtr<GraphicsLayerContentsDisplayDelegate> GraphicsContextGLTextureMapperANGLE
 }
 
 #if ENABLE(VIDEO)
-bool GraphicsContextGLTextureMapperANGLE::copyTextureFromMedia(MediaPlayer&, PlatformGLObject, GCGLenum, GCGLint, GCGLenum, GCGLenum, GCGLenum, bool, bool)
+bool GraphicsContextGLTextureMapperANGLE::copyTextureFromVideoFrame(VideoFrame&, PlatformGLObject, GCGLenum, GCGLint, GCGLenum, GCGLenum, GCGLenum, bool, bool)
 {
-    // FIXME: Implement copy-free (or at least, software copy-free) texture transfer via dmabuf.
+    // FIXME: Implement copy-free (or at least, software copy-free) texture transfer.
     return false;
 }
 #endif
 
-#if ENABLE(MEDIA_STREAM)
-RefPtr<VideoFrame> GraphicsContextGLTextureMapperANGLE::paintCompositedResultsToVideoFrame()
+#if ENABLE(MEDIA_STREAM) || ENABLE(WEB_CODECS)
+RefPtr<VideoFrame> GraphicsContextGLTextureMapperANGLE::surfaceBufferToVideoFrame(SurfaceBuffer)
 {
 #if USE(GSTREAMER)
-    if (auto pixelBuffer = readCompositedResults())
-        return VideoFrameGStreamer::createFromPixelBuffer(pixelBuffer.releaseNonNull(), VideoFrameGStreamer::CanvasContentType::WebGL, VideoFrameGStreamer::Rotation::UpsideDown, MediaTime::invalidTime(), { }, 30, true, { });
+    if (auto pixelBuffer = readCompositedResults()) {
+        VideoFrameGStreamer::CreateOptions options;
+        options.rotation = VideoFrameGStreamer::Rotation::UpsideDown;
+        options.isMirrored = true;
+        return VideoFrameGStreamer::createFromPixelBuffer(pixelBuffer.releaseNonNull(), { }, 30, options);
+    }
 #endif
     return nullptr;
 }
@@ -158,35 +213,23 @@ RefPtr<VideoFrame> GraphicsContextGLTextureMapperANGLE::paintCompositedResultsTo
 
 bool GraphicsContextGLTextureMapperANGLE::platformInitializeContext()
 {
-#if ENABLE(WEBGL2)
-    m_isForWebGL2 = contextAttributes().webGLVersion == GraphicsContextGLWebGLVersion::WebGL2;
-#endif
+    m_isForWebGL2 = contextAttributes().isWebGL2;
 
-    Vector<EGLint> displayAttributes {
-#if !OS(WINDOWS)
-        EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_OPENGLES_ANGLE,
-        EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_DEVICE_TYPE_EGL_ANGLE,
-        EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE, EGL_PLATFORM_SURFACELESS_MESA,
-#endif
-        EGL_NONE,
-    };
-
-    m_displayObj = EGL_GetPlatformDisplayEXT(EGL_PLATFORM_ANGLE_ANGLE, EGL_DEFAULT_DISPLAY, displayAttributes.data());
+    auto& sharedDisplay = PlatformDisplay::sharedDisplay();
+    m_displayObj = sharedDisplay.angleEGLDisplay();
     if (m_displayObj == EGL_NO_DISPLAY)
         return false;
-
-    EGLint majorVersion, minorVersion;
-    if (EGL_Initialize(m_displayObj, &majorVersion, &minorVersion) == EGL_FALSE) {
-        LOG(WebGL, "EGLDisplay Initialization failed.");
-        return false;
-    }
-    LOG(WebGL, "ANGLE initialised Major: %d Minor: %d", majorVersion, minorVersion);
 
     const char* displayExtensions = EGL_QueryString(m_displayObj, EGL_EXTENSIONS);
     LOG(WebGL, "Extensions: %s", displayExtensions);
 
+    bool isSurfacelessContextSupported = GLContext::isExtensionSupported(displayExtensions, "EGL_KHR_surfaceless_context");
+
     EGLint configAttributes[] = {
         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+#if USE(COORDINATED_GRAPHICS)
+        EGL_SURFACE_TYPE, !isSurfacelessContextSupported || sharedDisplay.type() == PlatformDisplay::Type::Surfaceless ? EGL_PBUFFER_BIT : EGL_WINDOW_BIT,
+#endif
         EGL_RED_SIZE, 8,
         EGL_GREEN_SIZE, 8,
         EGL_BLUE_SIZE, 8,
@@ -202,6 +245,15 @@ bool GraphicsContextGLTextureMapperANGLE::platformInitializeContext()
         return false;
     }
     LOG(WebGL, "Got EGLConfig");
+
+    if (!isSurfacelessContextSupported) {
+        static const int pbufferAttributes[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+        m_surfaceObj = EGL_CreatePbufferSurface(m_displayObj, m_configObj, pbufferAttributes);
+        if (m_surfaceObj == EGL_NO_SURFACE) {
+            LOG(WebGL, "Surfaceless context is not supported and we failed to create a pbuffer surface");
+            return false;
+        }
+    }
 
     EGL_BindAPI(EGL_OPENGL_ES_API);
     if (EGL_GetError() != EGL_SUCCESS) {
@@ -231,8 +283,12 @@ bool GraphicsContextGLTextureMapperANGLE::platformInitializeContext()
     // WebGL doesn't allow implicit creation of objects on bind.
     eglContextAttributes.append(EGL_CONTEXT_BIND_GENERATES_RESOURCE_CHROMIUM);
     eglContextAttributes.append(EGL_FALSE);
+#if USE(COORDINATED_GRAPHICS)
+    eglContextAttributes.append(EGL_CONTEXT_VIRTUALIZATION_GROUP_ANGLE);
+    eglContextAttributes.append(0);
+#endif
 
-    if (strstr(displayExtensions, "EGL_ANGLE_power_preference")) {
+    if (contains(unsafeSpan(displayExtensions), "EGL_ANGLE_power_preference"_span)) {
         eglContextAttributes.append(EGL_POWER_PREFERENCE_ANGLE);
         // EGL_LOW_POWER_ANGLE is the default. Change to
         // EGL_HIGH_POWER_ANGLE if desired.
@@ -240,8 +296,13 @@ bool GraphicsContextGLTextureMapperANGLE::platformInitializeContext()
     }
     eglContextAttributes.append(EGL_NONE);
 
-    auto sharingContext = PlatformDisplay::sharedDisplayForCompositing().sharingGLContext()->platformContext();
-    m_contextObj = EGL_CreateContext(m_displayObj, m_configObj, sharingContext, eglContextAttributes.data());
+    m_angleSharingContextObj = sharedDisplay.angleSharingGLContext();
+    if (m_angleSharingContextObj == EGL_NO_CONTEXT) {
+        LOG(WebGL, "ANGLE sharing EGLContext Initialization failed.");
+        return false;
+    }
+
+    m_contextObj = EGL_CreateContext(m_displayObj, m_configObj, m_angleSharingContextObj, eglContextAttributes.span().data());
     if (m_contextObj == EGL_NO_CONTEXT) {
         LOG(WebGL, "EGLContext Initialization failed.");
         return false;
@@ -256,151 +317,172 @@ bool GraphicsContextGLTextureMapperANGLE::platformInitializeContext()
 
 bool GraphicsContextGLTextureMapperANGLE::platformInitialize()
 {
-#if ENABLE(WEBGL2)
-    if (m_isForWebGL2)
-        GL_Enable(GraphicsContextGL::PRIMITIVE_RESTART_FIXED_INDEX);
-#endif
-
+#if USE(COORDINATED_GRAPHICS)
+    m_layerContentsDisplayDelegate = GraphicsLayerContentsDisplayDelegateCoordinated::create();
+#else
     m_texmapLayer = makeUnique<TextureMapperGCGLPlatformLayer>(*this);
     m_layerContentsDisplayDelegate = PlatformLayerDisplayDelegate::create(m_texmapLayer.get());
-
-    bool success = makeContextCurrent();
-    ASSERT_UNUSED(success, success);
-
-    // We require this extension to render into the dmabuf-backed EGLImage.
-    RELEASE_ASSERT(supportsExtension("GL_OES_EGL_image"_s));
-    GL_RequestExtensionANGLE("GL_OES_EGL_image");
-
-    Vector<ASCIILiteral, 4> requiredExtensions;
-#if ENABLE(WEBGL2)
-    if (m_isForWebGL2) {
-        // For WebGL 2.0 occlusion queries to work.
-        requiredExtensions.append("GL_EXT_occlusion_query_boolean"_s);
-        requiredExtensions.append("GL_ANGLE_framebuffer_multisample"_s);
-    }
 #endif
 
-    for (auto& extension : requiredExtensions) {
-        if (!supportsExtension(extension)) {
-            LOG(WebGL, "Missing required extension. %s", extension.characters());
-            return false;
-        }
-        ensureExtensionEnabled(extension);
-    }
-
-    validateAttributes();
-    auto attributes = contextAttributes(); // They may have changed during validation.
-
     GLenum textureTarget = drawingBufferTextureTarget();
-    // Create a texture to render into.
-    GL_GenTextures(1, &m_texture);
+#if USE(COORDINATED_GRAPHICS) && USE(LIBEPOXY)
     GL_BindTexture(textureTarget, m_texture);
-    GL_TexParameterf(textureTarget, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    GL_TexParameterf(textureTarget, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    GL_TexParameteri(textureTarget, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    GL_TexParameteri(textureTarget, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    GL_BindTexture(textureTarget, 0);
-
-    // Create an FBO.
-    GL_GenFramebuffers(1, &m_fbo);
-    GL_BindFramebuffer(GL_FRAMEBUFFER, m_fbo);
+    m_textureID = setupCurrentTexture();
+#endif
 
     GL_GenTextures(1, &m_compositorTexture);
     GL_BindTexture(textureTarget, m_compositorTexture);
-    GL_TexParameterf(textureTarget, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    GL_TexParameterf(textureTarget, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    GL_TexParameteri(textureTarget, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    GL_TexParameteri(textureTarget, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     GL_TexParameteri(textureTarget, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     GL_TexParameteri(textureTarget, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-#if USE(COORDINATED_GRAPHICS)
-    GL_GenTextures(1, &m_intermediateTexture);
-    GL_BindTexture(textureTarget, m_intermediateTexture);
-    GL_TexParameterf(textureTarget, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    GL_TexParameterf(textureTarget, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    GL_TexParameteri(textureTarget, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    GL_TexParameteri(textureTarget, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-    GL_BindTexture(textureTarget, 0);
+#if USE(COORDINATED_GRAPHICS) && USE(LIBEPOXY)
+    m_compositorTextureID = setupCurrentTexture();
 #endif
+    GL_BindTexture(textureTarget, 0);
 
-    // Create a multisample FBO.
-    ASSERT(m_state.boundReadFBO == m_state.boundDrawFBO);
-    if (attributes.antialias) {
-        GL_GenFramebuffers(1, &m_multisampleFBO);
-        GL_BindFramebuffer(GL_FRAMEBUFFER, m_multisampleFBO);
-        m_state.boundDrawFBO = m_state.boundReadFBO = m_multisampleFBO;
-        GL_GenRenderbuffers(1, &m_multisampleColorBuffer);
-        if (attributes.stencil || attributes.depth)
-            GL_GenRenderbuffers(1, &m_multisampleDepthStencilBuffer);
-    } else {
-        // Bind canvas FBO.
-        GL_BindFramebuffer(GL_FRAMEBUFFER, m_fbo);
-        m_state.boundDrawFBO = m_state.boundReadFBO = m_fbo;
-        if (attributes.stencil || attributes.depth)
-            GL_GenRenderbuffers(1, &m_depthStencilBuffer);
-    }
-
-    GL_ClearColor(0, 0, 0, 0);
-    return GraphicsContextGLANGLE::platformInitialize();
+    return true;
 }
 
-void GraphicsContextGLTextureMapperANGLE::prepareTexture()
+void GraphicsContextGLTextureMapperANGLE::swapCompositorTexture()
 {
-    ASSERT(!m_layerComposited);
-
-    if (contextAttributes().antialias)
-        resolveMultisamplingIfNecessary();
-
     std::swap(m_texture, m_compositorTexture);
-#if USE(COORDINATED_GRAPHICS)
-    std::swap(m_texture, m_intermediateTexture);
+#if USE(COORDINATED_GRAPHICS) && USE(LIBEPOXY)
+    std::swap(m_textureID, m_compositorTextureID);
 #endif
+    m_isCompositorTextureInitialized = true;
 
-    GL_BindFramebuffer(GL_FRAMEBUFFER, m_fbo);
-    GL_FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, drawingBufferTextureTarget(), m_texture, 0);
+    if (m_preserveDrawingBufferTexture) {
+        // The context requires the use of an intermediate texture in order to implement preserveDrawingBuffer:true without antialiasing.
+        // m_fbo is bound at this point.
+        GL_FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_preserveDrawingBufferTexture, 0);
+        // Attach m_texture to m_preserveDrawingBufferFBO for later blitting.
+        GL_BindFramebuffer(GL_FRAMEBUFFER, m_preserveDrawingBufferFBO);
+        GL_FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, drawingBufferTextureTarget(), m_texture, 0);
+        GL_BindFramebuffer(GL_FRAMEBUFFER, m_fbo);
+    } else {
+        GL_BindFramebuffer(GL_FRAMEBUFFER, m_fbo);
+        GL_FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, drawingBufferTextureTarget(), m_texture, 0);
+    }
+
     GL_Flush();
 
     if (m_state.boundDrawFBO != m_fbo)
         GL_BindFramebuffer(GraphicsContextGL::FRAMEBUFFER, m_state.boundDrawFBO);
 }
 
-void GraphicsContextGLTextureMapperANGLE::setContextVisibility(bool)
-{
-}
-
-bool GraphicsContextGLTextureMapperANGLE::reshapeDisplayBufferBacking()
+bool GraphicsContextGLTextureMapperANGLE::reshapeDrawingBuffer()
 {
     auto attrs = contextAttributes();
     const auto size = getInternalFramebufferSize();
     const int width = size.width();
     const int height = size.height();
     GLuint colorFormat = attrs.alpha ? GL_RGBA : GL_RGB;
-    GLenum textureTarget = drawingBufferTextureTarget();
+    auto [textureTarget, textureBinding] = drawingBufferTextureBindingPoint();
     GLuint internalColorFormat = textureTarget == GL_TEXTURE_2D ? colorFormat : m_internalColorFormat;
-    ScopedRestoreTextureBinding restoreBinding(drawingBufferTextureTargetQueryForDrawingTarget(textureTarget), textureTarget, textureTarget != TEXTURE_RECTANGLE_ARB);
+    ScopedRestoreTextureBinding restoreBinding(textureBinding, textureTarget, textureTarget != TEXTURE_RECTANGLE_ARB);
 
     GL_BindTexture(textureTarget, m_compositorTexture);
     GL_TexImage2D(textureTarget, 0, internalColorFormat, width, height, 0, colorFormat, GL_UNSIGNED_BYTE, 0);
-#if USE(COORDINATED_GRAPHICS)
-    GL_BindTexture(textureTarget, m_intermediateTexture);
-    GL_TexImage2D(textureTarget, 0, internalColorFormat, width, height, 0, colorFormat, GL_UNSIGNED_BYTE, 0);
-#endif
     GL_BindTexture(textureTarget, m_texture);
     GL_TexImage2D(textureTarget, 0, internalColorFormat, width, height, 0, colorFormat, GL_UNSIGNED_BYTE, 0);
-    GL_FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textureTarget, m_texture, 0);
+
+    m_isCompositorTextureInitialized = false;
 
     return true;
 }
 
 void GraphicsContextGLTextureMapperANGLE::prepareForDisplay()
 {
-    if (m_layerComposited || !makeContextCurrent())
+    if (!makeContextCurrent())
         return;
 
     prepareTexture();
-    markLayerComposited();
+    swapCompositorTexture();
+
+#if USE(COORDINATED_GRAPHICS)
+    OptionSet<TextureMapperFlags> flags = TextureMapperFlags::ShouldFlipTexture;
+    if (contextAttributes().alpha)
+        flags.add(TextureMapperFlags::ShouldBlend);
+    auto fboSize = getInternalFramebufferSize();
+    auto fence = GLFence::create(PlatformDisplay::sharedDisplay().glDisplay());
+    m_layerContentsDisplayDelegate->setDisplayBuffer(CoordinatedPlatformLayerBufferRGB::create(m_compositorTextureID, fboSize, flags, WTFMove(fence)));
+#endif
 }
+
+GLContextWrapper::Type GraphicsContextGLTextureMapperANGLE::type() const
+{
+    return GLContextWrapper::Type::Angle;
+}
+
+bool GraphicsContextGLTextureMapperANGLE::makeCurrentImpl()
+{
+    return !!EGL_MakeCurrent(m_displayObj, m_surfaceObj, m_surfaceObj, m_contextObj);
+}
+
+bool GraphicsContextGLTextureMapperANGLE::unmakeCurrentImpl()
+{
+    return !!EGL_MakeCurrent(m_displayObj, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+}
+
+unsigned GraphicsContextGLTextureMapperANGLE::glVersion() const
+{
+    if (!m_version) {
+        auto* versionString = byteCast<char>(GL_GetString(GL_VERSION));
+        m_version = GLContext::versionFromString(versionString);
+    }
+    return m_version;
+}
+
+#if ENABLE(WEBXR)
+GCGLExternalSync GraphicsContextGLTextureMapperANGLE::createExternalSync(ExternalSyncSource&&)
+{
+    const auto& display = PlatformDisplay::sharedDisplay();
+    if (!display.eglCheckVersion(1, 5) || !display.eglExtensions().ANDROID_native_fence_sync)
+        return { };
+
+    auto eglSync = EGL_CreateSync(m_displayObj, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
+    if (!eglSync) {
+        addError(GCGLErrorCode::InvalidOperation);
+        return { };
+    }
+
+    GL_Flush();
+    auto newName = ++m_nextExternalSyncName;
+    m_eglSyncs.add(newName, eglSync);
+    return newName;
+}
+
+#if USE(OPENXR)
+UnixFileDescriptor GraphicsContextGLTextureMapperANGLE::exportExternalSync(GCGLExternalSync sync)
+{
+    if (!sync)
+        return { };
+
+    auto eglSync = m_eglSyncs.get(sync);
+    if (!eglSync) {
+        addError(GCGLErrorCode::InvalidOperation);
+        return { };
+    }
+
+    return UnixFileDescriptor { EGL_DupNativeFenceFDANDROID(m_displayObj, eglSync), UnixFileDescriptor::Adopt };
+}
+#endif
+
+bool GraphicsContextGLTextureMapperANGLE::addFoveation(IntSize, IntSize, IntSize, std::span<const GCGLfloat>, std::span<const GCGLfloat>, std::span<const GCGLfloat>)
+{
+    return false;
+}
+
+void GraphicsContextGLTextureMapperANGLE::enableFoveation(GCGLuint)
+{
+}
+
+void GraphicsContextGLTextureMapperANGLE::disableFoveation()
+{
+}
+#endif
 
 } // namespace WebCore
 
-#endif // ENABLE(WEBGL) && USE(TEXTURE_MAPPER) && !USE(NICOSIA) && USE(ANGLE)
+#endif // ENABLE(WEBGL) && USE(TEXTURE_MAPPER)

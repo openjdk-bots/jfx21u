@@ -52,6 +52,7 @@ enum class ContentExtensionError {
     JSONDomainNotLowerCaseASCII,
     JSONMultipleConditions,
     JSONTooManyRules,
+    JSONInvalidRequestMethod,
 
     JSONInvalidAction,
     JSONInvalidActionType,
@@ -82,6 +83,7 @@ enum class ContentExtensionError {
     JSONModifyHeadersInvalidOperation,
     JSONModifyHeadersMissingHeader,
     JSONModifyHeadersMissingValue,
+    JSONModifyHeadersInvalidPriority,
 
     ErrorWritingSerializedNFA,
 };

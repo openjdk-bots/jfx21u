@@ -25,117 +25,67 @@
 
 #pragma once
 
-#if ENABLE(LAYOUT_FORMATTING_CONTEXT)
-
 #include "FlexFormattingConstraints.h"
-#include "FlexFormattingState.h"
 #include "FlexRect.h"
+#include "LogicalFlexItem.h"
+#include "RenderStyleConstants.h"
 #include <wtf/Range.h>
 
 namespace WebCore {
+
+class RenderStyle;
+
 namespace Layout {
+
+class FlexFormattingContext;
+class FlexFormattingUtils;
+struct FlexBaseAndHypotheticalMainSize;
+struct PositionAndMargins;
 
 // This class implements the layout logic for flex formatting contexts.
 // https://www.w3.org/TR/css-flexbox-1/
 class FlexLayout {
 public:
-    FlexLayout(const ContainerBox& flexBox);
+    FlexLayout(FlexFormattingContext&);
 
-    struct LogicalFlexItem {
-    public:
-        struct LogicalTypes {
-            LengthType width { LengthType::Auto };
-            LengthType height { LengthType::Auto };
-
-            LengthType leftMargin { LengthType::Auto };
-            LengthType rightMargin { LengthType::Auto };
-            LengthType topMargin { LengthType::Auto };
-            LengthType bottomMargin { LengthType::Auto };
-        };
-        LogicalFlexItem(LayoutSize marginBoxSize, LogicalTypes, IntrinsicWidthConstraints, const ContainerBox&);
-        LogicalFlexItem() = default;
-
-        LayoutUnit flexBasis() const { return m_marginBoxSize.width(); }
-
-        LayoutUnit width() const { return std::min(maximumSize(), std::max(minimumSize(), m_marginBoxSize.width())); }
-        LayoutUnit height() const { return m_marginBoxSize.height(); }
-
-        bool isHeightAuto() const { return m_logicalTypes.height == LengthType::Auto; }
-
-        bool hasAutoMarginLeft() const { return m_logicalTypes.leftMargin == LengthType::Auto; }
-        bool hasAutoMarginRight() const { return m_logicalTypes.rightMargin == LengthType::Auto; }
-        bool hasAutoMarginTop() const { return m_logicalTypes.topMargin == LengthType::Auto; }
-        bool hasAutoMarginBottom() const { return m_logicalTypes.bottomMargin == LengthType::Auto; }
-
-        LayoutUnit minimumSize() const { return m_intrinsicWidthConstraints.minimum; }
-        LayoutUnit maximumSize() const { return m_intrinsicWidthConstraints.maximum; }
-
-        const RenderStyle& style() const { return m_layoutBox->style(); }
-        const ContainerBox& layoutBox() const { return *m_layoutBox; }
-
-    private:
-        LayoutSize m_marginBoxSize;
-        LogicalTypes m_logicalTypes { };
-        IntrinsicWidthConstraints m_intrinsicWidthConstraints { };
-        CheckedPtr<const ContainerBox> m_layoutBox;
-    };
     using LogicalFlexItems = Vector<LogicalFlexItem>;
-    struct LogicalConstraints {
-        std::optional<LayoutUnit> verticalSpace;
-        struct HorizontalSpace {
-            std::optional<LayoutUnit> available; // This is how much space there is for flexing in main axis direction.
-            std::optional<LayoutUnit> minimum; // This is how much space is at least available for flexing in main axis direction.
-        };
-        HorizontalSpace horizontalSpace;
-    };
-    struct FlexItemRect {
-        FlexRect& operator()() { return marginRect; }
-
-        FlexRect marginRect;
-        struct AutoMargin {
-            std::optional<LayoutUnit> left;
-            std::optional<LayoutUnit> right;
-            std::optional<LayoutUnit> top;
-            std::optional<LayoutUnit> bottom;
-        };
-        AutoMargin autoMargin;
-    };
-    using LogicalFlexItemRects = Vector<FlexItemRect>;
-    LogicalFlexItemRects layout(const LogicalConstraints&, const LogicalFlexItems&);
+    using LogicalFlexItemRects = FixedVector<FlexRect>;
+    LogicalFlexItemRects layout(const ConstraintsForFlexContent&, const LogicalFlexItems&);
 
 private:
-    using LineRange = WTF::Range<size_t>;
-    void computeLogicalWidthForFlexItems(const LogicalFlexItems&, const LineRange&, LayoutUnit availableSpace, LogicalFlexItemRects&);
-    void computeLogicalWidthForStretchingFlexItems(const LogicalFlexItems&, const LineRange&, LayoutUnit availableSpace, LogicalFlexItemRects&);
-    void computeLogicalWidthForShrinkingFlexItems(const LogicalFlexItems&, const LineRange&, LayoutUnit availableSpace, LogicalFlexItemRects&);
-    void computeLogicalHeightForFlexItems(const LogicalFlexItems&, const LineRange&, LayoutUnit availableSpace, LogicalFlexItemRects&);
-    void alignFlexItems(const LogicalFlexItems&, const LineRange&, VerticalConstraints, LogicalFlexItemRects&);
-    void justifyFlexItems(const LogicalFlexItems&, const LineRange&, LayoutUnit availableSpace, LogicalFlexItemRects&);
-    void distributeMarginAutoInMainAxis(const LogicalFlexItems&, const LineRange&, LayoutUnit availableSpace, LogicalFlexItemRects&);
-    void distributeMarginAutoInCrossAxis(const LogicalFlexItems&, const LineRange&, LayoutUnit availableSpace, LogicalFlexItemRects&);
+    using FlexBaseAndHypotheticalMainSizeList = Vector<FlexBaseAndHypotheticalMainSize>;
+    using LineRanges = Vector<WTF::Range<size_t>>;
+    using SizeList = FixedVector<LayoutUnit>;
+    using PositionAndMarginsList = FixedVector<PositionAndMargins>;
+    using LinesCrossSizeList = Vector<LayoutUnit>;
+    using LinesCrossPositionList = Vector<LayoutUnit>;
 
-    using WrappingPositions = Vector<size_t>;
-    WrappingPositions computeWrappingPositions(const LogicalFlexItems&, LayoutUnit availableSpace) const;
-    LayoutUnit computeAvailableLogicalHorizontalSpace(const LogicalFlexItems&, const LogicalConstraints&) const;
+    FlexBaseAndHypotheticalMainSizeList flexBaseAndHypotheticalMainSizeForFlexItems(const LogicalFlexItems&, bool isSizedUnderMinMaxConstraints) const;
+    LayoutUnit flexContainerInnerMainSize(const ConstraintsForFlexContent::AxisGeometry&) const;
+    LineRanges computeFlexLines(const LogicalFlexItems&, LayoutUnit flexContainerInnerMainSize, const FlexBaseAndHypotheticalMainSizeList&) const;
+    SizeList computeMainSizeForFlexItems(const LogicalFlexItems&, const LineRanges&, LayoutUnit flexContainerInnerMainSize, const FlexBaseAndHypotheticalMainSizeList&) const;
+    SizeList hypotheticalCrossSizeForFlexItems(const LogicalFlexItems&, const SizeList& flexItemsMainSizeList);
+    LinesCrossSizeList crossSizeForFlexLines(const LineRanges&, const ConstraintsForFlexContent::AxisGeometry& crossAxis, const LogicalFlexItems&, const SizeList& flexItemsHypotheticalCrossSizeList) const;
+    void stretchFlexLines(LinesCrossSizeList& flexLinesCrossSizeList, size_t numberOfLines, std::optional<LayoutUnit> crossAxisAvailableSpace) const;
+    bool collapseNonVisibleFlexItems();
+    SizeList computeCrossSizeForFlexItems(const LogicalFlexItems&, const LineRanges&, const LinesCrossSizeList& flexLinesCrossSizeList, const SizeList& flexItemsHypotheticalCrossSizeList) const;
+    PositionAndMarginsList handleMainAxisAlignment(LayoutUnit availableMainSpace, const LineRanges&, const LogicalFlexItems&, const SizeList& flexItemsMainSizeList) const;
+    PositionAndMarginsList handleCrossAxisAlignmentForFlexItems(const LogicalFlexItems&, const LineRanges&, const SizeList& flexItemsCrossSizeList, const LinesCrossSizeList& flexLinesCrossSizeList) const;
+    LinesCrossPositionList handleCrossAxisAlignmentForFlexLines(std::optional<LayoutUnit> crossAxisAvailableSpace, const LineRanges&, LinesCrossSizeList& flexLinesCrossSizeList) const;
 
-    using LineHeightList = Vector<LayoutUnit>;
-    LineHeightList computeAvailableLogicalVerticalSpace(const LogicalFlexItems&, const WrappingPositions&, const LogicalConstraints&) const;
+    LayoutUnit mainAxisAvailableSpaceForItemAlignment(LayoutUnit mainAxisAvailableSpace, size_t numberOfFlexItems) const;
+    LayoutUnit crossAxisAvailableSpaceForLineSizingAndAlignment(LayoutUnit crossAxisAvailableSpace, size_t numberOfFlexLines) const;
 
-    const ContainerBox& flexBox() const { return m_flexBox; }
-    const RenderStyle& flexBoxStyle() const { return flexBox().style(); }
+    bool isSingleLineFlexContainer() const { return flexContainer().style().flexWrap() == FlexWrap::NoWrap; }
+    const ElementBox& flexContainer() const;
+    const RenderStyle& flexContainerStyle() const { return flexContainer().style(); }
 
-    const ContainerBox& m_flexBox;
+    const FlexFormattingContext& formattingContext() const;
+    const FlexFormattingUtils& formattingUtils() const;
+
+private:
+    FlexFormattingContext& m_flexFormattingContext;
 };
 
-inline FlexLayout::LogicalFlexItem::LogicalFlexItem(LayoutSize marginBoxSize, LogicalTypes logicalTypes, IntrinsicWidthConstraints intrinsicWidthConstraints, const ContainerBox& layoutBox)
-    : m_marginBoxSize(marginBoxSize)
-    , m_logicalTypes(logicalTypes)
-    , m_intrinsicWidthConstraints(intrinsicWidthConstraints)
-    , m_layoutBox(layoutBox)
-{
-}
-
 }
 }
-
-#endif

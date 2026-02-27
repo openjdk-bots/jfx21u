@@ -26,6 +26,7 @@
 #pragma once
 
 #include "ProcessIdentifier.h"
+#include <wtf/ArgumentCoder.h>
 #include <wtf/Hasher.h>
 
 namespace WebCore {
@@ -41,47 +42,40 @@ class IDBConnectionToClient;
 }
 
 using IDBConnectionIdentifier = ProcessIdentifier;
+struct IDBResourceIdentifierHashTraits;
+
+enum class IDBResourceObjectIdentifierType { };
+using IDBResourceObjectIdentifier = AtomicObjectIdentifier<IDBResourceObjectIdentifierType>;
 
 class IDBResourceIdentifier {
-    WTF_MAKE_FAST_ALLOCATED;
 public:
     explicit IDBResourceIdentifier(const IDBClient::IDBConnectionProxy&);
     IDBResourceIdentifier(const IDBClient::IDBConnectionProxy&, const IDBRequest&);
     explicit IDBResourceIdentifier(const IDBServer::IDBConnectionToClient&);
 
-    WEBCORE_EXPORT static IDBResourceIdentifier emptyValue();
     bool isEmpty() const
     {
         return !m_resourceNumber && !m_idbConnectionIdentifier;
     }
 
-    bool operator!=(const IDBResourceIdentifier& other) const { return !(*this == other); }
-    bool operator==(const IDBResourceIdentifier& other) const
-    {
-        return m_idbConnectionIdentifier == other.m_idbConnectionIdentifier
-            && m_resourceNumber == other.m_resourceNumber;
-    }
+    friend bool operator==(const IDBResourceIdentifier&, const IDBResourceIdentifier&) = default;
 
-    IDBConnectionIdentifier connectionIdentifier() const { return m_idbConnectionIdentifier; }
+    std::optional<IDBConnectionIdentifier> connectionIdentifier() const { return m_idbConnectionIdentifier; }
 
     WEBCORE_EXPORT IDBResourceIdentifier isolatedCopy() const;
 
-#if !LOG_DISABLED
     String loggingString() const;
-#endif
 
     WEBCORE_EXPORT IDBResourceIdentifier();
-
-    template<class Encoder> void encode(Encoder&) const;
-    template<class Decoder> static WARN_UNUSED_RETURN bool decode(Decoder&, IDBResourceIdentifier&);
-
 private:
+    friend struct IPC::ArgumentCoder<IDBResourceIdentifier, void>;
     friend struct IDBResourceIdentifierHashTraits;
     friend void add(Hasher&, const IDBResourceIdentifier&);
 
-    IDBResourceIdentifier(IDBConnectionIdentifier, uint64_t resourceIdentifier);
-    IDBConnectionIdentifier m_idbConnectionIdentifier;
-    uint64_t m_resourceNumber { 0 };
+    WEBCORE_EXPORT IDBResourceIdentifier(std::optional<IDBConnectionIdentifier>, std::optional<IDBResourceObjectIdentifier>);
+
+    Markable<IDBConnectionIdentifier> m_idbConnectionIdentifier;
+    Markable<IDBResourceObjectIdentifier> m_resourceNumber;
 };
 
 inline void add(Hasher& hasher, const IDBResourceIdentifier& identifier)
@@ -96,12 +90,13 @@ struct IDBResourceIdentifierHash {
 };
 
 struct IDBResourceIdentifierHashTraits : WTF::CustomHashTraits<IDBResourceIdentifier> {
-    static const bool hasIsEmptyValueFunction = true;
-    static const bool emptyValueIsZero = false;
+    static constexpr bool hasIsEmptyValueFunction = true;
+    static constexpr bool emptyValueIsZero = false;
+    static constexpr uint64_t resourceNumberDeletedValue = -1;
 
     static IDBResourceIdentifier emptyValue()
     {
-        return IDBResourceIdentifier::emptyValue();
+        return { };
     }
 
     static bool isEmptyValue(const IDBResourceIdentifier& identifier)
@@ -111,32 +106,14 @@ struct IDBResourceIdentifierHashTraits : WTF::CustomHashTraits<IDBResourceIdenti
 
     static void constructDeletedValue(IDBResourceIdentifier& identifier)
     {
-        new (NotNull, &identifier.m_idbConnectionIdentifier) IDBConnectionIdentifier(WTF::HashTableDeletedValue);
+        new (NotNull, &identifier.m_resourceNumber) IDBResourceObjectIdentifier(WTF::HashTableDeletedValue);
     }
 
     static bool isDeletedValue(const IDBResourceIdentifier& identifier)
     {
-        return identifier.m_idbConnectionIdentifier.isHashTableDeletedValue();
+        return identifier.m_resourceNumber && identifier.m_resourceNumber->isHashTableDeletedValue();
     }
 };
-
-template<class Encoder>
-void IDBResourceIdentifier::encode(Encoder& encoder) const
-{
-    encoder << m_idbConnectionIdentifier << m_resourceNumber;
-}
-
-template<class Decoder>
-bool IDBResourceIdentifier::decode(Decoder& decoder, IDBResourceIdentifier& identifier)
-{
-    if (!decoder.decode(identifier.m_idbConnectionIdentifier))
-        return false;
-
-    if (!decoder.decode(identifier.m_resourceNumber))
-        return false;
-
-    return true;
-}
 
 } // namespace WebCore
 

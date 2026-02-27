@@ -26,10 +26,9 @@
 
 #pragma once
 
-#include "DocumentInlines.h"
-#include "ElementInlines.h"
 #include "JSDOMBinding.h"
 #include "JSNode.h"
+#include "NodeInlines.h"
 #include "WebCoreOpaqueRoot.h"
 
 namespace JSC {
@@ -56,7 +55,7 @@ WEBCORE_EXPORT JSC::JSObject* getOutOfLineCachedWrapper(JSDOMGlobalObject*, Node
 
 inline JSC::JSValue toJS(JSC::JSGlobalObject* lexicalGlobalObject, JSDOMGlobalObject* globalObject, Node& node)
 {
-    if (LIKELY(globalObject->worldIsNormal())) {
+    if (globalObject->worldIsNormal()) [[likely]] {
         if (auto* wrapper = node.wrapper())
             return wrapper;
     } else {
@@ -78,20 +77,9 @@ inline void willCreatePossiblyOrphanedTreeByRemoval(Node& root)
         willCreatePossiblyOrphanedTreeByRemovalSlowCase(root);
 }
 
-inline WebCoreOpaqueRoot root(Node& node)
-{
-    return node.opaqueRoot();
-}
-
-inline WebCoreOpaqueRoot root(Node* node)
-{
-    return node ? root(*node) : nullptr;
-}
-
-inline WebCoreOpaqueRoot root(Document* document)
-{
-    return root(static_cast<Node*>(document));
-}
+inline WebCoreOpaqueRoot root(Node&);
+inline WebCoreOpaqueRoot root(Node*);
+inline WebCoreOpaqueRoot root(Document*);
 
 ALWAYS_INLINE JSC::JSValue JSNode::nodeType(JSC::JSGlobalObject&) const
 {

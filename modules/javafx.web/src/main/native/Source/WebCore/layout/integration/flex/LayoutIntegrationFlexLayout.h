@@ -25,13 +25,11 @@
 
 #pragma once
 
-#if ENABLE(LAYOUT_FORMATTING_CONTEXT)
-
-#include "FlexFormattingState.h"
-#include "LayoutIntegrationBoxTree.h"
+#include "LayoutIntegrationBoxTreeUpdater.h"
 #include "LayoutState.h"
 #include "RenderObjectEnums.h"
 #include <wtf/CheckedPtr.h>
+#include <wtf/TZoneMalloc.h>
 
 namespace WebCore {
 
@@ -45,13 +43,14 @@ struct PaintInfo;
 
 namespace LayoutIntegration {
 
-class FlexLayout : public CanMakeCheckedPtr {
-    WTF_MAKE_FAST_ALLOCATED;
+class FlexLayout final : public CanMakeCheckedPtr<FlexLayout> {
+    WTF_MAKE_TZONE_ALLOCATED(FlexLayout);
+    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(FlexLayout);
 public:
     FlexLayout(RenderFlexibleBox&);
+    ~FlexLayout();
 
-    void updateFormattingRootGeometryAndInvalidate();
-    void updateFlexItemDimensions(const RenderBlock& flexItem, LayoutUnit minimumContentSize, LayoutUnit maximumContentSize);
+    void updateFormattingContexGeometries();
     void updateStyle(const RenderBlock&, const RenderStyle& oldStyle);
 
     std::pair<LayoutUnit, LayoutUnit> computeIntrinsicWidthConstraints();
@@ -61,23 +60,24 @@ public:
     bool hitTest(const HitTestRequest&, HitTestResult&, const HitTestLocation&, const LayoutPoint& accumulatedOffset, HitTestAction);
 
     void collectOverflow();
-    LayoutUnit contentLogicalHeight() const;
+    LayoutUnit contentBoxLogicalHeight() const;
 
 private:
-    void updateRenderers() const;
+    void updateRenderers();
 
-    const Layout::ContainerBox& flexBox() const { return m_boxTree.rootLayoutBox(); }
-    Layout::ContainerBox& flexBox() { return m_boxTree.rootLayoutBox(); }
+    const Layout::ElementBox& flexBox() const { return *m_flexBox; }
+    Layout::ElementBox& flexBox() { return *m_flexBox; }
 
-    const RenderFlexibleBox& flexBoxRenderer() const { return downcast<RenderFlexibleBox>(m_boxTree.rootRenderer()); }
-    RenderFlexibleBox& flexBoxRenderer() { return downcast<RenderFlexibleBox>(m_boxTree.rootRenderer()); }
+    const RenderFlexibleBox& flexBoxRenderer() const { return downcast<RenderFlexibleBox>(*m_flexBox->rendererForIntegration()); }
+    RenderFlexibleBox& flexBoxRenderer() { return downcast<RenderFlexibleBox>(*m_flexBox->rendererForIntegration()); }
 
-    BoxTree m_boxTree;
-    Layout::LayoutState m_layoutState;
-    Layout::FlexFormattingState& m_flexFormattingState;
+    Layout::LayoutState& layoutState() { return *m_layoutState; }
+    const Layout::LayoutState& layoutState() const { return *m_layoutState; }
+
+    CheckedPtr<Layout::ElementBox> m_flexBox;
+    WeakPtr<Layout::LayoutState> m_layoutState;
 };
 
 }
 }
 
-#endif

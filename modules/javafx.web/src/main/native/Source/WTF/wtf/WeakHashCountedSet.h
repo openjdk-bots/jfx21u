@@ -29,11 +29,11 @@
 
 namespace WTF {
 
-template<typename Value, typename Counter = EmptyCounter>
+template<typename Value, typename WeakPtrImpl = DefaultWeakPtrImpl>
 class WeakHashCountedSet {
-    WTF_MAKE_FAST_ALLOCATED;
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(WeakHashCountedSet);
 private:
-    using ImplType = WeakHashMap<Value, unsigned, Counter>;
+    using ImplType = WeakHashMap<Value, unsigned, WeakPtrImpl>;
 public:
     using ValueType = Value;
     using iterator = typename ImplType::iterator;
@@ -50,6 +50,7 @@ public:
     const_iterator find(const ValueType& value) const { return m_impl.find(value); }
     bool contains(const ValueType& value) const { return m_impl.contains(value); }
 
+    bool isEmptyIgnoringNullReferences() const { return m_impl.isEmptyIgnoringNullReferences(); }
     unsigned computeSize() const { return m_impl.computeSize(); }
 
     // Increments the count if an equal value is already present.
@@ -63,37 +64,42 @@ public:
     bool remove(const ValueType&);
     bool remove(iterator);
 
+    // Removes the value, regardless of its count.
+    // Returns true if a value was removed.
+    bool removeAll(const ValueType&);
+    bool removeAll(iterator);
+
     // Clears the whole set.
     void clear() { m_impl.clear(); }
 
 private:
-    WeakHashMap<Value, unsigned, Counter> m_impl;
+    WeakHashMap<Value, unsigned, WeakPtrImpl> m_impl;
 };
 
-template<typename Value, typename Counter>
-inline auto WeakHashCountedSet<Value, Counter>::add(const ValueType &value) -> AddResult
+template<typename Value, typename WeakPtrImpl>
+inline auto WeakHashCountedSet<Value, WeakPtrImpl>::add(const ValueType &value) -> AddResult
 {
     auto result = m_impl.add(value, 0);
     ++result.iterator->value;
     return result;
 }
 
-template<typename Value, typename Counter>
-inline auto WeakHashCountedSet<Value, Counter>::add(ValueType&& value) -> AddResult
+template<typename Value, typename WeakPtrImpl>
+inline auto WeakHashCountedSet<Value, WeakPtrImpl>::add(ValueType&& value) -> AddResult
 {
     auto result = m_impl.add(std::forward<Value>(value), 0);
     ++result.iterator->value;
     return result;
 }
 
-template<typename Value, typename Counter>
-inline bool WeakHashCountedSet<Value, Counter>::remove(const ValueType& value)
+template<typename Value, typename WeakPtrImpl>
+inline bool WeakHashCountedSet<Value, WeakPtrImpl>::remove(const ValueType& value)
 {
     return remove(find(value));
 }
 
-template<typename Value, typename Counter>
-inline bool WeakHashCountedSet<Value, Counter>::remove(iterator it)
+template<typename Value, typename WeakPtrImpl>
+inline bool WeakHashCountedSet<Value, WeakPtrImpl>::remove(iterator it)
 {
     if (it == end())
         return false;
@@ -110,6 +116,29 @@ inline bool WeakHashCountedSet<Value, Counter>::remove(iterator it)
     return true;
 }
 
+template<typename Value, typename WeakPtrImpl>
+inline bool WeakHashCountedSet<Value, WeakPtrImpl>::removeAll(const ValueType& value)
+{
+    return removeAll(find(value));
+}
+
+template<typename Value, typename WeakPtrImpl>
+inline bool WeakHashCountedSet<Value, WeakPtrImpl>::removeAll(iterator it)
+{
+    if (it == end())
+        return false;
+
+    m_impl.remove(it);
+    return true;
+}
+
+template<typename Value, typename WeakMapImpl>
+size_t containerSize(const WeakHashCountedSet<Value, WeakMapImpl>& container) { return container.computeSize(); }
+
+template<typename Value>
+using SingleThreadWeakHashCountedSet = WeakHashCountedSet<Value, SingleThreadWeakPtrImpl>;
+
 } // namespace WTF
 
+using WTF::SingleThreadWeakHashCountedSet;
 using WTF::WeakHashCountedSet;

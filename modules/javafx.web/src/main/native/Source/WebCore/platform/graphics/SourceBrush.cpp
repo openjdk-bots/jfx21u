@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2022 Apple Inc.  All rights reserved.
+ * Copyright (C) 2022-2023 Apple Inc.  All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -28,62 +28,48 @@
 
 namespace WebCore {
 
-SourceBrush::SourceBrush(const Color& color, std::optional<Brush>&& brush)
-    : m_color(color)
-    , m_brush(WTFMove(brush))
-{
-}
-
 const AffineTransform& SourceBrush::gradientSpaceTransform() const
 {
-    if (!m_brush)
-        return identity;
-
-    if (auto* gradient = std::get_if<Brush::LogicalGradient>(&m_brush->brush))
-        return gradient->spaceTransform;
-
+    if (auto* logicalGradient = std::get_if<SourceBrushLogicalGradient>(&m_patternGradient))
+        return logicalGradient->spaceTransform;
     return identity;
 }
 
 Gradient* SourceBrush::gradient() const
 {
-    if (!m_brush)
-        return nullptr;
-    if (auto* gradient = std::get_if<Brush::LogicalGradient>(&m_brush->brush))
-        return gradient->gradient.ptr();
+    if (auto* logicalGradient = std::get_if<SourceBrushLogicalGradient>(&m_patternGradient))
+        return logicalGradient->gradient.ptr();
     return nullptr;
 }
 
 Pattern* SourceBrush::pattern() const
 {
-    if (!m_brush)
-        return nullptr;
-    if (auto* pattern = std::get_if<Ref<Pattern>>(&m_brush->brush))
+    if (auto* pattern = std::get_if<Ref<Pattern>>(&m_patternGradient))
         return pattern->ptr();
     return nullptr;
 }
 
 void SourceBrush::setGradient(Ref<Gradient>&& gradient, const AffineTransform& spaceTransform)
 {
-    m_brush = { Brush::LogicalGradient { WTFMove(gradient), spaceTransform } };
+    m_patternGradient = SourceBrushLogicalGradient { WTFMove(gradient), spaceTransform };
 }
 
 void SourceBrush::setPattern(Ref<Pattern>&& pattern)
 {
-    m_brush = { WTFMove(pattern) };
+    m_patternGradient.emplace<Ref<Pattern>>(WTFMove(pattern));
 }
 
 WTF::TextStream& operator<<(TextStream& ts, const SourceBrush& brush)
 {
-    ts.dumpProperty("color", brush.color());
+    ts.dumpProperty("color"_s, brush.color());
 
     if (auto gradient = brush.gradient()) {
-        ts.dumpProperty("gradient", *gradient);
-        ts.dumpProperty("gradient-space-transform", brush.gradientSpaceTransform());
+        ts.dumpProperty("gradient"_s, *gradient);
+        ts.dumpProperty("gradient-space-transform"_s, brush.gradientSpaceTransform());
     }
 
     if (auto pattern = brush.pattern())
-        ts.dumpProperty("pattern", pattern);
+        ts.dumpProperty("pattern"_s, pattern);
 
     return ts;
 }

@@ -73,6 +73,8 @@ CallData JSCallbackConstructor::getConstructData(JSCell*)
     CallData constructData;
     constructData.type = CallData::Type::Native;
     constructData.native.function = constructJSCallbackConstructor;
+    constructData.native.isBoundFunction = false;
+    constructData.native.isWasm = false;
     return constructData;
 }
 

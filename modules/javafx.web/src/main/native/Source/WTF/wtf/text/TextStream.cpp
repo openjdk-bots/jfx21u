@@ -26,6 +26,7 @@
 #include "config.h"
 #include <wtf/text/TextStream.h>
 
+#include <wtf/text/MakeString.h>
 #include <wtf/text/WTFString.h>
 
 namespace WTF {
@@ -37,7 +38,7 @@ static inline bool hasFractions(double val)
     static constexpr double s_epsilon = 0.0001;
     int ival = static_cast<int>(val);
     double dval = static_cast<double>(ival);
-    return fabs(val - dval) > s_epsilon;
+    return std::abs(val - dval) > s_epsilon;
 }
 
 TextStream& TextStream::operator<<(bool b)
@@ -107,18 +108,24 @@ TextStream& TextStream::operator<<(double d)
 
 TextStream& TextStream::operator<<(const char* string)
 {
-    m_text.append(string);
+    m_text.append(unsafeSpan(string));
     return *this;
 }
 
 TextStream& TextStream::operator<<(const void* p)
 {
     char buffer[printBufferSize];
-    snprintf(buffer, sizeof(buffer) - 1, "%p", p);
+    SAFE_SPRINTF(std::span { buffer }, "%p", p);
     return *this << buffer;
 }
 
 TextStream& TextStream::operator<<(const AtomString& string)
+{
+    m_text.append(string);
+    return *this;
+}
+
+TextStream& TextStream::operator<<(const CString& string)
 {
     m_text.append(string);
     return *this;
@@ -139,6 +146,18 @@ TextStream& TextStream::operator<<(ASCIILiteral string)
 TextStream& TextStream::operator<<(StringView string)
 {
     m_text.append(string);
+    return *this;
+}
+
+TextStream& TextStream::operator<<(const HexNumberBuffer& buffer)
+{
+    m_text.append(buffer);
+    return *this;
+}
+
+TextStream& TextStream::operator<<(const FormattedCSSNumber& number)
+{
+    m_text.append(number);
     return *this;
 }
 
@@ -165,18 +184,18 @@ void TextStream::startGroup()
     TextStream& ts = *this;
 
     if (m_multiLineMode) {
-        ts << "\n";
+        ts << '\n';
         ts.writeIndent();
-        ts << "(";
+        ts << '(';
         ts.increaseIndent();
     } else
-        ts << " (";
+        ts << " ("_s;
 }
 
 void TextStream::endGroup()
 {
     TextStream& ts = *this;
-    ts << ")";
+    ts << ')';
     if (m_multiLineMode)
         ts.decreaseIndent();
 }
@@ -185,10 +204,10 @@ void TextStream::nextLine()
 {
     TextStream& ts = *this;
     if (m_multiLineMode) {
-        ts << "\n";
+        ts << '\n';
         ts.writeIndent();
     } else
-        ts << " ";
+        ts << ' ';
 }
 
 void TextStream::writeIndent()
@@ -200,7 +219,7 @@ void TextStream::writeIndent()
 void writeIndent(TextStream& ts, int indent)
 {
     for (int i = 0; i < indent; ++i)
-        ts << "  ";
+        ts << "  "_s;
 }
 
-}
+} // namespace WTF

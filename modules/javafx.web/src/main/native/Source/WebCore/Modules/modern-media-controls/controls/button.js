@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2016-2017 Apple Inc. All Rights Reserved.
+ * Copyright (C) 2016-2017 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -83,6 +83,7 @@ class Button extends LayoutItem
 
         this._loadImage(iconName);
         this.element.setAttribute("aria-label", iconName.label);
+        this.element.setAttribute("id", iconName.name);
     }
 
     get on()
@@ -133,6 +134,17 @@ class Button extends LayoutItem
     {
         // Implemented by subclasses.
         return {};
+    }
+
+    get circular()
+    {
+        return this.element.classList.contains("circular");
+    }
+
+    set circular(circular)
+    {
+        this.element.classList.toggle("circular", circular);
+        this._updateImageMetrics();
     }
 
     // Protected
@@ -202,12 +214,20 @@ class Button extends LayoutItem
 
     _updateImageMetrics()
     {
+        if (!this._imageSource)
+            return;
+
         let width = this._imageSource.width * this._scaleFactor;
         let height = this._imageSource.height * this._scaleFactor;
 
         if (this._iconName.type === "png" || this._iconName.type === "pdf") {
             width /= window.devicePixelRatio;
             height /= window.devicePixelRatio;
+        }
+
+        if (this.circular) {
+            width = Math.max(width, height);
+            height = width;
         }
 
         if (this.image.width === width && this.image.height === height)

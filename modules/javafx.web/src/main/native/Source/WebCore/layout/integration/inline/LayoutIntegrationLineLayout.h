@@ -25,21 +25,23 @@
 
 #pragma once
 
-#if ENABLE(LAYOUT_FORMATTING_CONTEXT)
-
 #include "FloatRect.h"
+#include "InlineDamage.h"
+#include "InlineFormattingConstraints.h"
+#include "InlineFormattingContext.h"
 #include "InlineIteratorInlineBox.h"
 #include "InlineIteratorLineBox.h"
 #include "InlineIteratorTextBox.h"
-#include "LayoutIntegrationBoxTree.h"
+#include "LayoutIntegrationBoxGeometryUpdater.h"
+#include "LayoutIntegrationBoxTreeUpdater.h"
 #include "LayoutPoint.h"
 #include "LayoutState.h"
 #include "RenderObjectEnums.h"
+#include "SVGTextChunk.h"
 #include <wtf/CheckedPtr.h>
 
 namespace WebCore {
 
-class GraphicsContext;
 class HitTestLocation;
 class HitTestRequest;
 class HitTestResult;
@@ -47,10 +49,6 @@ class RenderBlockFlow;
 class RenderBox;
 class RenderBoxModelObject;
 class RenderInline;
-class RenderLineBreak;
-class RenderListItem;
-class RenderListMarker;
-class RenderTable;
 struct PaintInfo;
 
 namespace Layout {
@@ -59,51 +57,62 @@ class InlineDamage;
 
 namespace LayoutIntegration {
 
-struct InlineContent;
+class InlineContent;
+struct LineAdjustment;
 
-class LineLayout : public CanMakeCheckedPtr {
-    WTF_MAKE_FAST_ALLOCATED;
+DECLARE_ALLOCATOR_WITH_HEAP_IDENTIFIER(LayoutIntegration_LineLayout);
+
+class LineLayout final : public CanMakeCheckedPtr<LineLayout> {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED_WITH_HEAP_IDENTIFIER(LineLayout, LayoutIntegration_LineLayout);
+    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(LineLayout);
 public:
     LineLayout(RenderBlockFlow&);
     ~LineLayout();
 
-    static RenderBlockFlow* blockContainer(RenderObject&);
+    static RenderBlockFlow* blockContainer(const RenderObject&);
     static LineLayout* containing(RenderObject&);
     static const LineLayout* containing(const RenderObject&);
 
-    static bool isEnabled();
     static bool canUseFor(const RenderBlockFlow&);
-    static bool canUseForAfterStyleChange(const RenderBlockFlow&, StyleDifference);
-    static bool canUseForAfterInlineBoxStyleChange(const RenderInline&, StyleDifference);
+    static bool canUseForPreferredWidthComputation(const RenderBlockFlow&);
+    static bool shouldInvalidateLineLayoutPathAfterContentChange(const RenderBlockFlow& parent, const RenderObject& rendererWithNewContent, const LineLayout&);
+    static bool shouldInvalidateLineLayoutPathAfterTreeMutation(const RenderBlockFlow& parent, const RenderObject& renderer, const LineLayout&, bool isRemoval);
 
-    bool shouldSwitchToLegacyOnInvalidation() const;
+    void updateFormattingContexGeometries(LayoutUnit availableLogicalWidth);
+    void updateOverflow();
+    static void updateStyle(const RenderObject&);
 
-    void updateFormattingRootGeometryAndInvalidate();
-    void updateReplacedDimensions(const RenderBox&);
-    void updateInlineBlockDimensions(const RenderBlock&);
-    void updateLineBreakBoxDimensions(const RenderLineBreak&);
-    void updateInlineBoxDimensions(const RenderInline&);
-    void updateInlineTableDimensions(const RenderTable&);
-    void updateListItemDimensions(const RenderListItem&);
-    void updateListMarkerDimensions(const RenderListMarker&);
-    void updateStyle(const RenderBoxModelObject&, const RenderStyle& oldStyle);
+    // Partial invalidation.
+    bool insertedIntoTree(const RenderElement& parent, RenderObject& child);
+    bool removedFromTree(const RenderElement& parent, RenderObject& child);
+    bool updateTextContent(const RenderText&, std::optional<size_t> offset, size_t oldLength);
+    bool rootStyleWillChange(const RenderBlockFlow&, const RenderStyle& newStyle);
+    bool styleWillChange(const RenderElement&, const RenderStyle& newStyle, StyleDifference);
+    bool boxContentWillChange(const RenderBox&);
 
     std::pair<LayoutUnit, LayoutUnit> computeIntrinsicWidthConstraints();
 
-    void layout();
-    void paint(PaintInfo&, const LayoutPoint& paintOffset);
-    bool hitTest(const HitTestRequest&, HitTestResult&, const HitTestLocation&, const LayoutPoint& accumulatedOffset, HitTestAction);
+    enum class ForceFullLayout : bool { No, Yes };
+    std::optional<LayoutRect> layout(ForceFullLayout = ForceFullLayout::No);
+    void paint(PaintInfo&, const LayoutPoint& paintOffset, const RenderInline* layerRenderer = nullptr);
+    bool hitTest(const HitTestRequest&, HitTestResult&, const HitTestLocation&, const LayoutPoint& accumulatedOffset, HitTestAction, const RenderInline* layerRenderer = nullptr);
     void adjustForPagination();
+    void shiftLinesBy(LayoutUnit blockShift);
 
     void collectOverflow();
-    LayoutRect visualOverflowBoundingBoxRectFor(const RenderInline&) const;
+    LayoutRect inkOverflowBoundingBoxRectFor(const RenderInline&) const;
     Vector<FloatRect> collectInlineBoxRects(const RenderInline&) const;
 
-    bool isPaginated() const { return m_isPaginatedContent; }
     LayoutUnit contentLogicalHeight() const;
+    std::optional<LayoutUnit> clampedContentLogicalHeight() const;
+    bool hasEllipsisInBlockDirectionOnLastFormattedLine() const;
+    bool contains(const RenderElement& renderer) const;
+
+    bool isPaginated() const;
     size_t lineCount() const;
-    bool hasVisualOverflow() const;
+    bool hasInkOverflow() const;
     LayoutUnit firstLinePhysicalBaseline() const;
+    LayoutUnit lastLinePhysicalBaseline() const;
     LayoutUnit lastLineLogicalBaseline() const;
     LayoutRect firstInlineBoxRect(const RenderInline&) const;
     LayoutRect enclosingBorderBoxRectFor(const RenderInline&) const;
@@ -115,9 +124,8 @@ public:
     InlineIterator::LineBoxIterator firstLineBox() const;
     InlineIterator::LineBoxIterator lastLineBox() const;
 
-    const RenderObject& rendererForLayoutBox(const Layout::Box&) const;
-    const RenderBlockFlow& flow() const { return downcast<RenderBlockFlow>(m_boxTree.rootRenderer()); }
-    RenderBlockFlow& flow() { return downcast<RenderBlockFlow>(m_boxTree.rootRenderer()); }
+    const RenderBlockFlow& flow() const { return downcast<RenderBlockFlow>(*m_rootLayoutBox->rendererForIntegration()); }
+    RenderBlockFlow& flow() { return downcast<RenderBlockFlow>(*m_rootLayoutBox->rendererForIntegration()); }
 
     static void releaseCaches(RenderView&);
 
@@ -125,30 +133,51 @@ public:
     void outputLineTree(WTF::TextStream&, size_t depth) const;
 #endif
 
+    // This is temporary, required by partial bailout check.
+    bool contentNeedsVisualReordering() const;
+    bool isDamaged() const { return !!m_lineDamage; }
+    const Layout::InlineDamage* damage() const { return m_lineDamage.get(); }
+#ifndef NDEBUG
+    bool hasDetachedContent() const { return m_lineDamage && m_lineDamage->hasDetachedContent(); }
+#endif
+
+    FloatRect applySVGTextFragments(SVGTextFragmentMap&&);
+
 private:
-    void prepareLayoutState();
-    void prepareFloatingState();
-    void constructContent();
+    void preparePlacedFloats();
+    FloatRect constructContent(const Layout::InlineLayoutState&, Layout::InlineLayoutResult&&);
+    Vector<LineAdjustment> adjustContentForPagination(const Layout::BlockLayoutState&, bool isPartialLayout);
+    void updateRenderTreePositions(const Vector<LineAdjustment>&, const Layout::InlineLayoutState&, bool didDiscardContent);
+
     InlineContent& ensureInlineContent();
-    void updateLayoutBoxDimensions(const RenderBox&);
+
+    Layout::LayoutState& layoutState() { return *m_layoutState; }
+    const Layout::LayoutState& layoutState() const { return *m_layoutState; }
 
     Layout::InlineDamage& ensureLineDamage();
 
-    const Layout::ContainerBox& rootLayoutBox() const;
-    Layout::ContainerBox& rootLayoutBox();
+    const Layout::ElementBox& rootLayoutBox() const { return *m_rootLayoutBox; }
+    Layout::ElementBox& rootLayoutBox() { return *m_rootLayoutBox; }
     void clearInlineContent();
-    void releaseCaches();
+    void releaseCachesAndResetDamage();
 
-    BoxTree m_boxTree;
-    Layout::LayoutState m_layoutState;
-    Layout::InlineFormattingState& m_inlineFormattingState;
+    LayoutUnit physicalBaselineForLine(const InlineDisplay::Line&) const;
+
+    bool isContentConsideredStale() const;
+
+private:
+    CheckedPtr<Layout::ElementBox> m_rootLayoutBox;
+    CheckedPtr<Document> m_document;
+    WeakPtr<Layout::LayoutState> m_layoutState;
+    Layout::BlockFormattingState& m_blockFormattingState;
+    Layout::InlineContentCache& m_inlineContentCache;
+    std::optional<Layout::ConstraintsForInlineContent> m_inlineContentConstraints;
     // FIXME: This should be part of LayoutState.
     std::unique_ptr<Layout::InlineDamage> m_lineDamage;
     std::unique_ptr<InlineContent> m_inlineContent;
-    bool m_isPaginatedContent { false };
+    BoxGeometryUpdater m_boxGeometryUpdater;
 };
 
 }
 }
 
-#endif

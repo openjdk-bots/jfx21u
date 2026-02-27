@@ -26,142 +26,279 @@
 #include "config.h"
 #include "LayoutIntegrationCoverage.h"
 
-#include "DeprecatedGlobalSettings.h"
-#include "HTMLTextFormControlElement.h"
+#include "Document.h"
 #include "InlineWalker.h"
-#include "Logging.h"
 #include "RenderBlockFlow.h"
-#include "RenderChildIterator.h"
+#include "RenderDeprecatedFlexibleBox.h"
+#include "RenderFlexibleBox.h"
 #include "RenderImage.h"
 #include "RenderInline.h"
 #include "RenderLineBreak.h"
-#include "RenderListItem.h"
 #include "RenderListMarker.h"
-#include "RenderMultiColumnFlow.h"
+#include "RenderObjectInlines.h"
+#include "RenderSVGBlock.h"
+#include "RenderSVGForeignObject.h"
+#include "RenderStyleInlines.h"
 #include "RenderTable.h"
 #include "RenderTextControl.h"
 #include "RenderView.h"
 #include "Settings.h"
+#include "StyleContentAlignmentData.h"
+#include "StyleSelfAlignmentData.h"
 #include <pal/Logging.h>
 #include <wtf/OptionSet.h>
-
-#if ENABLE(LAYOUT_FORMATTING_CONTEXT)
-
-#ifndef NDEBUG
-#define SET_REASON_AND_RETURN_IF_NEEDED(reason, reasons, includeReasons) { \
-        reasons.add(AvoidanceReason::reason); \
-        if (includeReasons == IncludeReasons::First) \
-            return reasons; \
-    }
-#else
-#define SET_REASON_AND_RETURN_IF_NEEDED(reason, reasons, includeReasons) { \
-        ASSERT_UNUSED(includeReasons, includeReasons == IncludeReasons::First); \
-        reasons.add(AvoidanceReason::reason); \
-        return reasons; \
-    }
-#endif
-
-#ifndef NDEBUG
-#define ADD_REASONS_AND_RETURN_IF_NEEDED(newReasons, reasons, includeReasons) { \
-        reasons.add(newReasons); \
-        if (includeReasons == IncludeReasons::First) \
-            return reasons; \
-    }
-#else
-#define ADD_REASONS_AND_RETURN_IF_NEEDED(newReasons, reasons, includeReasons) { \
-        ASSERT_UNUSED(includeReasons, includeReasons == IncludeReasons::First); \
-        reasons.add(newReasons); \
-        return reasons; \
-    }
-#endif
 
 namespace WebCore {
 namespace LayoutIntegration {
 
+enum class AvoidanceReason : uint32_t {
+    FeatureIsDisabled                   = 1U << 0,
+    FlexBoxHasNonFixedHeightInMainAxis  = 1U << 1,
+    FlexBoxNeedsBaseline                = 1U << 2,
+    FlexBoxIsOutOfFlow                  = 1U << 3,
+    FlexIsVertical                      = 1U << 4,
+    FlexWithNonInitialMinMaxHeight      = 1U << 5,
+    NoFlexLayoutIsNeeded                = 1U << 6,
+    FlexBoxHasUnsupportedOverflow       = 1U << 7,
+    // Unused                           = 1U << 8,
+    // Unused                           = 1U << 9,
+    // Unused                           = 1U << 10,
+    // Unused                           = 1U << 11,
+    FlexBoxHasUnsupportedTypeOfRenderer = 1U << 12,
+    FlexBoxHasMarginTrim                = 1U << 13,
+    FlexBoxHasOutOfFlowChild            = 1U << 14,
+    FlexBoxHasSVGChild                  = 1U << 15,
+    FlexBoxHasNestedFlex                = 1U << 16,
+    // Unused                           = 1U << 17,
+    // Unused                           = 1U << 18,
+    FlexItemHasNonFixedHeight           = 1U << 19,
+    FlexItemHasIntrinsicFlexBasis       = 1U << 20,
+    // Unused                           = 1U << 21,
+    // Unused                           = 1U << 22,
+    FlexItemHasContainsSize             = 1U << 23,
+    FlexItemHasUnsupportedOverflow      = 1U << 24,
+    FlexItemHasAspectRatio              = 1U << 25,
+    FlexItemHasBaselineAlign            = 1U << 26,
+    EndOfReasons                        = 1U << 27
+};
+
+enum class IncludeReasons : bool {
+    First,
+    All
+};
+
 #ifndef NDEBUG
+#define ADD_REASON_AND_RETURN_IF_NEEDED(reason, reasons, includeReasons) { \
+        reasons.add(AvoidanceReason::reason); \
+        if (includeReasons == IncludeReasons::First) \
+            return reasons; \
+        }
+#else
+#define ADD_REASON_AND_RETURN_IF_NEEDED(reason, reasons, includeReasons) { \
+        ASSERT_UNUSED(includeReasons, includeReasons == IncludeReasons::First); \
+        reasons.add(AvoidanceReason::reason); \
+        return reasons; \
+    }
+#endif
+
+static inline bool mayHaveScrollbarOrScrollableOverflow(const RenderStyle& style)
+{
+    return !style.isOverflowVisible() || !style.scrollbarGutter().isAuto();
+}
+
+static OptionSet<AvoidanceReason> canUseForFlexLayoutWithReason(const RenderFlexibleBox& flexBox, IncludeReasons includeReasons)
+{
+    auto reasons = OptionSet<AvoidanceReason> { };
+
+    if (!flexBox.document().settings().flexFormattingContextIntegrationEnabled())
+        ADD_REASON_AND_RETURN_IF_NEEDED(FeatureIsDisabled, reasons, includeReasons);
+
+    if (!flexBox.firstInFlowChild())
+        ADD_REASON_AND_RETURN_IF_NEEDED(NoFlexLayoutIsNeeded, reasons, includeReasons);
+
+    auto& flexBoxStyle = flexBox.style();
+    if (flexBoxStyle.display() == DisplayType::InlineFlex)
+        ADD_REASON_AND_RETURN_IF_NEEDED(FlexBoxNeedsBaseline, reasons, includeReasons);
+
+    auto isColumnDirection = flexBoxStyle.flexDirection() == FlexDirection::Column || flexBoxStyle.flexDirection() == FlexDirection::ColumnReverse;
+    auto isHorizontalWritingMode = flexBoxStyle.writingMode().isHorizontal();
+    if (!isHorizontalWritingMode) {
+        // FIXME: Integration layer needs to do geometry translate from logical to physical (or whatever render tree needs).
+        ADD_REASON_AND_RETURN_IF_NEEDED(FlexIsVertical, reasons, includeReasons);
+        }
+
+    if (((isHorizontalWritingMode && isColumnDirection) || (!isHorizontalWritingMode && !isColumnDirection)) && !flexBoxStyle.height().isFixed())
+        ADD_REASON_AND_RETURN_IF_NEEDED(FlexBoxHasNonFixedHeightInMainAxis, reasons, includeReasons);
+
+    if (mayHaveScrollbarOrScrollableOverflow(flexBoxStyle))
+        ADD_REASON_AND_RETURN_IF_NEEDED(FlexBoxHasUnsupportedOverflow, reasons, includeReasons);
+
+    if (flexBoxStyle.marginTrim() != RenderStyle::initialMarginTrim())
+        ADD_REASON_AND_RETURN_IF_NEEDED(FlexBoxHasMarginTrim, reasons, includeReasons);
+
+    auto isFlexBoxInsideBFC = [&] {
+        // FIXME: This may be somewhat expensive in some deeply nested cases.
+        for (auto* containingBlock = flexBox.containingBlock(); containingBlock && !is<RenderView>(*containingBlock); containingBlock = containingBlock->containingBlock()) {
+            if (containingBlock->style().display() != DisplayType::Block)
+        return false;
+            if (containingBlock->createsNewFormattingContext())
+        return true;
+    }
+            return true;
+    };
+    if (!isFlexBoxInsideBFC()) {
+        // FIXME: Nested flexing content requires integration layer handling "overriding" values (when e.g. parent flex/grid FC flexes this FC)
+        ADD_REASON_AND_RETURN_IF_NEEDED(FlexBoxHasNestedFlex, reasons, includeReasons);
+    }
+
+    if (flexBoxStyle.minHeight() != RenderStyle::initialMinSize() || flexBoxStyle.maxHeight() != RenderStyle::initialMaxSize())
+        ADD_REASON_AND_RETURN_IF_NEEDED(FlexWithNonInitialMinMaxHeight, reasons, includeReasons);
+
+    if (flexBox.isOutOfFlowPositioned()) {
+        // FIXME: Flex box needs to be able stretch (top/left/bottom/right).
+        ADD_REASON_AND_RETURN_IF_NEEDED(FlexBoxIsOutOfFlow, reasons, includeReasons);
+    }
+
+    for (auto& flexItem : childrenOfType<RenderElement>(flexBox)) {
+        auto& flexItemStyle = flexItem.style();
+
+        if (!flexItemStyle.flexBasis().isFixed()) {
+            // Note that percentage values of flex-basis are resolved against the flex item's containing block and if that containing block's size is indefinite, the used value for flex-basis is content.
+            ADD_REASON_AND_RETURN_IF_NEEDED(FlexItemHasIntrinsicFlexBasis, reasons, includeReasons);
+        }
+
+        if (!is<RenderBlock>(flexItem) || flexItem.isFieldset() || flexItem.isRenderTextControl() || flexItem.isRenderTable())
+            ADD_REASON_AND_RETURN_IF_NEEDED(FlexBoxHasUnsupportedTypeOfRenderer, reasons, includeReasons);
+
+        if (flexItem.isOutOfFlowPositioned())
+            ADD_REASON_AND_RETURN_IF_NEEDED(FlexBoxHasOutOfFlowChild, reasons, includeReasons);
+
+        if (!flexItem.isHorizontalWritingMode())
+            ADD_REASON_AND_RETURN_IF_NEEDED(FlexIsVertical, reasons, includeReasons);
+
+        if (flexItem.isRenderOrLegacyRenderSVGRoot())
+            ADD_REASON_AND_RETURN_IF_NEEDED(FlexBoxHasSVGChild, reasons, includeReasons);
+
+        if (flexItem.isFlexibleBoxIncludingDeprecated())
+            ADD_REASON_AND_RETURN_IF_NEEDED(FlexBoxHasNestedFlex, reasons, includeReasons);
+
+        if (!flexItemStyle.height().isFixed())
+            ADD_REASON_AND_RETURN_IF_NEEDED(FlexItemHasNonFixedHeight, reasons, includeReasons);
+
+        if (flexItemStyle.minHeight() != RenderStyle::initialMinSize() || flexItemStyle.maxHeight() != RenderStyle::initialMaxSize())
+            ADD_REASON_AND_RETURN_IF_NEEDED(FlexWithNonInitialMinMaxHeight, reasons, includeReasons);
+
+        if (flexItemStyle.containsSize())
+            ADD_REASON_AND_RETURN_IF_NEEDED(FlexItemHasContainsSize, reasons, includeReasons);
+
+        if (mayHaveScrollbarOrScrollableOverflow(flexItemStyle))
+            ADD_REASON_AND_RETURN_IF_NEEDED(FlexItemHasUnsupportedOverflow, reasons, includeReasons);
+
+        if ((is<RenderBox>(flexItem) && downcast<RenderBox>(flexItem).hasIntrinsicAspectRatio()) || flexItemStyle.hasAspectRatio())
+            ADD_REASON_AND_RETURN_IF_NEEDED(FlexItemHasAspectRatio, reasons, includeReasons);
+
+        auto alignValue = flexItemStyle.alignSelf().position() != ItemPosition::Auto ? flexItemStyle.alignSelf().position() : flexBoxStyle.alignItems().position();
+        if (alignValue == ItemPosition::Baseline || alignValue == ItemPosition::LastBaseline)
+            ADD_REASON_AND_RETURN_IF_NEEDED(FlexItemHasBaselineAlign, reasons, includeReasons);
+
+        for (auto& child : childrenOfType<RenderElement>(flexItem)) {
+            // FIXME: Should check descendants too?
+            if (child.style().height().isPercentOrCalculated())
+                ADD_REASON_AND_RETURN_IF_NEEDED(FlexItemHasNonFixedHeight, reasons, includeReasons);
+    }
+    }
+    return reasons;
+}
+
+#ifndef NDEBUG
+static void printTextForSubtree(const RenderElement& renderer, size_t& charactersLeft, TextStream& stream)
+{
+    for (auto& child : childrenOfType<RenderObject>(downcast<RenderElement>(renderer))) {
+        if (is<RenderText>(child)) {
+            auto text = downcast<RenderText>(child).text();
+            auto textView = StringView { text }.trim(isASCIIWhitespace<char16_t>);
+            auto length = std::min<size_t>(charactersLeft, textView.length());
+            stream << textView.left(length);
+            charactersLeft -= length;
+            continue;
+        }
+        printTextForSubtree(downcast<RenderElement>(child), charactersLeft, stream);
+    }
+}
+
+static Vector<const RenderFlexibleBox*> collectFlexBoxesForCurrentPage()
+{
+    Vector<const RenderFlexibleBox*> flexBoxes;
+    for (auto document : Document::allDocuments()) {
+        if (!document->renderView() || document->backForwardCacheState() != Document::NotInBackForwardCache)
+            continue;
+        if (!document->isHTMLDocument() && !document->isXHTMLDocument())
+            continue;
+        for (auto& descendant : descendantsOfType<RenderFlexibleBox>(*document->renderView()))
+            flexBoxes.append(&descendant);
+    }
+    return flexBoxes;
+}
+
 static void printReason(AvoidanceReason reason, TextStream& stream)
 {
     switch (reason) {
-    case AvoidanceReason::FlowIsInsideANonMultiColumnThread:
-        stream << "flow is inside a non-multicolumn container";
+    case AvoidanceReason::FeatureIsDisabled:
+        stream << "modern flex layout is disabled";
         break;
-    case AvoidanceReason::ContentIsRuby:
-        stream << "ruby";
+    case AvoidanceReason::FlexBoxHasNonFixedHeightInMainAxis:
+        stream << "flex container has non-fixed height";
         break;
-    case AvoidanceReason::FlowHasHangingPunctuation:
-        stream << "hanging punctuation";
+    case AvoidanceReason::FlexBoxNeedsBaseline:
+        stream << "inline flex box needs baseline";
         break;
-    case AvoidanceReason::FlowIsPaginated:
-        stream << "paginated";
+    case AvoidanceReason::FlexBoxHasUnsupportedOverflow:
+        stream << "flex box has non-hidden overflow";
         break;
-    case AvoidanceReason::FlowHasTextOverflow:
-        stream << "text-overflow";
+    case AvoidanceReason::FlexBoxHasUnsupportedTypeOfRenderer:
+        stream << "flex box has unsupported flex item renderer e.g. fieldset";
         break;
-    case AvoidanceReason::FlowHasLineClamp:
-        stream << "-webkit-line-clamp";
+    case AvoidanceReason::FlexBoxHasMarginTrim:
+        stream << "flex box has non-initial margin-trim";
         break;
-    case AvoidanceReason::FlowHasNonSupportedChild:
-        stream << "unsupported child renderer";
+    case AvoidanceReason::FlexBoxHasOutOfFlowChild:
+        stream << "flex box has out-of-flow child";
         break;
-    case AvoidanceReason::FlowHasUnsupportedFloat:
-        stream << "complicated float";
+    case AvoidanceReason::FlexBoxHasSVGChild:
+        stream << "flex box has svg child";
         break;
-    case AvoidanceReason::FlowHasLineBoxContainProperty:
-        stream << "line-box-contain value indicates variable line height";
+    case AvoidanceReason::FlexBoxHasNestedFlex:
+        stream << "flex box has nested flex";
         break;
-    case AvoidanceReason::FlowHasUnsupportedWritingMode:
-        stream << "unsupported writing mode (vertical-rl/horizontal-bt";
+    case AvoidanceReason::FlexItemHasNonFixedHeight:
+        stream << "flex item has non-fixed height value";
         break;
-    case AvoidanceReason::FlowHasLineAlignEdges:
-        stream << "-webkit-line-align edges";
+    case AvoidanceReason::FlexItemHasIntrinsicFlexBasis:
+        stream << "flex item has intrinsic flex basis value (e.g. min-content";
         break;
-    case AvoidanceReason::FlowHasLineSnap:
-        stream << "-webkit-line-snap property";
+    case AvoidanceReason::FlexItemHasContainsSize:
+        stream << "flex item has contains: size";
         break;
-    case AvoidanceReason::FlowHasPseudoFirstLetter:
-        stream << "first-letter";
+    case AvoidanceReason::FlexItemHasUnsupportedOverflow:
+        stream << "flex item has non-hidden overflow";
         break;
-    case AvoidanceReason::FlowHasTextCombine:
-        stream << "text combine";
+    case AvoidanceReason::FlexItemHasAspectRatio:
+        stream << "flex item has aspect-ratio ";
         break;
-    case AvoidanceReason::FlowHasAfterWhiteSpaceLineBreak:
-        stream << "line-break is after-white-space";
+    case AvoidanceReason::FlexItemHasBaselineAlign:
+        stream << "flex item has (last)baseline align";
         break;
-    case AvoidanceReason::FlowTextIsCombineText:
-        stream << "text is combine";
+    case AvoidanceReason::FlexBoxIsOutOfFlow:
+        stream << "flex box is out-of-flow positioned";
         break;
-    case AvoidanceReason::FlowTextIsSVGInlineText:
-        stream << "SVGInlineText";
+    case AvoidanceReason::FlexIsVertical:
+        stream << "flex box/item has vertical writing mode";
         break;
-    case AvoidanceReason::MultiColumnFlowIsNotTopLevel:
-        stream << "non top level column";
+    case AvoidanceReason::FlexWithNonInitialMinMaxHeight:
+        stream << "flex box/item has non-initial min/max height";
         break;
-    case AvoidanceReason::MultiColumnFlowHasColumnSpanner:
-        stream << "column has spanner";
-        break;
-    case AvoidanceReason::MultiColumnFlowVerticalAlign:
-        stream << "column with vertical-align != baseline";
-        break;
-    case AvoidanceReason::MultiColumnFlowIsFloating:
-        stream << "column with floating objects";
-        break;
-    case AvoidanceReason::FlowDoesNotEstablishInlineFormattingContext:
-        stream << "flow does not establishes inline formatting context";
-        break;
-    case AvoidanceReason::ChildBoxIsFloatingOrPositioned:
-        stream << "child box is floating or positioned";
-        break;
-    case AvoidanceReason::ContentIsSVG:
-        stream << "SVG content";
-        break;
-    case AvoidanceReason::InlineBoxNeedsLayer:
-        stream << "inline box needs layer";
-        break;
-    case AvoidanceReason::BoxDecorationBreakClone:
-        stream << "webkit-box-decoration-break: clone";
-        break;
-    case AvoidanceReason::FlowIsUnsupportedListItem:
-        stream << "list item with text-indent";
+    case AvoidanceReason::NoFlexLayoutIsNeeded:
+        stream << "flex box has no inflow child";
         break;
     default:
         break;
@@ -177,448 +314,85 @@ static void printReasons(OptionSet<AvoidanceReason> reasons, TextStream& stream)
     }
 }
 
-static void printTextForSubtree(const RenderElement& renderer, unsigned& charactersLeft, TextStream& stream)
+static void printLegacyFlexReasons()
 {
-    for (auto& child : childrenOfType<RenderObject>(downcast<RenderElement>(renderer))) {
-        if (is<RenderText>(child)) {
-            String text = downcast<RenderText>(child).text();
-            auto textView = StringView(text).stripWhiteSpace();
-            auto length = std::min(charactersLeft, textView.length());
-            stream << textView.left(length);
-            charactersLeft -= length;
-            continue;
-        }
-        printTextForSubtree(downcast<RenderElement>(child), charactersLeft, stream);
-    }
-}
-
-static unsigned contentLengthForSubtreeStayWithinBlockFlow(const RenderElement& renderer)
-{
-    unsigned textLength = 0;
-    for (auto& child : childrenOfType<RenderObject>(renderer)) {
-        if (is<RenderBlockFlow>(child)) {
-            // Do not descend into nested RenderBlockFlow.
-            continue;
-        }
-        if (is<RenderText>(child)) {
-            textLength += downcast<RenderText>(child).text().length();
-            continue;
-        }
-        textLength += contentLengthForSubtreeStayWithinBlockFlow(downcast<RenderElement>(child));
-    }
-    return textLength;
-}
-
-static unsigned contentLengthForBlockFlow(const RenderBlockFlow& blockFlow)
-{
-    return contentLengthForSubtreeStayWithinBlockFlow(blockFlow);
-}
-
-static Vector<const RenderBlockFlow*> collectRenderBlockFlowsForCurrentPage()
-{
-    Vector<const RenderBlockFlow*> renderFlows;
-    for (const auto* document : Document::allDocuments()) {
-        if (!document->renderView() || document->backForwardCacheState() != Document::NotInBackForwardCache)
-            continue;
-        if (!document->isHTMLDocument() && !document->isXHTMLDocument())
-            continue;
-        for (auto& descendant : descendantsOfType<RenderBlockFlow>(*document->renderView())) {
-            if (descendant.childrenInline())
-                renderFlows.append(&descendant);
-        }
-    }
-    return renderFlows;
-}
-
-static void printModernLineLayoutBlockList(void)
-{
-    auto renderBlockFlows = collectRenderBlockFlowsForCurrentPage();
-    if (!renderBlockFlows.size()) {
-        WTFLogAlways("No text found in this document\n");
+    auto flexBoxes = collectFlexBoxesForCurrentPage();
+    if (!flexBoxes.size()) {
+        WTFLogAlways("No flex box found in this document\n");
         return;
     }
     TextStream stream;
     stream << "---------------------------------------------------\n";
-    for (auto* flow : renderBlockFlows) {
-        auto reasons = canUseForLineLayoutWithReason(*flow, IncludeReasons::All);
+    for (auto* flexBox : flexBoxes) {
+        auto reasons = canUseForFlexLayoutWithReason(*flexBox, IncludeReasons::All);
         if (reasons.isEmpty())
             continue;
-        unsigned printedLength = 30;
+        size_t printedLength = 30;
         stream << "\"";
-        printTextForSubtree(*flow, printedLength, stream);
+        printTextForSubtree(*flexBox, printedLength, stream);
+        stream << "...\"";
         for (;printedLength > 0; --printedLength)
             stream << " ";
-        stream << "\"(" << contentLengthForBlockFlow(*flow) << "):";
         printReasons(reasons, stream);
         stream << "\n";
     }
     stream << "---------------------------------------------------\n";
     WTFLogAlways("%s", stream.release().utf8().data());
 }
+#endif
 
-static void printModernLineLayoutCoverage(void)
+bool canUseForLineLayout(const RenderBlockFlow& rootContainer)
 {
-    auto renderBlockFlows = collectRenderBlockFlowsForCurrentPage();
-    if (!renderBlockFlows.size()) {
-        WTFLogAlways("No text found in this document\n");
-        return;
-    }
-    TextStream stream;
-    HashMap<AvoidanceReason, unsigned, DefaultHash<uint64_t>, WTF::UnsignedWithZeroKeyHashTraits<uint64_t>> flowStatistics;
-    unsigned textLength = 0;
-    unsigned unsupportedTextLength = 0;
-    unsigned numberOfUnsupportedLeafBlocks = 0;
-    unsigned supportedButForcedToLineLayoutTextLength = 0;
-    unsigned numberOfSupportedButForcedToLineLayoutLeafBlocks = 0;
-    for (auto* flow : renderBlockFlows) {
-        auto flowLength = contentLengthForBlockFlow(*flow);
-        textLength += flowLength;
-        auto reasons = canUseForLineLayoutWithReason(*flow, IncludeReasons::All);
-        if (reasons.isEmpty()) {
-            if (flow->lineLayoutPath() == RenderBlockFlow::ForcedLegacyPath) {
-                supportedButForcedToLineLayoutTextLength += flowLength;
-                ++numberOfSupportedButForcedToLineLayoutLeafBlocks;
-            }
+    if (is<RenderSVGBlock>(rootContainer) && !rootContainer.isRenderOrLegacyRenderSVGForeignObject())
+        return rootContainer.document().settings().useIFCForSVGText();
+    return true;
+}
+
+bool canUseForPreferredWidthComputation(const RenderBlockFlow& blockContainer)
+{
+    for (auto walker = InlineWalker(blockContainer); !walker.atEnd(); walker.advance()) {
+        auto& renderer = *walker.current();
+        if (!renderer.isInFlow())
+        return false;
+
+        auto isFullySupportedInFlowRenderer = renderer.isRenderText() || is<RenderLineBreak>(renderer) || is<RenderInline>(renderer) || is<RenderListMarker>(renderer);
+        if (isFullySupportedInFlowRenderer)
             continue;
-        }
-        if (reasons.contains(AvoidanceReason::FlowDoesNotEstablishInlineFormattingContext))
-            continue;
-        ++numberOfUnsupportedLeafBlocks;
-        unsupportedTextLength += flowLength;
-        for (auto reason : reasons) {
-            auto result = flowStatistics.add(static_cast<uint64_t>(reason), flowLength);
-            if (!result.isNewEntry)
-                result.iterator->value += flowLength;
-        }
-    }
-    stream << "---------------------------------------------------\n";
-    if (supportedButForcedToLineLayoutTextLength) {
-        stream << "Modern line layout potential coverage: " << (float)(textLength - unsupportedTextLength) / (float)textLength * 100 << "%\n\n";
-        stream << "Modern line layout actual coverage: " << (float)(textLength - unsupportedTextLength - supportedButForcedToLineLayoutTextLength) / (float)textLength * 100 << "%\nForced line layout blocks: " << numberOfSupportedButForcedToLineLayoutLeafBlocks << " content length: " << supportedButForcedToLineLayoutTextLength << "(" << (float)supportedButForcedToLineLayoutTextLength / (float)textLength * 100 << "%)";
-    } else
-        stream << "Modern line layout coverage: " << (float)(textLength - unsupportedTextLength) / (float)textLength * 100 << "%";
-    stream << "\n\n";
-    stream << "Number of blocks: total(" <<  renderBlockFlows.size() << ") legacy(" << numberOfUnsupportedLeafBlocks << ")\nContent length: total(" <<
-        textLength << ") legacy(" << unsupportedTextLength << ")\n";
-    for (const auto& reasonEntry : flowStatistics) {
-        printReason(static_cast<AvoidanceReason>(reasonEntry.key), stream);
-        stream << ": " << (float)reasonEntry.value / (float)textLength * 100 << "%\n";
-    }
-    stream << "---------------------------------------------------\n";
-    WTFLogAlways("%s", stream.release().utf8().data());
-}
-#endif
 
-static OptionSet<AvoidanceReason> canUseForStyle(const RenderElement& renderer, IncludeReasons includeReasons)
-{
-    auto& style = renderer.style();
-    OptionSet<AvoidanceReason> reasons;
-    if (style.textOverflow() == TextOverflow::Ellipsis)
-        SET_REASON_AND_RETURN_IF_NEEDED(FlowHasTextOverflow, reasons, includeReasons);
-    if (style.writingMode() == WritingMode::BottomToTop)
-        SET_REASON_AND_RETURN_IF_NEEDED(FlowHasUnsupportedWritingMode, reasons, includeReasons);
-    if (style.hasPseudoStyle(PseudoId::FirstLetter))
-        SET_REASON_AND_RETURN_IF_NEEDED(FlowHasPseudoFirstLetter, reasons, includeReasons);
-    if (style.hasTextCombine())
-        SET_REASON_AND_RETURN_IF_NEEDED(FlowHasTextCombine, reasons, includeReasons);
-    if (!style.hangingPunctuation().isEmpty())
-        SET_REASON_AND_RETURN_IF_NEEDED(FlowHasHangingPunctuation, reasons, includeReasons)
-#if ENABLE(CSS_BOX_DECORATION_BREAK)
-    if (style.boxDecorationBreak() == BoxDecorationBreak::Clone)
-        SET_REASON_AND_RETURN_IF_NEEDED(BoxDecorationBreakClone, reasons, includeReasons);
-#endif
-    if (renderer.isAnonymousBlock() && renderer.parent()->style().textOverflow() == TextOverflow::Ellipsis)
-        SET_REASON_AND_RETURN_IF_NEEDED(FlowHasTextOverflow, reasons, includeReasons);
-
-    // These are non-standard properties.
-    if (style.lineBreak() == LineBreak::AfterWhiteSpace)
-        SET_REASON_AND_RETURN_IF_NEEDED(FlowHasAfterWhiteSpaceLineBreak, reasons, includeReasons);
-    if (style.lineBoxContain() != RenderStyle::initialLineBoxContain())
-        SET_REASON_AND_RETURN_IF_NEEDED(FlowHasLineBoxContainProperty, reasons, includeReasons);
-    if (style.lineAlign() != LineAlign::None)
-        SET_REASON_AND_RETURN_IF_NEEDED(FlowHasLineAlignEdges, reasons, includeReasons);
-    if (style.lineSnap() != LineSnap::None)
-        SET_REASON_AND_RETURN_IF_NEEDED(FlowHasLineSnap, reasons, includeReasons);
-    if (!renderer.parent()->style().lineClamp().isNone()) {
-        // Line clamp is on the deprecated flex box and not the root.
-        SET_REASON_AND_RETURN_IF_NEEDED(FlowHasLineClamp, reasons, includeReasons);
-    }
-
-    return reasons;
-}
-
-static OptionSet<AvoidanceReason> canUseForRenderInlineChild(const RenderInline& renderInline, IncludeReasons includeReasons)
-{
-    OptionSet<AvoidanceReason> reasons;
-
-    if (renderInline.isSVGInline())
-        SET_REASON_AND_RETURN_IF_NEEDED(ContentIsSVG, reasons, includeReasons);
-    if (renderInline.isRubyInline())
-        SET_REASON_AND_RETURN_IF_NEEDED(ContentIsRuby, reasons, includeReasons);
-    if (renderInline.requiresLayer())
-        SET_REASON_AND_RETURN_IF_NEEDED(InlineBoxNeedsLayer, reasons, includeReasons)
-    if (renderInline.isInFlowPositioned())
-        SET_REASON_AND_RETURN_IF_NEEDED(ChildBoxIsFloatingOrPositioned, reasons, includeReasons);
-
-    auto styleReasons = canUseForStyle(renderInline, includeReasons);
-    if (styleReasons)
-        ADD_REASONS_AND_RETURN_IF_NEEDED(styleReasons, reasons, includeReasons);
-
-    return reasons;
-}
-
-static OptionSet<AvoidanceReason> canUseForChild(const RenderObject& child, IncludeReasons includeReasons)
-{
-    OptionSet<AvoidanceReason> reasons;
-
-    if (is<RenderText>(child)) {
-        if (child.isCombineText())
-            SET_REASON_AND_RETURN_IF_NEEDED(FlowTextIsCombineText, reasons, includeReasons);
-        if (child.isSVGInlineText())
-            SET_REASON_AND_RETURN_IF_NEEDED(FlowTextIsSVGInlineText, reasons, includeReasons);
-
-        return reasons;
-    }
-
-    if (is<RenderLineBreak>(child))
-        return reasons;
-
-    if (is<RenderReplaced>(child)) {
-        auto& replaced = downcast<RenderReplaced>(child);
-        if (replaced.isFloating() || replaced.isPositioned())
-            SET_REASON_AND_RETURN_IF_NEEDED(ChildBoxIsFloatingOrPositioned, reasons, includeReasons)
-
-        if (replaced.isSVGRootOrLegacySVGRoot())
-            SET_REASON_AND_RETURN_IF_NEEDED(ContentIsSVG, reasons, includeReasons);
-
-        return reasons;
-    }
-
-    if (is<RenderListItem>(child)) {
-        if (child.isPositioned() || child.isFloating())
-            SET_REASON_AND_RETURN_IF_NEEDED(FlowIsUnsupportedListItem, reasons, includeReasons);
-        return reasons;
-    }
-
-    if (is<RenderListMarker>(child) && is<RenderListItem>(child.parent()) && !is<RenderListMarker>(child.nextSibling()))
-        return reasons;
-
-    if (is<RenderTable>(child)) {
-        auto& table = downcast<RenderTable>(child);
-        if (table.isFloating() || table.isPositioned())
-            SET_REASON_AND_RETURN_IF_NEEDED(ChildBoxIsFloatingOrPositioned, reasons, includeReasons)
-        return reasons;
-    }
-
-    if (is<RenderBlockFlow>(child)) {
-        auto& block = downcast<RenderBlockFlow>(child);
-        if (block.isFloating() || block.isPositioned())
-            SET_REASON_AND_RETURN_IF_NEEDED(ChildBoxIsFloatingOrPositioned, reasons, includeReasons)
-        if (block.isRubyRun())
-            SET_REASON_AND_RETURN_IF_NEEDED(ContentIsRuby, reasons, includeReasons);
-
-        return reasons;
-    }
-
-    if (is<RenderInline>(child)) {
-        auto renderInlineReasons = canUseForRenderInlineChild(downcast<RenderInline>(child), includeReasons);
-        if (renderInlineReasons)
-            ADD_REASONS_AND_RETURN_IF_NEEDED(renderInlineReasons, reasons, includeReasons);
-        return reasons;
-    }
-
-    SET_REASON_AND_RETURN_IF_NEEDED(FlowHasNonSupportedChild, reasons, includeReasons);
-    return reasons;
-}
-
-OptionSet<AvoidanceReason> canUseForLineLayoutWithReason(const RenderBlockFlow& flow, IncludeReasons includeReasons)
-{
-#ifndef NDEBUG
-    static std::once_flag onceFlag;
-    std::call_once(onceFlag, [] {
-        PAL::registerNotifyCallback("com.apple.WebKit.showModernLineLayoutCoverage"_s, Function<void()> { printModernLineLayoutCoverage });
-        PAL::registerNotifyCallback("com.apple.WebKit.showModernLineLayoutReasons"_s, Function<void()> { printModernLineLayoutBlockList });
-    });
-#endif
-    OptionSet<AvoidanceReason> reasons;
-    // FIXME: For tests that disable SLL and expect to get CLL.
-    if (!DeprecatedGlobalSettings::inlineFormattingContextIntegrationEnabled())
-        SET_REASON_AND_RETURN_IF_NEEDED(FeatureIsDisabled, reasons, includeReasons);
-    auto establishesInlineFormattingContext = [&] {
-        if (flow.isRenderView()) {
-            // RenderView initiates a block formatting context.
-            return false;
-        }
-        ASSERT(flow.parent());
-        auto* firstInFlowChild = flow.firstInFlowChild();
-        if (!firstInFlowChild) {
-            // Empty block containers do not initiate inline formatting context.
-            return false;
-        }
-        return firstInFlowChild->isInline() || firstInFlowChild->isInlineBlockOrInlineTable();
-    };
-    if (!establishesInlineFormattingContext())
-        SET_REASON_AND_RETURN_IF_NEEDED(FlowDoesNotEstablishInlineFormattingContext, reasons, includeReasons);
-    if (flow.fragmentedFlowState() != RenderObject::NotInsideFragmentedFlow) {
-        auto* fragmentedFlow = flow.enclosingFragmentedFlow();
-        if (!is<RenderMultiColumnFlow>(fragmentedFlow))
-            SET_REASON_AND_RETURN_IF_NEEDED(FlowIsInsideANonMultiColumnThread, reasons, includeReasons);
-        auto& columnThread = downcast<RenderMultiColumnFlow>(*fragmentedFlow);
-        if (columnThread.parent() != &flow.view() || !flow.style().isHorizontalWritingMode())
-            SET_REASON_AND_RETURN_IF_NEEDED(MultiColumnFlowIsNotTopLevel, reasons, includeReasons);
-        if (columnThread.hasColumnSpanner())
-            SET_REASON_AND_RETURN_IF_NEEDED(MultiColumnFlowHasColumnSpanner, reasons, includeReasons);
-        auto& style = flow.style();
-        if (style.verticalAlign() != VerticalAlign::Baseline)
-            SET_REASON_AND_RETURN_IF_NEEDED(MultiColumnFlowVerticalAlign, reasons, includeReasons);
-        if (style.isFloating())
-            SET_REASON_AND_RETURN_IF_NEEDED(MultiColumnFlowIsFloating, reasons, includeReasons);
-    }
-    if (flow.isRubyText() || flow.isRubyBase())
-        SET_REASON_AND_RETURN_IF_NEEDED(ContentIsRuby, reasons, includeReasons);
-    if (is<RenderListItem>(flow) && (flow.isPositioned() || flow.isFloating()))
-        SET_REASON_AND_RETURN_IF_NEEDED(FlowIsUnsupportedListItem, reasons, includeReasons);
-
-    // Printing does pagination without a flow thread.
-    if (flow.document().paginated())
-        SET_REASON_AND_RETURN_IF_NEEDED(FlowIsPaginated, reasons, includeReasons);
-    // This currently covers <blockflow>#text</blockflow>, <blockflow>#text<br></blockflow> and mutiple (sibling) RenderText cases.
-    // The <blockflow><inline>#text</inline></blockflow> case is also popular and should be relatively easy to cover.
-    auto contentHasFloat = flow.containsFloats();
-    for (auto walker = InlineWalker(flow); !walker.atEnd(); walker.advance()) {
-        auto& child = *walker.current();
-        if (auto childReasons = canUseForChild(child, includeReasons))
-            ADD_REASONS_AND_RETURN_IF_NEEDED(childReasons, reasons, includeReasons);
-        auto nonLineBreakBoxWithFloatClear = contentHasFloat && !is<RenderLineBreak>(child) && RenderStyle::usedClear(child) != UsedClear::None;
-        if (nonLineBreakBoxWithFloatClear)
-            SET_REASON_AND_RETURN_IF_NEEDED(FlowHasUnsupportedFloat, reasons, includeReasons);
-    }
-    auto styleReasons = canUseForStyle(flow, includeReasons);
-    if (styleReasons)
-        ADD_REASONS_AND_RETURN_IF_NEEDED(styleReasons, reasons, includeReasons);
-    // We can't use the code path if any lines would need to be shifted below floats. This is because we don't keep per-line y coordinates.
-    if (flow.containsFloats()) {
-        for (auto& floatingObject : *flow.floatingObjectSet()) {
-            ASSERT(floatingObject);
-            // if a float has a shape, we cannot tell if content will need to be shifted until after we lay it out,
-            // since the amount of space is not uniform for the height of the float.
-            if (floatingObject->renderer().shapeOutsideInfo())
-                SET_REASON_AND_RETURN_IF_NEEDED(FlowHasUnsupportedFloat, reasons, includeReasons);
-        }
-    }
-    return reasons;
-}
-
-bool canUseForLineLayout(const RenderBlockFlow& flow)
-{
-    return canUseForLineLayoutWithReason(flow, IncludeReasons::First).isEmpty();
-}
-
-bool canUseForLineLayoutAfterStyleChange(const RenderBlockFlow& blockContainer, StyleDifference diff)
-{
-    switch (diff) {
-    case StyleDifference::Equal:
-    case StyleDifference::RecompositeLayer:
-        return true;
-    case StyleDifference::Repaint:
-    case StyleDifference::RepaintIfText:
-    case StyleDifference::RepaintLayer:
-        // FIXME: We could do a more focused style check by matching RendererStyle::changeRequiresRepaint&co.
-        return canUseForStyle(blockContainer, IncludeReasons::First).isEmpty();
-    case StyleDifference::LayoutPositionedMovementOnly:
-        return true;
-    case StyleDifference::SimplifiedLayout:
-    case StyleDifference::SimplifiedLayoutAndPositionedMovement:
-        return canUseForStyle(blockContainer, IncludeReasons::First).isEmpty();
-    case StyleDifference::Layout:
-    case StyleDifference::NewStyle:
-        return canUseForLineLayout(blockContainer);
-    }
-    ASSERT_NOT_REACHED();
-    return canUseForLineLayout(blockContainer);
-}
-
-bool canUseForLineLayoutAfterInlineBoxStyleChange(const RenderInline& renderer, StyleDifference)
-{
-    return canUseForRenderInlineChild(renderer, IncludeReasons::First).isEmpty();
-}
-
-bool canUseForFlexLayout(const RenderFlexibleBox& flexBox)
-{
-    if (!flexBox.document().settings().flexFormattingContextIntegrationEnabled())
+        auto& unsupportedRenderElement = downcast<RenderElement>(renderer);
+        if (!unsupportedRenderElement.writingMode().isHorizontal() || !unsupportedRenderElement.style().logicalWidth().isFixed())
         return false;
 
-    if (!flexBox.firstInFlowChild())
-        return false;
-
-    auto& flexBoxStyle = flexBox.style();
-    // FIXME: Needs baseline support.
-    if (flexBoxStyle.display() == DisplayType::InlineFlex)
-        return false;
-
-    // FIXME: Flex subclasses are not supported yet.
-    if (flexBoxStyle.display() != DisplayType::Flex)
-        return false;
-
-    if (!flexBoxStyle.isHorizontalWritingMode() || !flexBoxStyle.isLeftToRightDirection())
-        return false;
-
-    if (flexBoxStyle.flexDirection() == FlexDirection::Column || flexBoxStyle.flexDirection() == FlexDirection::ColumnReverse)
-        return false;
-
-    if (flexBoxStyle.logicalHeight().isPercent())
-        return false;
-
-    if (flexBoxStyle.overflowY() == Overflow::Scroll || flexBoxStyle.overflowY() == Overflow::Auto)
-        return false;
-
-    auto alignItemValue = flexBoxStyle.alignItems().position();
-    if (alignItemValue == ItemPosition::Baseline || alignItemValue == ItemPosition::LastBaseline || alignItemValue == ItemPosition::SelfStart || alignItemValue == ItemPosition::SelfEnd)
-        return false;
-    if (flexBoxStyle.alignContent().position() != ContentPosition::Normal || flexBoxStyle.alignContent().distribution() != ContentDistribution::Default || flexBoxStyle.alignContent().overflow() != OverflowAlignment::Default)
-        return false;
-    if (!flexBoxStyle.rowGap().isNormal() || !flexBoxStyle.columnGap().isNormal())
-        return false;
-
-    for (auto& flexItem : childrenOfType<RenderElement>(flexBox)) {
-        if (!is<RenderBlock>(flexItem))
+        auto isNonSupportedFixedWidthContent = [&] {
+            // FIXME: Implement this image special in line builder.
+            auto allowImagesToBreak = !blockContainer.document().inQuirksMode() || !blockContainer.isRenderTableCell();
+            if (!allowImagesToBreak)
+                return true;
+            // FIXME: See RenderReplaced::computePreferredLogicalWidths where m_minPreferredLogicalWidth is set to 0.
+            auto isReplacedWithSpecialIntrinsicWidth = [&] {
+                if (CheckedPtr renderReplaced = dynamicDowncast<RenderReplaced>(unsupportedRenderElement))
+                    return renderReplaced->style().logicalMaxWidth().isPercentOrCalculated();
             return false;
-        if (flexItem.isFloating() || flexItem.isOutOfFlowPositioned())
-            return false;
-        if (flexItem.isSVGRootOrLegacySVGRoot())
-            return false;
-        // FIXME: No nested flexbox support.
-        if (flexItem.isFlexibleBoxIncludingDeprecated())
-            return false;
-        if (flexItem.isFieldset() || flexItem.isTextControl())
-            return false;
-        if (flexItem.isTable())
-            return false;
-        auto& flexItemStyle = flexItem.style();
-        if (!flexItemStyle.isHorizontalWritingMode() || !flexItemStyle.isLeftToRightDirection())
-            return false;
-        if (!flexItemStyle.height().isFixed())
-            return false;
-        if (!flexItemStyle.flexBasis().isAuto() && !flexItemStyle.flexBasis().isFixed())
-            return false;
-        if (flexItemStyle.flexShrink() > 0 && flexItemStyle.flexShrink() < 1)
-            return false;
-        if (flexItemStyle.flexGrow() > 0 && flexItemStyle.flexGrow() < 1)
-            return false;
-        if (flexItemStyle.containsSize())
-            return false;
-        if (flexItemStyle.overflowX() == Overflow::Scroll || flexItemStyle.overflowY() == Overflow::Scroll)
-            return false;
-        if (flexItem.hasIntrinsicAspectRatio() || flexItemStyle.hasAspectRatio())
-            return false;
-        auto alignSelfValue = flexItemStyle.alignSelf().position();
-        if (alignSelfValue == ItemPosition::Baseline || alignSelfValue == ItemPosition::LastBaseline || alignSelfValue == ItemPosition::SelfStart || alignSelfValue == ItemPosition::SelfEnd)
+            };
+            return isReplacedWithSpecialIntrinsicWidth();
+        };
+        if (isNonSupportedFixedWidthContent())
             return false;
     }
     return true;
 }
 
+bool canUseForFlexLayout(const RenderFlexibleBox& flexBox)
+{
+#ifndef NDEBUG
+    static std::once_flag onceFlag;
+    std::call_once(onceFlag, [] {
+        PAL::registerNotifyCallback("com.apple.WebKit.showLegacyFlexReasons"_s, Function<void()> { printLegacyFlexReasons });
+    });
+#endif
+    return canUseForFlexLayoutWithReason(flexBox, IncludeReasons::First).isEmpty();
+}
+
 }
 }
 
-#endif

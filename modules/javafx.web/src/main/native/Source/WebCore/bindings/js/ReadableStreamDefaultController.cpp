@@ -62,8 +62,9 @@ void ReadableStreamDefaultController::close()
 {
     JSC::MarkedArgumentBuffer arguments;
     arguments.append(&jsController());
+    ASSERT(!arguments.hasOverflowed());
 
-    auto* clientData = static_cast<JSVMClientData*>(globalObject().vm().clientData);
+    auto* clientData = downcast<JSVMClientData>(globalObject().vm().clientData);
     auto& privateName = clientData->builtinFunctions().readableStreamInternalsBuiltins().readableStreamDefaultControllerClosePrivateName();
 
     invokeReadableStreamDefaultControllerFunction(globalObject(), privateName, arguments);
@@ -78,7 +79,7 @@ void ReadableStreamDefaultController::error(const Exception& exception)
     auto scope = DECLARE_CATCH_SCOPE(vm);
     auto value = createDOMException(&lexicalGlobalObject, exception.code(), exception.message());
 
-    if (UNLIKELY(scope.exception())) {
+    if (scope.exception()) [[unlikely]] {
         ASSERT(vm.hasPendingTerminationException());
         return;
     }
@@ -86,8 +87,9 @@ void ReadableStreamDefaultController::error(const Exception& exception)
     JSC::MarkedArgumentBuffer arguments;
     arguments.append(&jsController());
     arguments.append(value);
+    ASSERT(!arguments.hasOverflowed());
 
-    auto* clientData = static_cast<JSVMClientData*>(vm.clientData);
+    auto* clientData = downcast<JSVMClientData>(vm.clientData);
     auto& privateName = clientData->builtinFunctions().readableStreamInternalsBuiltins().readableStreamDefaultControllerErrorPrivateName();
 
     invokeReadableStreamDefaultControllerFunction(globalObject(), privateName, arguments);
@@ -102,8 +104,9 @@ bool ReadableStreamDefaultController::enqueue(JSC::JSValue value)
     JSC::MarkedArgumentBuffer arguments;
     arguments.append(&jsController());
     arguments.append(value);
+    ASSERT(!arguments.hasOverflowed());
 
-    auto* clientData = static_cast<JSVMClientData*>(lexicalGlobalObject.vm().clientData);
+    auto* clientData = downcast<JSVMClientData>(lexicalGlobalObject.vm().clientData);
     auto& privateName = clientData->builtinFunctions().readableStreamInternalsBuiltins().readableStreamDefaultControllerEnqueuePrivateName();
 
     return invokeReadableStreamDefaultControllerFunction(globalObject(), privateName, arguments);
@@ -112,7 +115,7 @@ bool ReadableStreamDefaultController::enqueue(JSC::JSValue value)
 bool ReadableStreamDefaultController::enqueue(RefPtr<JSC::ArrayBuffer>&& buffer)
 {
     if (!buffer) {
-        error(Exception { OutOfMemoryError });
+        error(Exception { ExceptionCode::OutOfMemoryError });
         return false;
     }
 

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2020-2021 Apple Inc. All rights reserved.
+ * Copyright (C) 2020-2023 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -34,6 +34,8 @@
 #include <unicode/uloc.h>
 #include <wtf/unicode/icu/ICUHelpers.h>
 
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+
 namespace JSC {
 
 const ClassInfo IntlDisplayNames::s_info = { "Object"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(IntlDisplayNames) };
@@ -53,12 +55,6 @@ Structure* IntlDisplayNames::createStructure(VM& vm, JSGlobalObject* globalObjec
 IntlDisplayNames::IntlDisplayNames(VM& vm, Structure* structure)
     : Base(vm, structure)
 {
-}
-
-void IntlDisplayNames::finishCreation(VM& vm)
-{
-    Base::finishCreation(vm);
-    ASSERT(inherits(info()));
 }
 
 // https://tc39.es/ecma402/#sec-Intl.DisplayNames
@@ -132,7 +128,7 @@ void IntlDisplayNames::initializeDisplayNames(JSGlobalObject* globalObject, JSVa
         UDISPCTX_NO_SUBSTITUTE,
     };
     m_localeCString = m_locale.utf8();
-    m_displayNames = std::unique_ptr<ULocaleDisplayNames, ULocaleDisplayNamesDeleter>(uldn_openForContext(m_localeCString.data(), contexts, WTF_ARRAY_LENGTH(contexts), &status));
+    m_displayNames = std::unique_ptr<ULocaleDisplayNames, ULocaleDisplayNamesDeleter>(uldn_openForContext(m_localeCString.data(), contexts, std::size(contexts), &status));
     if (U_FAILURE(status)) {
         throwTypeError(globalObject, scope, "failed to initialize DisplayNames"_s);
         return;
@@ -152,7 +148,7 @@ JSValue IntlDisplayNames::of(JSGlobalObject* globalObject, JSValue codeValue) co
 
     // https://tc39.es/proposal-intl-displaynames/#sec-canonicalcodefordisplaynames
     auto canonicalizeCodeForDisplayNames = [](Type type, String&& code) -> CString {
-        ASSERT(code.isAllASCII());
+        ASSERT(code.containsOnlyASCII());
         switch (type) {
         case Type::Language: {
             return canonicalizeUnicodeLocaleID(code.ascii()).ascii();
@@ -160,19 +156,19 @@ JSValue IntlDisplayNames::of(JSGlobalObject* globalObject, JSValue codeValue) co
         case Type::Region: {
             // Let code be the result of mapping code to upper case as described in 6.1.
             auto result = code.ascii();
-            char* mutableData = result.mutableData();
-            for (unsigned index = 0; index < result.length(); ++index)
-                mutableData[index] = toASCIIUpper(mutableData[index]);
+            for (auto& character : result.mutableSpan())
+                character = toASCIIUpper(character);
             return result;
         }
         case Type::Script: {
             // Let code be the result of mapping the first character in code to upper case, and mapping the second, third and fourth character in code to lower case, as described in 6.1.
             auto result = code.ascii();
-            char* mutableData = result.mutableData();
-            if (result.length() >= 1)
+            auto mutableData = result.mutableSpan();
+            if (mutableData.size() >= 1) {
                 mutableData[0] = toASCIIUpper(mutableData[0]);
-            for (unsigned index = 1; index < result.length(); ++index)
-                mutableData[index] = toASCIILower(mutableData[index]);
+                for (auto& character : mutableData.subspan(1))
+                    character = toASCIILower(character);
+            }
             return result;
         }
         case Type::Currency:
@@ -193,7 +189,7 @@ JSValue IntlDisplayNames::of(JSGlobalObject* globalObject, JSValue codeValue) co
         return { };
     };
 
-    Vector<UChar, 32> buffer;
+    Vector<char16_t, 32> buffer;
     UErrorCode status = U_ZERO_ERROR;
     CString canonicalCode;
     switch (m_type) {
@@ -237,7 +233,7 @@ JSValue IntlDisplayNames::of(JSGlobalObject* globalObject, JSValue codeValue) co
             throwRangeError(globalObject, scope, "argument is not a well-formed currency code"_s);
             return { };
         }
-        ASSERT(code.isAllASCII());
+        ASSERT(code.containsOnlyASCII());
 
         UCurrNameStyle style = UCURR_LONG_NAME;
         switch (m_style) {
@@ -253,7 +249,7 @@ JSValue IntlDisplayNames::of(JSGlobalObject* globalObject, JSValue codeValue) co
         }
 
         // 6. Let code be the result of mapping code to upper case as described in 6.1.
-        const UChar currency[4] = {
+        const char16_t currency[4] = {
             toASCIIUpper(code[0]),
             toASCIIUpper(code[1]),
             toASCIIUpper(code[2]),
@@ -262,17 +258,17 @@ JSValue IntlDisplayNames::of(JSGlobalObject* globalObject, JSValue codeValue) co
         // The result of ucurr_getName is static string so that we do not need to free the result.
         int32_t length = 0;
         UBool isChoiceFormat = false; // We need to pass this, otherwise, we will see crash in ICU 64.
-        const UChar* result = ucurr_getName(currency, m_localeCString.data(), style, &isChoiceFormat, &length, &status);
+        const char16_t* result = ucurr_getName(currency, m_localeCString.data(), style, &isChoiceFormat, &length, &status);
         if (U_FAILURE(status))
             return throwTypeError(globalObject, scope, "Failed to query a display name."_s);
         // ucurr_getName returns U_USING_DEFAULT_WARNING if the display-name is not found. But U_USING_DEFAULT_WARNING is returned even if
         // narrow and short results are the same: narrow "USD" is "$" with U_USING_DEFAULT_WARNING since short "USD" is also "$". We need to check
         // result == currency to check whether ICU actually failed to find the corresponding display-name. This pointer comparison is ensured by
         // ICU API document.
-        // > Returns pointer to display string of 'len' UChars. If the resource data contains no entry for 'currency', then 'currency' itself is returned.
+        // > Returns pointer to display string of 'len' char16_ts. If the resource data contains no entry for 'currency', then 'currency' itself is returned.
         if (status == U_USING_DEFAULT_WARNING && result == currency)
-            return (m_fallback == Fallback::None) ? jsUndefined() : jsString(vm, String(currency, 3));
-        return jsString(vm, String(result, length));
+            return (m_fallback == Fallback::None) ? jsUndefined() : jsString(vm, StringView({ currency, 3 }));
+        return jsString(vm, String({ result, static_cast<size_t>(length) }));
     }
     case Type::Calendar: {
         // a. If code does not match the Unicode Locale Identifier type nonterminal, throw a RangeError exception.
@@ -336,7 +332,7 @@ JSValue IntlDisplayNames::of(JSGlobalObject* globalObject, JSValue codeValue) co
             break;
         }
 
-        buffer = vm.intlCache().getFieldDisplayName(m_localeCString.data(), field.value(), style, status);
+        buffer = vm.intlCache().getFieldDisplayName(m_localeCString, field.value(), style, status);
         if (U_FAILURE(status))
             return (m_fallback == Fallback::None) ? jsUndefined() : jsString(vm, WTFMove(code));
         return jsString(vm, String(WTFMove(buffer)));
@@ -346,7 +342,7 @@ JSValue IntlDisplayNames::of(JSGlobalObject* globalObject, JSValue codeValue) co
         // uldn_localeDisplayName, uldn_regionDisplayName, and uldn_scriptDisplayName return U_ILLEGAL_ARGUMENT_ERROR if the display-name is not found.
         // We should return undefined if fallback is "none". Otherwise, we should return input value.
         if (status == U_ILLEGAL_ARGUMENT_ERROR)
-            return (m_fallback == Fallback::None) ? jsUndefined() : jsString(vm, String(canonicalCode.data(), canonicalCode.length()));
+            return (m_fallback == Fallback::None) ? jsUndefined() : jsString(vm, String(canonicalCode.span()));
         return throwTypeError(globalObject, scope, "Failed to query a display name."_s);
     }
     return jsString(vm, String(WTFMove(buffer)));
@@ -425,3 +421,5 @@ ASCIILiteral IntlDisplayNames::languageDisplayString(LanguageDisplay languageDis
 }
 
 } // namespace JSC
+
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_END

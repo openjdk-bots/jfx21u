@@ -27,45 +27,36 @@
 
 #include "Color.h"
 #include "LayoutSize.h"
-#include "Length.h"
-#include <wtf/EnumTraits.h>
+#include "LengthBox.h"
 #include <wtf/ThreadSafeRefCounted.h>
 #include <wtf/TypeCasts.h>
 #include <wtf/text/WTFString.h>
-
-// Annoyingly, wingdi.h #defines this.
-#ifdef PASSTHROUGH
-#undef PASSTHROUGH
-#endif
 
 namespace WebCore {
 
 // CSS Filters
 
 struct BlendingContext;
-class CachedResourceLoader;
-class CachedSVGDocumentReference;
-class FilterEffect;
-struct ResourceLoaderOptions;
 
 class FilterOperation : public ThreadSafeRefCounted<FilterOperation> {
 public:
-    enum OperationType {
-        REFERENCE, // url(#somefilter)
-        GRAYSCALE,
-        SEPIA,
-        SATURATE,
-        HUE_ROTATE,
-        INVERT,
-        APPLE_INVERT_LIGHTNESS,
-        OPACITY,
-        BRIGHTNESS,
-        CONTRAST,
-        BLUR,
-        DROP_SHADOW,
-        PASSTHROUGH,
-        DEFAULT,
-        NONE
+    enum class Type : uint8_t {
+        Reference, // url(#somefilter)
+        Grayscale,
+        Sepia,
+        Saturate,
+        HueRotate,
+        Invert,
+        AppleInvertLightness,
+        Opacity,
+        Brightness,
+        Contrast,
+        Blur,
+        DropShadow,
+        DropShadowWithStyleColor,
+        Passthrough,
+        Default,
+        None
     };
 
     virtual ~FilterOperation() = default;
@@ -73,7 +64,6 @@ public:
     virtual Ref<FilterOperation> clone() const = 0;
 
     virtual bool operator==(const FilterOperation&) const = 0;
-    bool operator!=(const FilterOperation& o) const { return !(*this == o); }
 
     virtual RefPtr<FilterOperation> blend(const FilterOperation* /*from*/, const BlendingContext&, bool /*blendToPassthrough*/ = false)
     {
@@ -83,21 +73,33 @@ public:
     virtual bool transformColor(SRGBA<float>&) const { return false; }
     virtual bool inverseTransformColor(SRGBA<float>&) const { return false; }
 
-    OperationType type() const { return m_type; }
+    Type type() const { return m_type; }
+
+    static bool isBasicColorMatrixFilterOperationType(Type type)
+    {
+        return type == Type::Grayscale || type == Type::Sepia || type == Type::Saturate || type == Type::HueRotate;
+    }
 
     bool isBasicColorMatrixFilterOperation() const
     {
-        return m_type == GRAYSCALE || m_type == SEPIA || m_type == SATURATE || m_type == HUE_ROTATE;
+        return isBasicColorMatrixFilterOperationType(m_type);
+    }
+
+    static bool isBasicComponentTransferFilterOperationType(Type type)
+    {
+        return type == Type::Invert || type == Type::Brightness || type == Type::Contrast || type == Type::Opacity;
     }
 
     bool isBasicComponentTransferFilterOperation() const
     {
-        return m_type == INVERT || m_type == BRIGHTNESS || m_type == CONTRAST || m_type == OPACITY;
+        return isBasicComponentTransferFilterOperationType(m_type);
     }
 
     bool isSameType(const FilterOperation& o) const { return o.type() == m_type; }
 
     virtual bool isIdentity() const { return false; }
+
+    virtual IntOutsets outsets() const { return { }; }
 
     // True if the alpha channel of any pixel can change under this operation.
     virtual bool affectsOpacity() const { return false; }
@@ -106,18 +108,24 @@ public:
     // True if the filter should not be allowed to work on content that is not available from this security origin.
     virtual bool shouldBeRestrictedBySecurityOrigin() const { return false; }
 
+    bool isDropShadowBase() const { return type() == WebCore::FilterOperation::Type::DropShadow || type() == WebCore::FilterOperation::Type::DropShadowWithStyleColor; }
+
+    virtual bool requiresRepaintForCurrentColorChange() const { return false; }
+
 protected:
-    FilterOperation(OperationType type)
+    FilterOperation(Type type)
         : m_type(type)
     {
     }
 
-    OperationType m_type;
+    double blendAmounts(double from, double to, const BlendingContext&) const;
+
+    Type m_type;
 };
 
 class WEBCORE_EXPORT DefaultFilterOperation : public FilterOperation {
 public:
-    static Ref<DefaultFilterOperation> create(OperationType representedType)
+    static Ref<DefaultFilterOperation> create(Type representedType)
     {
         return adoptRef(*new DefaultFilterOperation(representedType));
     }
@@ -127,18 +135,18 @@ public:
         return adoptRef(*new DefaultFilterOperation(representedType()));
     }
 
-    OperationType representedType() const { return m_representedType; }
+    Type representedType() const;
 
 private:
     bool operator==(const FilterOperation&) const override;
 
-    DefaultFilterOperation(OperationType representedType)
-        : FilterOperation(DEFAULT)
+    DefaultFilterOperation(Type representedType)
+        : FilterOperation(Type::Default)
         , m_representedType(representedType)
     {
     }
 
-    OperationType m_representedType;
+    Type m_representedType;
 };
 
 class PassthroughFilterOperation : public FilterOperation {
@@ -160,55 +168,16 @@ private:
     }
 
     PassthroughFilterOperation()
-        : FilterOperation(PASSTHROUGH)
+        : FilterOperation(Type::Passthrough)
     {
     }
 };
 
-class ReferenceFilterOperation : public FilterOperation {
-public:
-    static Ref<ReferenceFilterOperation> create(const String& url, AtomString&& fragment)
-    {
-        return adoptRef(*new ReferenceFilterOperation(url, WTFMove(fragment)));
-    }
-    virtual ~ReferenceFilterOperation();
-
-    Ref<FilterOperation> clone() const final
-    {
-        // Reference filters cannot be cloned.
-        RELEASE_ASSERT_NOT_REACHED();
-    }
-
-    bool affectsOpacity() const override { return true; }
-    bool movesPixels() const override { return true; }
-    // FIXME: This only needs to return true for graphs that include ConvolveMatrix, DisplacementMap, Morphology and possibly Lighting.
-    // https://bugs.webkit.org/show_bug.cgi?id=171753
-    bool shouldBeRestrictedBySecurityOrigin() const override { return true; }
-
-    const String& url() const { return m_url; }
-    const AtomString& fragment() const { return m_fragment; }
-
-    void loadExternalDocumentIfNeeded(CachedResourceLoader&, const ResourceLoaderOptions&);
-
-    CachedSVGDocumentReference* cachedSVGDocumentReference() const { return m_cachedSVGDocumentReference.get(); }
-
-private:
-    ReferenceFilterOperation(const String& url, AtomString&& fragment);
-
-    bool operator==(const FilterOperation&) const override;
-
-    bool isIdentity() const override;
-
-    String m_url;
-    AtomString m_fragment;
-    std::unique_ptr<CachedSVGDocumentReference> m_cachedSVGDocumentReference;
-};
-
-// GRAYSCALE, SEPIA, SATURATE and HUE_ROTATE are variations on a basic color matrix effect.
-// For HUE_ROTATE, the angle of rotation is stored in m_amount.
+// Grayscale, Sepia, Saturate and HueRotate are variations on a basic color matrix effect.
+// For HueRotate, the angle of rotation is stored in m_amount.
 class WEBCORE_EXPORT BasicColorMatrixFilterOperation : public FilterOperation {
 public:
-    static Ref<BasicColorMatrixFilterOperation> create(double amount, OperationType type)
+    static Ref<BasicColorMatrixFilterOperation> create(double amount, Type type)
     {
         return adoptRef(*new BasicColorMatrixFilterOperation(amount, type));
     }
@@ -227,26 +196,22 @@ private:
 
     double passthroughAmount() const;
 
-    BasicColorMatrixFilterOperation(double amount, OperationType type)
+    BasicColorMatrixFilterOperation(double amount, Type type)
         : FilterOperation(type)
         , m_amount(amount)
     {
     }
 
-    bool isIdentity() const override
-    {
-        return m_type == SATURATE ? (m_amount == 1) : !m_amount;
-    }
-
+    bool isIdentity() const override;
     bool transformColor(SRGBA<float>&) const override;
 
     double m_amount;
 };
 
-// INVERT, BRIGHTNESS, CONTRAST and OPACITY are variations on a basic component transfer effect.
+// Invert, Brightness, Contrast and Opacity are variations on a basic component transfer effect.
 class WEBCORE_EXPORT BasicComponentTransferFilterOperation : public FilterOperation {
 public:
-    static Ref<BasicComponentTransferFilterOperation> create(double amount, OperationType type)
+    static Ref<BasicComponentTransferFilterOperation> create(double amount, Type type)
     {
         return adoptRef(*new BasicComponentTransferFilterOperation(amount, type));
     }
@@ -258,7 +223,7 @@ public:
 
     double amount() const { return m_amount; }
 
-    bool affectsOpacity() const override { return m_type == OPACITY; }
+    bool affectsOpacity() const override;
 
     RefPtr<FilterOperation> blend(const FilterOperation* from, const BlendingContext&, bool blendToPassthrough = false) override;
 
@@ -267,17 +232,13 @@ private:
 
     double passthroughAmount() const;
 
-    BasicComponentTransferFilterOperation(double amount, OperationType type)
+    BasicComponentTransferFilterOperation(double amount, Type type)
         : FilterOperation(type)
         , m_amount(amount)
     {
     }
 
-    bool isIdentity() const override
-    {
-        return m_type == INVERT ? !m_amount : (m_amount == 1);
-    }
-
+    bool isIdentity() const override;
     bool transformColor(SRGBA<float>&) const override;
 
     double m_amount;
@@ -301,7 +262,7 @@ private:
     bool operator==(const FilterOperation&) const final;
 
     InvertLightnessFilterOperation()
-        : FilterOperation(APPLE_INVERT_LIGHTNESS)
+        : FilterOperation(Type::AppleInvertLightness)
     {
     }
 
@@ -332,20 +293,47 @@ private:
     bool operator==(const FilterOperation&) const override;
 
     BlurFilterOperation(Length stdDeviation)
-        : FilterOperation(BLUR)
+        : FilterOperation(Type::Blur)
         , m_stdDeviation(WTFMove(stdDeviation))
     {
     }
 
-    bool isIdentity() const override
-    {
-        return m_stdDeviation.isZero() || m_stdDeviation.isNegative();
-    }
+    bool isIdentity() const override;
+    IntOutsets outsets() const override;
 
     Length m_stdDeviation;
 };
 
-class WEBCORE_EXPORT DropShadowFilterOperation : public FilterOperation {
+class WEBCORE_EXPORT DropShadowFilterOperationBase : public FilterOperation {
+public:
+    int x() const { return m_location.x(); }
+    int y() const { return m_location.y(); }
+    IntPoint location() const { return m_location; }
+    int stdDeviation() const { return m_stdDeviation; }
+
+    bool affectsOpacity() const override { return true; }
+    bool movesPixels() const override { return true; }
+
+    virtual void dump(TextStream&) const = 0;
+
+protected:
+    bool nonColorEqual(const DropShadowFilterOperationBase&) const;
+
+    DropShadowFilterOperationBase(Type type, const IntPoint& location, int stdDeviation)
+        : FilterOperation(type)
+        , m_location(location)
+        , m_stdDeviation(stdDeviation)
+    {
+    }
+
+    bool isIdentity() const override;
+    IntOutsets outsets() const override;
+
+    IntPoint m_location; // FIXME: should location be in Lengths?
+    int m_stdDeviation;
+};
+
+class WEBCORE_EXPORT DropShadowFilterOperation : public DropShadowFilterOperationBase {
 public:
     static Ref<DropShadowFilterOperation> create(const IntPoint& location, int stdDeviation, const Color& color)
     {
@@ -354,38 +342,24 @@ public:
 
     Ref<FilterOperation> clone() const override
     {
-        return adoptRef(*new DropShadowFilterOperation(location(), stdDeviation(), color()));
+        return adoptRef(*new DropShadowFilterOperation(location(), stdDeviation(), m_color));
     }
 
-    int x() const { return m_location.x(); }
-    int y() const { return m_location.y(); }
-    IntPoint location() const { return m_location; }
-    int stdDeviation() const { return m_stdDeviation; }
     const Color& color() const { return m_color; }
-
-    bool affectsOpacity() const override { return true; }
-    bool movesPixels() const override { return true; }
 
     RefPtr<FilterOperation> blend(const FilterOperation* from, const BlendingContext&, bool blendToPassthrough = false) override;
 
 private:
     bool operator==(const FilterOperation&) const override;
 
+    void dump(TextStream&) const override;
+
     DropShadowFilterOperation(const IntPoint& location, int stdDeviation, const Color& color)
-        : FilterOperation(DROP_SHADOW)
-        , m_location(location)
-        , m_stdDeviation(stdDeviation)
+        : DropShadowFilterOperationBase(Type::DropShadow, location, stdDeviation)
         , m_color(color)
     {
     }
 
-    bool isIdentity() const override
-    {
-        return m_stdDeviation < 0 || (!m_stdDeviation && m_location.isZero());
-    }
-
-    IntPoint m_location; // FIXME: should location be in Lengths?
-    int m_stdDeviation;
     Color m_color;
 };
 
@@ -398,36 +372,11 @@ SPECIALIZE_TYPE_TRAITS_BEGIN(WebCore::ToValueTypeName) \
     static bool isType(const WebCore::FilterOperation& operation) { return operation.predicate; } \
 SPECIALIZE_TYPE_TRAITS_END()
 
-SPECIALIZE_TYPE_TRAITS_FILTEROPERATION(DefaultFilterOperation, type() == WebCore::FilterOperation::DEFAULT)
-SPECIALIZE_TYPE_TRAITS_FILTEROPERATION(PassthroughFilterOperation, type() == WebCore::FilterOperation::PASSTHROUGH)
-SPECIALIZE_TYPE_TRAITS_FILTEROPERATION(ReferenceFilterOperation, type() == WebCore::FilterOperation::REFERENCE)
+SPECIALIZE_TYPE_TRAITS_FILTEROPERATION(DefaultFilterOperation, type() == WebCore::FilterOperation::Type::Default)
+SPECIALIZE_TYPE_TRAITS_FILTEROPERATION(PassthroughFilterOperation, type() == WebCore::FilterOperation::Type::Passthrough)
 SPECIALIZE_TYPE_TRAITS_FILTEROPERATION(BasicColorMatrixFilterOperation, isBasicColorMatrixFilterOperation())
 SPECIALIZE_TYPE_TRAITS_FILTEROPERATION(BasicComponentTransferFilterOperation, isBasicComponentTransferFilterOperation())
-SPECIALIZE_TYPE_TRAITS_FILTEROPERATION(InvertLightnessFilterOperation, type() == WebCore::FilterOperation::APPLE_INVERT_LIGHTNESS)
-SPECIALIZE_TYPE_TRAITS_FILTEROPERATION(BlurFilterOperation, type() == WebCore::FilterOperation::BLUR)
-SPECIALIZE_TYPE_TRAITS_FILTEROPERATION(DropShadowFilterOperation, type() == WebCore::FilterOperation::DROP_SHADOW)
-
-namespace WTF {
-
-template<> struct EnumTraits<WebCore::FilterOperation::OperationType> {
-    using values = EnumValues<
-        WebCore::FilterOperation::OperationType,
-        WebCore::FilterOperation::OperationType::REFERENCE,
-        WebCore::FilterOperation::OperationType::GRAYSCALE,
-        WebCore::FilterOperation::OperationType::SEPIA,
-        WebCore::FilterOperation::OperationType::SATURATE,
-        WebCore::FilterOperation::OperationType::HUE_ROTATE,
-        WebCore::FilterOperation::OperationType::INVERT,
-        WebCore::FilterOperation::OperationType::APPLE_INVERT_LIGHTNESS,
-        WebCore::FilterOperation::OperationType::OPACITY,
-        WebCore::FilterOperation::OperationType::BRIGHTNESS,
-        WebCore::FilterOperation::OperationType::CONTRAST,
-        WebCore::FilterOperation::OperationType::BLUR,
-        WebCore::FilterOperation::OperationType::DROP_SHADOW,
-        WebCore::FilterOperation::OperationType::PASSTHROUGH,
-        WebCore::FilterOperation::OperationType::DEFAULT,
-        WebCore::FilterOperation::OperationType::NONE
-    >;
-};
-
-} // namespace WTF
+SPECIALIZE_TYPE_TRAITS_FILTEROPERATION(InvertLightnessFilterOperation, type() == WebCore::FilterOperation::Type::AppleInvertLightness)
+SPECIALIZE_TYPE_TRAITS_FILTEROPERATION(BlurFilterOperation, type() == WebCore::FilterOperation::Type::Blur)
+SPECIALIZE_TYPE_TRAITS_FILTEROPERATION(DropShadowFilterOperation, type() == WebCore::FilterOperation::Type::DropShadow)
+SPECIALIZE_TYPE_TRAITS_FILTEROPERATION(DropShadowFilterOperationBase, isDropShadowBase())

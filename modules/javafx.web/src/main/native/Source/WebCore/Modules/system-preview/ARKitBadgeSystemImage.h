@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2022 Apple Inc. All rights reserved.
+ * Copyright (C) 2022-2023 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -27,18 +27,22 @@
 
 #if USE(SYSTEM_PREVIEW)
 
+#include "Image.h"
 #include "NativeImage.h"
 #include "SystemImage.h"
 #include <optional>
+#include <wtf/ArgumentCoder.h>
 #include <wtf/Forward.h>
 #include <wtf/Ref.h>
 #include <wtf/RefPtr.h>
+#include <wtf/TZoneMalloc.h>
 
 OBJC_CLASS CIContext;
 
 namespace WebCore {
 
 class WEBCORE_EXPORT ARKitBadgeSystemImage final : public SystemImage {
+    WTF_MAKE_TZONE_ALLOCATED_EXPORT(ARKitBadgeSystemImage, WEBCORE_EXPORT);
 public:
     static Ref<ARKitBadgeSystemImage> create(Image& image)
     {
@@ -55,17 +59,15 @@ public:
     void draw(GraphicsContext&, const FloatRect&) const final;
 
     Image* image() const { return m_image.get(); }
-    void setImage(Image& image) { m_image = &image; }
+    void setImage(Image& image) { m_image = image; }
 
-    RenderingResourceIdentifier imageIdentifier() const { return m_renderingResourceIdentifier; }
-
-    template<class Encoder> void encode(Encoder&) const;
-    template<class Decoder> static std::optional<Ref<ARKitBadgeSystemImage>> decode(Decoder&);
+    RenderingResourceIdentifier imageIdentifier() const;
 
 private:
+    friend struct IPC::ArgumentCoder<ARKitBadgeSystemImage, void>;
     ARKitBadgeSystemImage(Image& image)
         : SystemImage(SystemImageType::ARKitBadge)
-        , m_image(&image)
+        , m_image(image)
         , m_imageSize(image.size())
     {
     }
@@ -78,34 +80,9 @@ private:
     }
 
     RefPtr<Image> m_image;
-    RenderingResourceIdentifier m_renderingResourceIdentifier;
+    Markable<RenderingResourceIdentifier> m_renderingResourceIdentifier;
     FloatSize m_imageSize;
 };
-
-template<class Encoder>
-void ARKitBadgeSystemImage::encode(Encoder& encoder) const
-{
-    ASSERT(m_image);
-    ASSERT(m_image->nativeImage());
-    encoder << m_image->nativeImage()->renderingResourceIdentifier();
-    encoder << m_imageSize;
-}
-
-template<class Decoder>
-std::optional<Ref<ARKitBadgeSystemImage>> ARKitBadgeSystemImage::decode(Decoder& decoder)
-{
-    std::optional<RenderingResourceIdentifier> renderingResourceIdentifier;
-    decoder >> renderingResourceIdentifier;
-    if (!renderingResourceIdentifier)
-        return std::nullopt;
-
-    std::optional<FloatSize> imageSize;
-    decoder >> imageSize;
-    if (!imageSize)
-        return std::nullopt;
-
-    return ARKitBadgeSystemImage::create(WTFMove(*renderingResourceIdentifier), WTFMove(*imageSize));
-}
 
 } // namespace WebCore
 

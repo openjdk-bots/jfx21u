@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2013 Google Inc. All Rights Reserved.
+ * Copyright (C) 2013 Google Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -27,24 +27,33 @@
 
 #include "CachedResource.h"
 #include "CachedResourceRequest.h"
+#include "ScriptType.h"
+#include <wtf/TZoneMalloc.h>
+#include <wtf/WeakRef.h>
+
+namespace WebCore {
+class HTMLResourcePreloader;
+}
+
+namespace WTF {
+template<typename T> struct IsDeprecatedWeakRefSmartPointerException;
+template<> struct IsDeprecatedWeakRefSmartPointerException<WebCore::HTMLResourcePreloader> : std::true_type { };
+}
 
 namespace WebCore {
 
 class PreloadRequest {
-    WTF_MAKE_FAST_ALLOCATED;
+    WTF_MAKE_TZONE_ALLOCATED(PreloadRequest);
 public:
-    enum class ModuleScript {
-        Yes,
-        No,
-    };
-    PreloadRequest(ASCIILiteral initiator, const String& resourceURL, const URL& baseURL, CachedResource::Type resourceType, const String& mediaAttribute, ModuleScript moduleScript, const ReferrerPolicy& referrerPolicy)
-        : m_initiator(initiator)
+    PreloadRequest(ASCIILiteral initiatorType, const String& resourceURL, const URL& baseURL, CachedResource::Type resourceType, const String& mediaAttribute, ScriptType scriptType, const ReferrerPolicy& referrerPolicy, RequestPriority fetchPriority = RequestPriority::Auto)
+        : m_initiatorType(initiatorType)
         , m_resourceURL(resourceURL)
         , m_baseURL(baseURL.isolatedCopy())
         , m_resourceType(resourceType)
         , m_mediaAttribute(mediaAttribute)
-        , m_moduleScript(moduleScript)
+        , m_scriptType(scriptType)
         , m_referrerPolicy(referrerPolicy)
+        , m_fetchPriority(fetchPriority)
     {
     }
 
@@ -61,7 +70,7 @@ public:
 private:
     URL completeURL(Document&);
 
-    ASCIILiteral m_initiator;
+    ASCIILiteral m_initiatorType;
     String m_resourceURL;
     URL m_baseURL;
     String m_charset;
@@ -70,14 +79,16 @@ private:
     String m_crossOriginMode;
     String m_nonceAttribute;
     bool m_scriptIsAsync { false };
-    ModuleScript m_moduleScript;
+    ScriptType m_scriptType;
     ReferrerPolicy m_referrerPolicy;
+    RequestPriority m_fetchPriority;
 };
 
 typedef Vector<std::unique_ptr<PreloadRequest>> PreloadRequestStream;
 
 class HTMLResourcePreloader : public CanMakeWeakPtr<HTMLResourcePreloader> {
-    WTF_MAKE_NONCOPYABLE(HTMLResourcePreloader); WTF_MAKE_FAST_ALLOCATED;
+    WTF_MAKE_TZONE_ALLOCATED(HTMLResourcePreloader);
+    WTF_MAKE_NONCOPYABLE(HTMLResourcePreloader);
 public:
     explicit HTMLResourcePreloader(Document& document)
         : m_document(document)
@@ -88,7 +99,7 @@ public:
     void preload(std::unique_ptr<PreloadRequest>);
 
 private:
-    Document& m_document;
+    WeakRef<Document, WeakPtrImplWithEventTargetData> m_document;
 };
 
 } // namespace WebCore

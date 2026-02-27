@@ -33,6 +33,8 @@
 #import "GlassHelper.h"
 #import "GlassKey.h"
 
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
 //#define VERBOSE
 #ifndef VERBOSE
     #define LOG(MSG, ...)
@@ -371,6 +373,7 @@ JNIEXPORT void JNICALL Java_com_sun_glass_ui_mac_MacMenuBarDelegate__1remove
         GlassMenu *glassmenu = (GlassMenu *)jlong_to_ptr(jMenuPtr);
         if ([menubar->menu indexOfItem: glassmenu->item] != -1) {
             [menubar->menu removeItem:glassmenu->item];
+            [glassmenu release];
         }
         [[NSApp mainMenu] update];
     }
@@ -533,6 +536,7 @@ JNIEXPORT void JNICALL Java_com_sun_glass_ui_mac_MacMenuDelegate__1remove
 
             if ([menu->menu indexOfItem: submenu->item] != -1) {
                 [menu->menu removeItem:submenu->item];
+                [submenu release];
             }
         }
         else
@@ -648,6 +652,7 @@ JNIEXPORT void JNICALL Java_com_sun_glass_ui_mac_MacMenuDelegate__1setCallback
         GlassMenu *menu = (GlassMenu *)jlong_to_ptr(jMenuPtr);
         GET_MAIN_JENV;
         (*env)->DeleteGlobalRef(env, menu->jCallback);
+        menu->jCallback = NULL;
         if (jCallback != NULL)
         {
             menu->jCallback = (*env)->NewGlobalRef(env, jCallback);

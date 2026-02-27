@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2017-2021 Apple Inc. All rights reserved.
+ * Copyright (C) 2017-2025 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -26,19 +26,19 @@
 #include "config.h"
 #include "FetchEvent.h"
 
-#include "CachedResourceRequestInitiators.h"
+#include "CachedResourceRequestInitiatorTypes.h"
+#include "DOMPromiseProxy.h"
 #include "EventNames.h"
 #include "FetchRequest.h"
 #include "JSDOMPromise.h"
 #include "JSFetchResponse.h"
 #include "Logging.h"
-#include <wtf/IsoMallocInlines.h>
-
-#if ENABLE(SERVICE_WORKER)
+#include <wtf/TZoneMallocInlines.h>
+#include <wtf/text/MakeString.h>
 
 namespace WebCore {
 
-WTF_MAKE_ISO_ALLOCATED_IMPL(FetchEvent);
+WTF_MAKE_TZONE_OR_ISO_ALLOCATED_IMPL(FetchEvent);
 
 Ref<FetchEvent> FetchEvent::createForTesting(ScriptExecutionContext& context)
 {
@@ -60,7 +60,7 @@ static inline Ref<DOMPromise> retrieveHandledPromise(JSC::JSGlobalObject& global
 }
 
 FetchEvent::FetchEvent(JSC::JSGlobalObject& globalObject, const AtomString& type, Init&& initializer, IsTrusted isTrusted)
-    : ExtendableEvent(type, initializer, isTrusted)
+    : ExtendableEvent(EventInterfaceType::FetchEvent, type, initializer, isTrusted)
     , m_request(initializer.request.releaseNonNull())
     , m_clientId(WTFMove(initializer.clientId))
     , m_resultingClientId(WTFMove(initializer.resultingClientId))
@@ -78,23 +78,23 @@ FetchEvent::~FetchEvent()
 
 ResourceError FetchEvent::createResponseError(const URL& url, const String& errorMessage, ResourceError::IsSanitized isSanitized)
 {
-    return ResourceError { errorDomainWebKitServiceWorker, 0, url, makeString("FetchEvent.respondWith received an error: ", errorMessage), ResourceError::Type::General, isSanitized };
+    return ResourceError { errorDomainWebKitServiceWorker, 0, url, makeString("FetchEvent.respondWith received an error: "_s, errorMessage), ResourceError::Type::General, isSanitized };
 
 }
 
 ExceptionOr<void> FetchEvent::respondWith(Ref<DOMPromise>&& promise)
 {
     if (!isBeingDispatched())
-        return Exception { InvalidStateError, "Event is not being dispatched"_s };
+        return Exception { ExceptionCode::InvalidStateError, "Event is not being dispatched"_s };
 
     if (m_respondWithEntered)
-        return Exception { InvalidStateError, "Event respondWith flag is set"_s };
+        return Exception { ExceptionCode::InvalidStateError, "Event respondWith flag is set"_s };
 
-    m_respondPromise = WTFMove(promise);
-    addExtendLifetimePromise(*m_respondPromise);
+    m_respondPromise = promise.copyRef();
+    addExtendLifetimePromise(promise.get());
 
-    auto isRegistered = m_respondPromise->whenSettled([this, protectedThis = Ref { *this }] {
-        promiseIsSettled();
+    auto isRegistered = promise->whenSettled([protectedThis = Ref { *this }] {
+        protectedThis->promiseIsSettled();
     });
 
     stopPropagation();
@@ -131,14 +131,15 @@ void FetchEvent::processResponse(Expected<Ref<FetchResponse>, std::optional<Reso
 
 void FetchEvent::promiseIsSettled()
 {
-    if (m_respondPromise->status() == DOMPromise::Status::Rejected) {
-        auto reason = m_respondPromise->result().toWTFString(m_respondPromise->globalObject());
+    Ref respondPromise = *m_respondPromise;
+    if (respondPromise->status() == DOMPromise::Status::Rejected) {
+        auto reason = respondPromise->result().toWTFString(respondPromise->globalObject());
         respondWithError(createResponseError(m_request->url(), reason, ResourceError::IsSanitized::Yes));
         return;
     }
 
-    ASSERT(m_respondPromise->status() == DOMPromise::Status::Fulfilled);
-    auto response = JSFetchResponse::toWrapped(m_respondPromise->globalObject()->vm(), m_respondPromise->result());
+    ASSERT(respondPromise->status() == DOMPromise::Status::Fulfilled);
+    RefPtr response = JSFetchResponse::toWrapped(respondPromise->globalObject()->vm(), respondPromise->result());
     if (!response) {
         respondWithError(createResponseError(m_request->url(), "Returned response is null."_s, ResourceError::IsSanitized::Yes));
         return;
@@ -170,8 +171,10 @@ FetchEvent::PreloadResponsePromise& FetchEvent::preloadResponse(ScriptExecutionC
 
 void FetchEvent::navigationPreloadIsReady(ResourceResponse&& response)
 {
+    ASSERT(!response.isRedirected());
+
     auto* globalObject = m_handled->globalObject();
-    auto* context = globalObject ? globalObject->scriptExecutionContext() : nullptr;
+    RefPtr context = globalObject ? globalObject->scriptExecutionContext() : nullptr;
     if (!context)
         return;
 
@@ -193,7 +196,7 @@ void FetchEvent::navigationPreloadIsReady(ResourceResponse&& response)
     // We postpone the load to leave some time for the service worker to use the preload before loading it.
     context->postTask([fetchResponse = WTFMove(fetchResponse), request = WTFMove(request)](auto& context) {
         if (!fetchResponse->isUsedForPreload())
-        fetchResponse->startLoader(context, request.get(), cachedResourceRequestInitiators().navigation);
+            fetchResponse->startLoader(context, request.get(), cachedResourceRequestInitiatorTypes().navigation);
     });
 }
 
@@ -201,9 +204,7 @@ void FetchEvent::navigationPreloadFailed(ResourceError&& error)
 {
     if (!m_preloadResponsePromise)
         m_preloadResponsePromise = makeUnique<PreloadResponsePromise>();
-    m_preloadResponsePromise->reject(Exception { TypeError, error.sanitizedDescription() });
+    m_preloadResponsePromise->reject(Exception { ExceptionCode::TypeError, error.sanitizedDescription() });
 }
 
 } // namespace WebCore
-
-#endif // ENABLE(SERVICE_WORKER)

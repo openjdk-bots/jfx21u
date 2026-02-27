@@ -30,6 +30,7 @@
 #include "BaselineJITCode.h"
 #include "CallLinkInfo.h"
 #include "CodeBlockJettisoningWatchpoint.h"
+#include "ConcatKeyAtomStringCache.h"
 #include "DFGAdaptiveInferredPropertyValueWatchpoint.h"
 #include "DFGAdaptiveStructureWatchpoint.h"
 #include "DFGCodeOriginPool.h"
@@ -45,6 +46,7 @@
 #include "YarrJIT.h"
 #include <wtf/Bag.h>
 #include <wtf/Noncopyable.h>
+#include <wtf/text/StringSearch.h>
 
 namespace JSC {
 
@@ -110,14 +112,9 @@ public:
 
     void validateReferences(const TrackedReferences&);
 
-    static ptrdiff_t frameRegisterCountOffset() { return OBJECT_OFFSETOF(CommonData, frameRegisterCount); }
+    static constexpr ptrdiff_t frameRegisterCountOffset() { return OBJECT_OFFSETOF(CommonData, frameRegisterCount); }
 
     void clearWatchpoints();
-
-    OptimizingCallLinkInfo* addCallLinkInfo(CodeOrigin codeOrigin, CallLinkInfo::UseDataIC useDataIC = CallLinkInfo::UseDataIC::No)
-    {
-        return m_callLinkInfos.add(codeOrigin, useDataIC);
-    }
 
     RefPtr<InlineCallFrameSet> inlineCallFrames;
     Ref<CodeOriginPool> codeOrigins;
@@ -131,11 +128,14 @@ public:
     FixedVector<AdaptiveStructureWatchpoint> m_adaptiveStructureWatchpoints;
     FixedVector<AdaptiveInferredPropertyValueWatchpoint> m_adaptiveInferredPropertyValueWatchpoints;
     std::unique_ptr<PCToCodeOriginMap> m_pcToCodeOriginMap;
-    RecordedStatuses recordedStatuses;
+    std::unique_ptr<RecordedStatuses> recordedStatuses;
     FixedVector<JumpReplacement> m_jumpReplacements;
+    FixedVector<std::unique_ptr<BoyerMooreHorspoolTable<uint8_t>>> m_stringSearchTable8;
+    FixedVector<std::unique_ptr<ConcatKeyAtomStringCache>> m_concatKeyAtomStringCaches;
     Bag<StructureStubInfo> m_stubInfos;
     Bag<OptimizingCallLinkInfo> m_callLinkInfos;
-    Yarr::YarrBoyerMoyerData m_boyerMooreData;
+    Bag<DirectCallLinkInfo> m_directCallLinkInfos;
+    Yarr::YarrBoyerMooreData m_boyerMooreData;
 
     ScratchBuffer* catchOSREntryBuffer;
     RefPtr<Profiler::Compilation> compilation;

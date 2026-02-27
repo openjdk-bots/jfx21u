@@ -25,7 +25,9 @@
 
 #pragma once
 
+#include <span>
 #include <wtf/Forward.h>
+#include <wtf/HexNumber.h>
 #include <wtf/Markable.h>
 #include <wtf/OptionSet.h>
 #include <wtf/Ref.h>
@@ -36,10 +38,10 @@
 namespace WTF {
 
 class TextStream {
-    WTF_MAKE_FAST_ALLOCATED;
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(TextStream);
 public:
     struct FormatNumberRespectingIntegers {
-        WTF_MAKE_STRUCT_FAST_ALLOCATED;
+        WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(FormatNumberRespectingIntegers);
         FormatNumberRespectingIntegers(double number)
             : value(number) { }
 
@@ -60,6 +62,8 @@ public:
     {
     }
 
+    bool isEmpty() const { return m_text.isEmpty(); }
+
     WTF_EXPORT_PRIVATE TextStream& operator<<(bool);
     WTF_EXPORT_PRIVATE TextStream& operator<<(char);
     WTF_EXPORT_PRIVATE TextStream& operator<<(int);
@@ -74,17 +78,17 @@ public:
     WTF_EXPORT_PRIVATE TextStream& operator<<(const char*);
     WTF_EXPORT_PRIVATE TextStream& operator<<(const void*);
     WTF_EXPORT_PRIVATE TextStream& operator<<(const AtomString&);
+    WTF_EXPORT_PRIVATE TextStream& operator<<(const CString&);
     WTF_EXPORT_PRIVATE TextStream& operator<<(const String&);
     WTF_EXPORT_PRIVATE TextStream& operator<<(ASCIILiteral);
     WTF_EXPORT_PRIVATE TextStream& operator<<(StringView);
+    WTF_EXPORT_PRIVATE TextStream& operator<<(const HexNumberBuffer&);
+    WTF_EXPORT_PRIVATE TextStream& operator<<(const FormattedCSSNumber&);
     // Deprecated. Use the NumberRespectingIntegers FormattingFlag instead.
     WTF_EXPORT_PRIVATE TextStream& operator<<(const FormatNumberRespectingIntegers&);
 
 #if PLATFORM(COCOA)
     WTF_EXPORT_PRIVATE TextStream& operator<<(id);
-#ifdef __OBJC__
-    WTF_EXPORT_PRIVATE TextStream& operator<<(NSArray *);
-#endif
 #endif
 
     OptionSet<Formatting> formattingFlags() const { return m_formattingFlags; }
@@ -97,16 +101,16 @@ public:
     {
         TextStream& ts = *this;
         ts.startGroup();
-        ts << name << " " << value;
+        ts << name << ' ' << value;
         ts.endGroup();
     }
 
     template<typename T>
-    void dumpProperty(const char* name, const T& value)
+    void dumpProperty(ASCIILiteral name, const T& value)
     {
         TextStream& ts = *this;
         ts.startGroup();
-        ts << name << " " << value;
+        ts << name << ' ' << value;
         ts.endGroup();
     }
 
@@ -132,7 +136,7 @@ public:
     }
 
     struct Repeat {
-        WTF_MAKE_STRUCT_FAST_ALLOCATED;
+        WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(Repeat);
         Repeat(unsigned inWidth, char inCharacter)
             : width(inWidth), character(inCharacter)
         { }
@@ -210,7 +214,7 @@ TextStream& operator<<(TextStream& ts, ValueOrNull<T> item)
     if (item.value)
         ts << *item.value;
     else
-        ts << "null";
+        ts << "null"_s;
     return ts;
 }
 
@@ -220,7 +224,7 @@ TextStream& operator<<(TextStream& ts, const std::optional<Item>& item)
     if (item)
         return ts << item.value();
 
-    return ts << "nullopt";
+    return ts << "nullopt"_s;
 }
 
 template<typename T, typename Traits>
@@ -229,36 +233,79 @@ TextStream& operator<<(TextStream& ts, const Markable<T, Traits>& item)
     if (item)
         return ts << item.value();
 
-    return ts << "unset";
+    return ts << "unset"_s;
 }
 
-template<typename ItemType, size_t inlineCapacity>
-TextStream& operator<<(TextStream& ts, const Vector<ItemType, inlineCapacity>& vector)
+template<typename... Ts>
+TextStream& operator<<(TextStream& ts, const Variant<Ts...>& variant)
 {
-    ts << "[";
+    WTF::switchOn(variant, [&](const auto& alternative) { ts << alternative; });
+    return ts;
+}
+
+template<typename SizedContainer>
+TextStream& streamSizedContainer(TextStream& ts, const SizedContainer& sizedContainer)
+{
+    ts << '[';
 
     unsigned count = 0;
-    for (const auto& value : vector) {
+    for (const auto& value : sizedContainer) {
         if (count)
-            ts << ", ";
+            ts << ", "_s;
         ts << value;
         if (++count == ts.containerSizeLimit())
             break;
     }
 
-    if (count != vector.size())
-        ts << ", ...";
+    if (count != sizedContainer.size())
+        ts << ", ..."_s;
 
-    return ts << "]";
+    return ts << ']';
 }
 
-template<typename T>
-TextStream& operator<<(TextStream& ts, const WeakPtr<T>& item)
+template<typename ItemType, size_t inlineCapacity>
+TextStream& operator<<(TextStream& ts, const Vector<ItemType, inlineCapacity>& vector)
+{
+    return streamSizedContainer(ts, vector);
+}
+
+template<typename ItemType>
+TextStream& operator<<(TextStream& ts, const FixedVector<ItemType>& vector)
+{
+    return streamSizedContainer(ts, vector);
+}
+
+template<typename ValueArg, typename HashArg, typename TraitsArg, typename TableTraitsArg, ShouldValidateKey shouldValidateKey>
+TextStream& operator<<(TextStream& ts, const HashSet<ValueArg, HashArg, TraitsArg, TableTraitsArg, shouldValidateKey>& set)
+{
+    return streamSizedContainer(ts, set);
+}
+
+template<typename T, typename U>
+TextStream& operator<<(TextStream& ts, const ListHashSet<T, U>& set)
+{
+    return streamSizedContainer(ts, set);
+}
+
+template<typename T, size_t size>
+TextStream& operator<<(TextStream& ts, const std::array<T, size>& array)
+{
+    return streamSizedContainer(ts, array);
+}
+
+template<typename T, size_t Extent>
+TextStream& operator<<(TextStream& ts, std::span<T, Extent> items)
+{
+    return streamSizedContainer(ts, items);
+}
+
+template<typename T, typename Counter>
+TextStream& operator<<(TextStream& ts, const WeakPtr<T, Counter>& item)
 {
     if (item)
         return ts << *item;
 
-    return ts << "null";
+    return ts << "null"_s;
 }
 
 template<typename T>
@@ -267,7 +314,7 @@ TextStream& operator<<(TextStream& ts, const RefPtr<T>& item)
     if (item)
         return ts << *item;
 
-    return ts << "null";
+    return ts << "null"_s;
 }
 
 template<typename T>
@@ -276,58 +323,53 @@ TextStream& operator<<(TextStream& ts, const Ref<T>& item)
     return ts << item.get();
 }
 
-template<typename KeyArg, typename MappedArg, typename HashArg, typename KeyTraitsArg, typename MappedTraitsArg>
-TextStream& operator<<(TextStream& ts, const HashMap<KeyArg, MappedArg, HashArg, KeyTraitsArg, MappedTraitsArg>& map)
+template<typename T>
+TextStream& operator<<(TextStream& ts, const CheckedPtr<T>& item)
 {
-    ts << "{";
+    if (item)
+        return ts << *item;
+
+    return ts << "null"_s;
+}
+
+template<typename KeyArg, typename MappedArg, typename HashArg, typename KeyTraitsArg, typename MappedTraitsArg, typename TableTraitsArg, ShouldValidateKey shouldValidateKey, typename Malloc>
+TextStream& operator<<(TextStream& ts, const HashMap<KeyArg, MappedArg, HashArg, KeyTraitsArg, MappedTraitsArg, TableTraitsArg, shouldValidateKey, Malloc>& map)
+{
+    ts << '{';
 
     unsigned count = 0;
     for (const auto& keyValuePair : map) {
         if (count)
-            ts << ", ";
-        ts << keyValuePair.key << ": " << keyValuePair.value;
+            ts << ", "_s;
+        ts << keyValuePair.key << ": "_s << keyValuePair.value;
         if (++count == ts.containerSizeLimit())
             break;
     }
 
     if (count != map.size())
-        ts << ", ...";
+        ts << ", ..."_s;
 
-    return ts << "}";
-}
-
-template<typename ValueArg, typename HashArg, typename TraitsArg>
-TextStream& operator<<(TextStream& ts, const HashSet<ValueArg, HashArg, TraitsArg>& set)
-{
-    ts << "[";
-
-    unsigned count = 0;
-    for (const auto& item : set) {
-        if (count)
-            ts << ", ";
-        ts << item;
-        if (++count == ts.containerSizeLimit())
-            break;
-    }
-
-    if (count != set.size())
-        ts << ", ...";
-
-    return ts << "]";
+    return ts << '}';
 }
 
 template<typename Option>
 TextStream& operator<<(TextStream& ts, const OptionSet<Option>& options)
 {
-    ts << "[";
+    ts << '[';
     bool needComma = false;
     for (auto option : options) {
         if (needComma)
-            ts << ", ";
+            ts << ", "_s;
         needComma = true;
         ts << option;
     }
-    return ts << "]";
+    return ts << ']';
+}
+
+template<typename T, typename U>
+TextStream& operator<<(TextStream& ts, const std::pair<T, U>& pair)
+{
+    return ts << '[' << pair.first << ", "_s << pair.second << ']';
 }
 
 template<typename, typename = void, typename = void, typename = void, typename = void, size_t = 0>
@@ -339,11 +381,14 @@ struct supports_text_stream_insertion<T, std::void_t<decltype(std::declval<TextS
 template<typename ItemType, size_t inlineCapacity>
 struct supports_text_stream_insertion<Vector<ItemType, inlineCapacity>> : supports_text_stream_insertion<ItemType> { };
 
+template<typename ItemType>
+struct supports_text_stream_insertion<FixedVector<ItemType>> : supports_text_stream_insertion<ItemType> { };
+
 template<typename ValueArg, typename HashArg, typename TraitsArg>
 struct supports_text_stream_insertion<HashSet<ValueArg, HashArg, TraitsArg>> : supports_text_stream_insertion<ValueArg> { };
 
-template<typename KeyArg, typename MappedArg, typename HashArg, typename KeyTraitsArg, typename MappedTraitsArg>
-struct supports_text_stream_insertion<HashMap<KeyArg, MappedArg, HashArg, KeyTraitsArg, MappedTraitsArg>> : std::conjunction<supports_text_stream_insertion<KeyArg>, supports_text_stream_insertion<MappedArg>> { };
+template<typename KeyArg, typename MappedArg, typename HashArg, typename KeyTraitsArg, typename MappedTraitsArg, typename TableTraitsArg, ShouldValidateKey shouldValidateKey, typename Malloc>
+struct supports_text_stream_insertion<HashMap<KeyArg, MappedArg, HashArg, KeyTraitsArg, MappedTraitsArg, TableTraitsArg, shouldValidateKey, Malloc>> : std::conjunction<supports_text_stream_insertion<KeyArg>, supports_text_stream_insertion<MappedArg>> { };
 
 template<typename T, typename Traits>
 struct supports_text_stream_insertion<Markable<T, Traits>> : supports_text_stream_insertion<T> { };
@@ -351,17 +396,32 @@ struct supports_text_stream_insertion<Markable<T, Traits>> : supports_text_strea
 template<typename T>
 struct supports_text_stream_insertion<OptionSet<T>> : supports_text_stream_insertion<T> { };
 
+template<typename... Ts>
+struct supports_text_stream_insertion<Variant<Ts...>> : std::conjunction<supports_text_stream_insertion<Ts>...> { };
+
 template<typename T>
 struct supports_text_stream_insertion<std::optional<T>> : supports_text_stream_insertion<T> { };
 
-template<typename T>
-struct supports_text_stream_insertion<WeakPtr<T>> : supports_text_stream_insertion<T> { };
+template<typename T, typename Counter>
+struct supports_text_stream_insertion<WeakPtr<T, Counter>> : supports_text_stream_insertion<T> { };
 
 template<typename T>
 struct supports_text_stream_insertion<RefPtr<T>> : supports_text_stream_insertion<T> { };
 
 template<typename T>
 struct supports_text_stream_insertion<Ref<T>> : supports_text_stream_insertion<T> { };
+
+template<typename T>
+struct supports_text_stream_insertion<std::unique_ptr<T>> : supports_text_stream_insertion<T> { };
+
+template<typename T, size_t size>
+struct supports_text_stream_insertion<std::array<T, size>> : supports_text_stream_insertion<T> { };
+
+template<typename T, typename U>
+struct supports_text_stream_insertion<std::pair<T, U>> : std::conjunction<supports_text_stream_insertion<T>, supports_text_stream_insertion<U>> { };
+
+template<typename... Ts>
+struct supports_text_stream_insertion<std::tuple<Ts...>> : std::conjunction<supports_text_stream_insertion<Ts>...> { };
 
 template<typename T>
 struct ValueOrEllipsis {
@@ -377,7 +437,7 @@ TextStream& operator<<(TextStream& ts, ValueOrEllipsis<T> item)
     if constexpr (supports_text_stream_insertion<T>::value)
         ts << item.value;
     else
-        ts << "...";
+        ts << "..."_s;
     return ts;
 }
 

@@ -26,9 +26,11 @@
 
 #pragma once
 
+#include "CommonIdentifiers.h"
 #include "ConstructAbility.h"
 #include "ConstructorKind.h"
 #include "ImplementationVisibility.h"
+#include "InlineAttribute.h"
 
 namespace JSC {
 
@@ -43,6 +45,6 @@ class SourceCode;
 class UnlinkedFunctionExecutable;
 class VM;
 
-JS_EXPORT_PRIVATE UnlinkedFunctionExecutable* createBuiltinExecutable(VM&, const SourceCode&, const Identifier&, ImplementationVisibility, ConstructorKind, ConstructAbility);
+JS_EXPORT_PRIVATE UnlinkedFunctionExecutable* createBuiltinExecutable(VM&, const SourceCode&, const Identifier&, ImplementationVisibility, ConstructorKind, ConstructAbility, InlineAttribute);
 
 } // namespace JSC

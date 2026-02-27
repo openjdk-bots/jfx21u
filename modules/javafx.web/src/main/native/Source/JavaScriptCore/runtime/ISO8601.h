@@ -1,6 +1,6 @@
 /*
  * Copyright (C) 2021 Sony Interactive Entertainment Inc.
- * Copyright (C) 2021 Apple Inc.
+ * Copyright (C) 2021-2023 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -29,12 +29,13 @@
 #include "IntlObject.h"
 #include "TemporalObject.h"
 #include <wtf/Int128.h>
+#include <wtf/TZoneMalloc.h>
 
 namespace JSC {
 namespace ISO8601 {
 
 class Duration {
-    WTF_MAKE_FAST_ALLOCATED(Duration);
+    WTF_MAKE_TZONE_ALLOCATED(Duration);
 public:
     using const_iterator = std::array<double, numberOfTemporalUnits>::const_iterator;
 
@@ -68,6 +69,9 @@ public:
     const_iterator end() const { return m_data.end(); }
     void clear() { m_data.fill(0); }
 
+    template<TemporalUnit unit>
+    std::optional<Int128> totalNanoseconds() const;
+
     Duration operator-() const
     {
         Duration result(*this);
@@ -83,7 +87,7 @@ private:
 };
 
 class ExactTime {
-    WTF_MAKE_FAST_ALLOCATED(ExactTime);
+    WTF_MAKE_TZONE_ALLOCATED(ExactTime);
 public:
     static constexpr Int128 dayRangeSeconds { 86400'00000000 }; // 1e8 days
     static constexpr Int128 nsPerMicrosecond { 1000 };
@@ -99,31 +103,23 @@ public:
     constexpr ExactTime(const ExactTime&) = default;
     constexpr explicit ExactTime(Int128 epochNanoseconds) : m_epochNanoseconds(epochNanoseconds) { }
 
-    static constexpr ExactTime fromEpochSeconds(int64_t epochSeconds)
-    {
-        return ExactTime(Int128 { epochSeconds } * ExactTime::nsPerSecond);
-    }
     static constexpr ExactTime fromEpochMilliseconds(int64_t epochMilliseconds)
     {
         return ExactTime(Int128 { epochMilliseconds } * ExactTime::nsPerMillisecond);
     }
-    static constexpr ExactTime fromEpochMicroseconds(int64_t epochMicroseconds)
-    {
-        return ExactTime(Int128 { epochMicroseconds } * ExactTime::nsPerMicrosecond);
-    }
     static ExactTime fromISOPartsAndOffset(int32_t y, uint8_t mon, uint8_t d, unsigned h, unsigned min, unsigned s, unsigned ms, unsigned micros, unsigned ns, int64_t offset);
 
-    int64_t epochSeconds() const
-    {
-        return static_cast<int64_t>(m_epochNanoseconds / ExactTime::nsPerSecond);
-    }
     int64_t epochMilliseconds() const
     {
         return static_cast<int64_t>(m_epochNanoseconds / ExactTime::nsPerMillisecond);
     }
-    int64_t epochMicroseconds() const
+    int64_t floorEpochMilliseconds() const
     {
-        return static_cast<int64_t>(m_epochNanoseconds / ExactTime::nsPerMicrosecond);
+        auto div = m_epochNanoseconds / ExactTime::nsPerMillisecond;
+        auto rem = m_epochNanoseconds % ExactTime::nsPerMillisecond;
+        if (rem && m_epochNanoseconds < 0)
+            div -= 1;
+        return static_cast<int64_t>(div);
     }
     constexpr Int128 epochNanoseconds() const
     {
@@ -153,30 +149,7 @@ public:
         return m_epochNanoseconds >= ExactTime::minValue && m_epochNanoseconds <= ExactTime::maxValue;
     }
 
-    constexpr bool operator<(ExactTime other) const
-    {
-        return m_epochNanoseconds < other.m_epochNanoseconds;
-    }
-    constexpr bool operator<=(ExactTime other) const
-    {
-        return m_epochNanoseconds <= other.m_epochNanoseconds;
-    }
-    constexpr bool operator==(ExactTime other) const
-    {
-        return m_epochNanoseconds == other.m_epochNanoseconds;
-    }
-    constexpr bool operator!=(ExactTime other) const
-    {
-        return m_epochNanoseconds != other.m_epochNanoseconds;
-    }
-    constexpr bool operator>=(ExactTime other) const
-    {
-        return m_epochNanoseconds >= other.m_epochNanoseconds;
-    }
-    constexpr bool operator>(ExactTime other) const
-    {
-        return m_epochNanoseconds > other.m_epochNanoseconds;
-    }
+    friend constexpr auto operator<=>(const ExactTime&, const ExactTime&) = default;
 
     std::optional<ExactTime> add(Duration) const;
     Int128 difference(ExactTime other, unsigned increment, TemporalUnit, RoundingMode) const;
@@ -189,7 +162,7 @@ private:
     {
         if (value > 9)
             asStringImpl(builder, value / 10);
-        builder.append(static_cast<uint64_t>(value % 10) + '0');
+        builder.append(static_cast<LChar>(static_cast<unsigned>(value % 10) + '0'));
     }
 
     static Int128 round(Int128 quantity, unsigned increment, TemporalUnit, RoundingMode);
@@ -197,8 +170,45 @@ private:
     Int128 m_epochNanoseconds { };
 };
 
+// https://tc39.es/proposal-temporal/#sec-temporal-internal-duration-records
+// Represents a duration as an ISO8601::Duration (in which all time fields
+// are ignored) along with an Int128 time duration that represents the sum
+// of all time fields. Used to avoid losing precision in intermediate calculations.
+class InternalDuration final {
+public:
+    InternalDuration(Duration d, Int128 t)
+        : m_dateDuration(d), m_time(t) { }
+    InternalDuration()
+        : m_dateDuration(Duration()), m_time(0) { }
+    static constexpr Int128 maxTimeDuration = 9'007'199'254'740'992 * ExactTime::nsPerSecond - 1;
+
+    int32_t sign() const;
+
+    int32_t timeDurationSign() const
+    {
+        return m_time < 0 ? -1 : m_time > 0 ? 1 : 0;
+    }
+
+    Int128 time() const { return m_time; }
+
+    Duration dateDuration() const { return m_dateDuration; }
+
+    static InternalDuration combineDateAndTimeDuration(Duration, Int128);
+private:
+
+    // Time fields are ignored
+    Duration m_dateDuration;
+
+    // A time duration is an integer in the inclusive interval from -maxTimeDuration
+    // to maxTimeDuration, where
+    // maxTimeDuration = 2**53 × 10**9 - 1 = 9,007,199,254,740,991,999,999,999.
+    // It represents the portion of a Temporal.Duration object that deals with time
+    // units, but as a combined value of total nanoseconds.
+    Int128 m_time;
+};
+
 class PlainTime {
-    WTF_MAKE_FAST_ALLOCATED(PlainTime);
+    WTF_MAKE_TZONE_ALLOCATED(PlainTime);
 public:
     constexpr PlainTime()
         : m_millisecond(0)
@@ -221,15 +231,7 @@ public:
     JSC_TEMPORAL_PLAIN_TIME_UNITS(JSC_DEFINE_ISO8601_PLAIN_TIME_FIELD);
 #undef JSC_DEFINE_ISO8601_DURATION_FIELD
 
-    friend bool operator==(PlainTime lhs, PlainTime rhs)
-    {
-        return lhs.hour() == rhs.hour()
-            && lhs.minute() == rhs.minute()
-            && lhs.second() == rhs.second()
-            && lhs.millisecond() == rhs.millisecond()
-            && lhs.microsecond() == rhs.microsecond()
-            && lhs.nanosecond() == rhs.nanosecond();
-    }
+    friend bool operator==(const PlainTime&, const PlainTime&) = default;
 
 private:
     uint8_t m_hour { 0 };
@@ -244,7 +246,7 @@ static_assert(sizeof(PlainTime) <= sizeof(uint64_t));
 // Note that PlainDate does not include week unit.
 // year can be negative. And month and day starts with 1.
 class PlainDate {
-    WTF_MAKE_FAST_ALLOCATED(PlainDate);
+    WTF_MAKE_TZONE_ALLOCATED(PlainDate);
 public:
     constexpr PlainDate()
         : m_year(0)
@@ -260,6 +262,8 @@ public:
     {
     }
 
+    friend bool operator==(const PlainDate&, const PlainDate&) = default;
+
     int32_t year() const { return m_year; }
     uint8_t month() const { return m_month; }
     uint8_t day() const { return m_day; }
@@ -269,35 +273,40 @@ private:
     int32_t m_month : 5; // Starts with 1.
     int32_t m_day : 6; // Starts with 1.
 };
-#if COMPILER(GCC_COMPATIBLE)
 static_assert(sizeof(PlainDate) == sizeof(int32_t));
-#endif
 
-using TimeZone = std::variant<TimeZoneID, int64_t>;
+using TimeZone = Variant<TimeZoneID, int64_t>;
 
 // https://tc39.es/proposal-temporal/#sec-temporal-parsetemporaltimezonestring
 // Record { [[Z]], [[OffsetString]], [[Name]] }
 struct TimeZoneRecord {
     bool m_z { false };
     std::optional<int64_t> m_offset;
-    std::variant<Vector<LChar>, int64_t> m_nameOrOffset;
+    Variant<Vector<LChar>, int64_t> m_nameOrOffset;
 };
 
 static constexpr unsigned minCalendarLength = 3;
 static constexpr unsigned maxCalendarLength = 8;
-struct CalendarRecord {
-    Vector<LChar, maxCalendarLength> m_name;
+enum class RFC9557Flag : bool { None, Critical }; // "Critical" = "!" flag
+enum class RFC9557Key : bool { Calendar, Other };
+using RFC9557Value = Vector<LChar, maxCalendarLength>;
+struct RFC9557Annotation {
+    RFC9557Flag m_flag;
+    RFC9557Key m_key;
+    RFC9557Value m_value;
 };
 
 // https://tc39.es/proposal-temporal/#sup-isvalidtimezonename
 std::optional<TimeZoneID> parseTimeZoneName(StringView);
 std::optional<Duration> parseDuration(StringView);
-std::optional<int64_t> parseTimeZoneNumericUTCOffset(StringView);
-enum class ValidateTimeZoneID { Yes, No };
+std::optional<int64_t> parseUTCOffset(StringView, bool parseSubMinutePrecision = true);
+std::optional<int64_t> parseUTCOffsetInMinutes(StringView);
+enum class ValidateTimeZoneID : bool { No, Yes };
+using CalendarID = RFC9557Value;
 std::optional<std::tuple<PlainTime, std::optional<TimeZoneRecord>>> parseTime(StringView);
-std::optional<std::tuple<PlainTime, std::optional<TimeZoneRecord>, std::optional<CalendarRecord>>> parseCalendarTime(StringView);
+std::optional<std::tuple<PlainTime, std::optional<TimeZoneRecord>, std::optional<CalendarID>>> parseCalendarTime(StringView);
 std::optional<std::tuple<PlainDate, std::optional<PlainTime>, std::optional<TimeZoneRecord>>> parseDateTime(StringView);
-std::optional<std::tuple<PlainDate, std::optional<PlainTime>, std::optional<TimeZoneRecord>, std::optional<CalendarRecord>>> parseCalendarDateTime(StringView);
+std::optional<std::tuple<PlainDate, std::optional<PlainTime>, std::optional<TimeZoneRecord>, std::optional<CalendarID>>> parseCalendarDateTime(StringView);
 uint8_t dayOfWeek(PlainDate);
 uint16_t dayOfYear(PlainDate);
 uint8_t weeksInYear(int32_t year);
@@ -305,15 +314,18 @@ uint8_t weekOfYear(PlainDate);
 uint8_t daysInMonth(int32_t year, uint8_t month);
 uint8_t daysInMonth(uint8_t month);
 String formatTimeZoneOffsetString(int64_t);
-String temporalTimeToString(PlainTime, std::tuple<Precision, unsigned> precision);
+String temporalTimeToString(PlainTime, std::tuple<Precision, unsigned>);
 String temporalDateToString(PlainDate);
+String temporalDateTimeToString(PlainDate, PlainTime, std::tuple<Precision, unsigned>);
 String monthCode(uint32_t);
+uint8_t monthFromCode(StringView);
 
 bool isValidDuration(const Duration&);
 
 std::optional<ExactTime> parseInstant(StringView);
 
 bool isDateTimeWithinLimits(int32_t year, uint8_t month, uint8_t day, unsigned hour, unsigned minute, unsigned second, unsigned millisecond, unsigned microsecond, unsigned nanosecond);
+bool isYearWithinLimits(double year);
 
 } // namespace ISO8601
 } // namespace JSC

@@ -13,7 +13,7 @@ set(bmalloc_SOURCES
     bmalloc/Cache.cpp
     bmalloc/CryptoRandom.cpp
     bmalloc/Deallocator.cpp
-    bmalloc/DebugHeap.cpp
+    bmalloc/SystemHeap.cpp
     bmalloc/Environment.cpp
     bmalloc/FreeList.cpp
     bmalloc/Gigacage.cpp
@@ -36,10 +36,29 @@ set(bmalloc_SOURCES
     bmalloc/ObjectTypeTable.cpp
     bmalloc/PerProcess.cpp
     bmalloc/Scavenger.cpp
+    bmalloc/TZoneHeap.cpp
+    bmalloc/TZoneHeapManager.cpp
     bmalloc/bmalloc.cpp
 
     libpas/src/libpas/bmalloc_heap.c
     libpas/src/libpas/bmalloc_heap_config.c
+    libpas/src/libpas/jit_heap.c
+    libpas/src/libpas/pas_bitfit_page_config_kind.c
+    libpas/src/libpas/pas_heap_config_kind.c
+    libpas/src/libpas/pas_segregated_page_config_kind.c
+)
+
+set_source_files_properties(
+    libpas/src/libpas/bmalloc_heap.c
+    libpas/src/libpas/bmalloc_heap_config.c
+    libpas/src/libpas/jit_heap.c
+    libpas/src/libpas/pas_bitfit_page_config_kind.c
+    libpas/src/libpas/pas_heap_config_kind.c
+    libpas/src/libpas/pas_segregated_page_config_kind.c
+    PROPERTIES LANGUAGE CXX
+)
+
+set(bmalloc_C_SOURCES
     libpas/src/libpas/bmalloc_type.c
     libpas/src/libpas/hotbit_heap.c
     libpas/src/libpas/hotbit_heap_config.c
@@ -47,7 +66,6 @@ set(bmalloc_SOURCES
     libpas/src/libpas/iso_heap_config.c
     libpas/src/libpas/iso_test_heap.c
     libpas/src/libpas/iso_test_heap_config.c
-    libpas/src/libpas/jit_heap.c
     libpas/src/libpas/jit_heap_config.c
     libpas/src/libpas/minalign32_heap.c
     libpas/src/libpas/minalign32_heap_config.c
@@ -55,8 +73,9 @@ set(bmalloc_SOURCES
     libpas/src/libpas/pagesize64k_heap_config.c
     libpas/src/libpas/pas_alignment.c
     libpas/src/libpas/pas_all_heaps.c
-    libpas/src/libpas/pas_allocation_callbacks.c
     libpas/src/libpas/pas_all_shared_page_directories.c
+    libpas/src/libpas/pas_allocation_callbacks.c
+    libpas/src/libpas/pas_allocation_result.c
     libpas/src/libpas/pas_baseline_allocator.c
     libpas/src/libpas/pas_baseline_allocator_table.c
     libpas/src/libpas/pas_basic_heap_config_enumerator_data.c
@@ -64,7 +83,6 @@ set(bmalloc_SOURCES
     libpas/src/libpas/pas_bitfit_directory.c
     libpas/src/libpas/pas_bitfit_heap.c
     libpas/src/libpas/pas_bitfit_page.c
-    libpas/src/libpas/pas_bitfit_page_config_kind.c
     libpas/src/libpas/pas_bitfit_size_class.c
     libpas/src/libpas/pas_bitfit_view.c
     libpas/src/libpas/pas_bootstrap_free_heap.c
@@ -106,7 +124,6 @@ set(bmalloc_SOURCES
     libpas/src/libpas/pas_free_granules.c
     libpas/src/libpas/pas_heap.c
     libpas/src/libpas/pas_heap_config.c
-    libpas/src/libpas/pas_heap_config_kind.c
     libpas/src/libpas/pas_heap_config_utils.c
     libpas/src/libpas/pas_heap_for_config.c
     libpas/src/libpas/pas_heap_lock.c
@@ -130,6 +147,7 @@ set(bmalloc_SOURCES
     libpas/src/libpas/pas_lock.c
     libpas/src/libpas/pas_lock_free_read_ptr_ptr_hashtable.c
     libpas/src/libpas/pas_log.c
+    libpas/src/libpas/pas_malloc_stack_logging.c
     libpas/src/libpas/pas_medium_megapage_cache.c
     libpas/src/libpas/pas_megapage_cache.c
     libpas/src/libpas/pas_monotonic_time.c
@@ -148,6 +166,7 @@ set(bmalloc_SOURCES
     libpas/src/libpas/pas_random.c
     libpas/src/libpas/pas_red_black_tree.c
     libpas/src/libpas/pas_redundant_local_allocator_node.c
+    libpas/src/libpas/pas_report_crash.c
     libpas/src/libpas/pas_reserved_memory_provider.c
     libpas/src/libpas/pas_root.c
     libpas/src/libpas/pas_scavenger.c
@@ -156,7 +175,6 @@ set(bmalloc_SOURCES
     libpas/src/libpas/pas_segregated_heap.c
     libpas/src/libpas/pas_segregated_page.c
     libpas/src/libpas/pas_segregated_page_config.c
-    libpas/src/libpas/pas_segregated_page_config_kind.c
     libpas/src/libpas/pas_segregated_page_config_kind_and_role.c
     libpas/src/libpas/pas_segregated_partial_view.c
     libpas/src/libpas/pas_segregated_shared_handle.c
@@ -168,14 +186,17 @@ set(bmalloc_SOURCES
     libpas/src/libpas/pas_simple_free_heap_helpers.c
     libpas/src/libpas/pas_simple_large_free_heap.c
     libpas/src/libpas/pas_simple_type.c
+    libpas/src/libpas/pas_small_medium_bootstrap_free_heap.c
+    libpas/src/libpas/pas_small_medium_bootstrap_heap_page_provider.c
     libpas/src/libpas/pas_status_reporter.c
     libpas/src/libpas/pas_stream.c
     libpas/src/libpas/pas_string_stream.c
-    libpas/src/libpas/pas_thread_suspend_lock.c
+    libpas/src/libpas/pas_thread.c
     libpas/src/libpas/pas_thread_local_cache.c
     libpas/src/libpas/pas_thread_local_cache_layout.c
     libpas/src/libpas/pas_thread_local_cache_layout_node.c
     libpas/src/libpas/pas_thread_local_cache_node.c
+    libpas/src/libpas/pas_thread_suspend_lock.c
     libpas/src/libpas/pas_utility_heap.c
     libpas/src/libpas/pas_utility_heap_config.c
     libpas/src/libpas/pas_utils.c
@@ -189,6 +210,8 @@ set(bmalloc_PUBLIC_HEADERS
     bmalloc/Algorithm.h
     bmalloc/AllIsoHeaps.h
     bmalloc/AllIsoHeapsInlines.h
+    bmalloc/AllocationCounts.h
+    bmalloc/CompactAllocationMode.h
     bmalloc/Allocator.h
     bmalloc/AvailableMemory.h
     bmalloc/BAssert.h
@@ -197,6 +220,7 @@ set(bmalloc_PUBLIC_HEADERS
     bmalloc/BInline.h
     bmalloc/BMalloced.h
     bmalloc/BPlatform.h
+    bmalloc/BSyscall.h
     bmalloc/BVMTags.h
     bmalloc/Bits.h
     bmalloc/BulkDecommit.h
@@ -206,7 +230,7 @@ set(bmalloc_PUBLIC_HEADERS
     bmalloc/Chunk.h
     bmalloc/CryptoRandom.h
     bmalloc/Deallocator.h
-    bmalloc/DebugHeap.h
+    bmalloc/SystemHeap.h
     bmalloc/DeferredDecommit.h
     bmalloc/DeferredDecommitInlines.h
     bmalloc/DeferredTrigger.h
@@ -274,12 +298,14 @@ set(bmalloc_PUBLIC_HEADERS
     bmalloc/Range.h
     bmalloc/Scavenger.h
     bmalloc/ScopeExit.h
+    bmalloc/SegmentedVector.h
     bmalloc/Sizes.h
     bmalloc/SmallLine.h
     bmalloc/SmallPage.h
     bmalloc/StaticPerProcess.h
-    bmalloc/StdLibExtras.h
-    bmalloc/Syscall.h
+    bmalloc/TZoneHeap.h
+    bmalloc/TZoneHeapInlines.h
+    bmalloc/TZoneHeapManager.h
     bmalloc/VMAllocate.h
     bmalloc/Vector.h
     bmalloc/Zone.h
@@ -318,6 +344,7 @@ set(bmalloc_PUBLIC_HEADERS
     libpas/src/libpas/pas_allocation_callbacks.h
     libpas/src/libpas/pas_allocation_config.h
     libpas/src/libpas/pas_allocation_kind.h
+    libpas/src/libpas/pas_allocation_mode.h
     libpas/src/libpas/pas_allocation_result.h
     libpas/src/libpas/pas_allocator_counts.h
     libpas/src/libpas/pas_allocator_index.h
@@ -407,12 +434,13 @@ set(bmalloc_PUBLIC_HEADERS
     libpas/src/libpas/pas_config.h
     libpas/src/libpas/pas_config_prefix.h
     libpas/src/libpas/pas_create_basic_heap_page_caches_with_reserved_memory.h
+    libpas/src/libpas/pas_darwin_spi.h
     libpas/src/libpas/pas_deallocate.h
     libpas/src/libpas/pas_deallocation_mode.h
     libpas/src/libpas/pas_deallocator.h
     libpas/src/libpas/pas_deallocator_scavenge_action.h
     libpas/src/libpas/pas_decommit_exclusion_range.h
-    libpas/src/libpas/pas_debug_heap.h
+    libpas/src/libpas/pas_system_heap.h
     libpas/src/libpas/pas_debug_spectrum.h
     libpas/src/libpas/pas_deferred_decommit_log.h
     libpas/src/libpas/pas_designated_intrinsic_heap.h
@@ -516,6 +544,7 @@ set(bmalloc_PUBLIC_HEADERS
     libpas/src/libpas/pas_lock_free_read_ptr_ptr_hashtable.h
     libpas/src/libpas/pas_lock.h
     libpas/src/libpas/pas_log.h
+    libpas/src/libpas/pas_malloc_stack_logging.h
     libpas/src/libpas/pas_medium_megapage_cache.h
     libpas/src/libpas/pas_megapage_cache.h
     libpas/src/libpas/pas_min_heap.h
@@ -531,6 +560,7 @@ set(bmalloc_PUBLIC_HEADERS
     libpas/src/libpas/pas_page_base.h
     libpas/src/libpas/pas_page_base_inlines.h
     libpas/src/libpas/pas_page_config_kind.h
+    libpas/src/libpas/pas_page_config_size_category.h
     libpas/src/libpas/pas_page_granule_use_count.h
     libpas/src/libpas/pas_page_header_placement_mode.h
     libpas/src/libpas/pas_page_header_table.h
@@ -564,6 +594,8 @@ set(bmalloc_PUBLIC_HEADERS
     libpas/src/libpas/pas_reallocate_heap_teleport_rule.h
     libpas/src/libpas/pas_red_black_tree.h
     libpas/src/libpas/pas_redundant_local_allocator_node.h
+    libpas/src/libpas/pas_report_crash.h
+    libpas/src/libpas/pas_report_crash_pgm_report.h
     libpas/src/libpas/pas_reserved_memory_provider.h
     libpas/src/libpas/pas_root.h
     libpas/src/libpas/pas_scavenger.h
@@ -618,10 +650,13 @@ set(bmalloc_PUBLIC_HEADERS
     libpas/src/libpas/pas_slow_path_mode.h
     libpas/src/libpas/pas_slow_path_mode_prefix.h
     libpas/src/libpas/pas_small_large_map_entry.h
+    libpas/src/libpas/pas_small_medium_bootstrap_free_heap.h
+    libpas/src/libpas/pas_small_medium_bootstrap_heap_page_provider.h
     libpas/src/libpas/pas_snprintf.h
     libpas/src/libpas/pas_status_reporter.h
     libpas/src/libpas/pas_stream.h
     libpas/src/libpas/pas_string_stream.h
+    libpas/src/libpas/pas_thread.h
     libpas/src/libpas/pas_thread_suspend_lock.h
     libpas/src/libpas/pas_thread_local_cache.h
     libpas/src/libpas/pas_thread_local_cache_layout.h
@@ -655,6 +690,7 @@ set(bmalloc_PUBLIC_HEADERS
 
 if (CMAKE_SYSTEM_NAME MATCHES "Darwin")
     list(APPEND bmalloc_SOURCES
+        bmalloc/TZoneLog.cpp
         bmalloc/Zone.cpp
     )
 endif ()
@@ -663,15 +699,35 @@ set(bmalloc_LIBRARIES
     ${CMAKE_DL_LIBS}
 )
 
-if (NOT UNIX AND ATOMICS_REQUIRE_LIBATOMIC)
+if (ENABLE_MALLOC_HEAP_BREAKDOWN)
+    list(APPEND bmalloc_LIBRARIES ${MALLOC_HEAP_BREAKDOWN_LIBRARIES})
+endif ()
+
+if (ATOMICS_REQUIRE_LIBATOMIC)
     list(APPEND bmalloc_LIBRARIES atomic)
 endif ()
+
+set(bmalloc_COMPILE_OPTIONS
+    -Wno-cast-align
+    -Wno-missing-field-initializers
+)
 
 set(bmalloc_INTERFACE_LIBRARIES bmalloc)
 set(bmalloc_INTERFACE_INCLUDE_DIRECTORIES ${bmalloc_FRAMEWORK_HEADERS_DIR})
 set(bmalloc_INTERFACE_DEPENDENCIES bmalloc_CopyHeaders)
 
+
 add_definitions(-D_GNU_SOURCE)
+add_definitions(-DPAS_BMALLOC=1)
+
+if (MSVC)
+    add_compile_options(/wd4206)
+    add_compile_options(-mcx16)
+endif ()
+
+if (ENABLE_MALLOC_HEAP_BREAKDOWN)
+    add_definitions(-DBENABLE_MALLOC_HEAP_BREAKDOWN=1)
+endif ()
 
 WEBKIT_FRAMEWORK_DECLARE(bmalloc)
 WEBKIT_INCLUDE_CONFIG_FILES_IF_EXISTS()
@@ -683,20 +739,6 @@ WEBKIT_COPY_FILES(bmalloc_CopyHeaders
 )
 
 WEBKIT_FRAMEWORK(bmalloc)
-WEBKIT_FRAMEWORK_TARGET(bmalloc)
-
-set_source_files_properties(
-    libpas/src/libpas/pas_bitfit_page_config_kind.c
-    libpas/src/libpas/jit_heap.c
-    libpas/src/libpas/bmalloc_heap.c
-    libpas/src/libpas/bmalloc_heap_config.c
-    libpas/src/libpas/pas_heap_config_kind.c
-    libpas/src/libpas/pas_segregated_page_config_kind.c
-    PROPERTIES LANGUAGE CXX)
-
-WEBKIT_ADD_TARGET_CXX_FLAGS(bmalloc
-    -Wno-missing-field-initializers
-    -Wno-cast-align)
 
 # Only build mbmalloc on platforms that MallocBench supports
 if (DEVELOPER_MODE AND (APPLE OR HAVE_MALLOC_TRIM))

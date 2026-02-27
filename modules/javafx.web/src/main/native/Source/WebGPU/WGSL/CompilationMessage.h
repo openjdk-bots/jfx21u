@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2022 Apple Inc. All rights reserved.
+ * Copyright (C) 2022-2024 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -26,13 +26,13 @@
 #pragma once
 
 #include "SourceSpan.h"
-#include <wtf/FastMalloc.h>
+#include <wtf/TZoneMalloc.h>
 #include <wtf/text/WTFString.h>
 
 namespace WGSL {
 
 class CompilationMessage {
-    WTF_MAKE_FAST_ALLOCATED;
+    WTF_MAKE_TZONE_ALLOCATED(CompilationMessage);
 public:
     CompilationMessage(String&& message, SourceSpan span)
         : m_message(WTFMove(message))
@@ -40,13 +40,19 @@ public:
     {
     }
 
+    CompilationMessage(const String& message, SourceSpan span)
+        : m_message(message)
+        , m_span(span)
+    {
+    }
+
     void dump(PrintStream& out) const;
 
     const String& message() const { return m_message; }
-    unsigned lineNumber() const { return m_span.m_line; }
-    unsigned lineOffset() const { return m_span.m_lineOffset; }
-    unsigned offset() const { return m_span.m_offset; }
-    unsigned length() const { return m_span.m_length; }
+    unsigned lineNumber() const { return m_span.line; }
+    unsigned lineOffset() const { return m_span.lineOffset; }
+    unsigned offset() const { return m_span.offset; }
+    unsigned length() const { return m_span.length; }
 
 private:
     String m_message;
@@ -55,5 +61,7 @@ private:
 
 using Warning = CompilationMessage;
 using Error = CompilationMessage;
+template <typename T>
+using Result = Expected<T, Error>;
 
 } // namespace WGSL

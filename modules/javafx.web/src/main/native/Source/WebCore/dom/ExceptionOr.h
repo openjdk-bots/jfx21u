@@ -39,7 +39,10 @@ public:
 
     ExceptionOr(Exception&&);
     ExceptionOr(ReturnType&&);
-    template<typename OtherType> ExceptionOr(const OtherType&, typename std::enable_if<std::is_scalar<OtherType>::value && std::is_convertible<OtherType, ReturnType>::value>::type* = nullptr);
+    template<typename OtherType>
+        requires std::is_scalar_v<OtherType> && std::convertible_to<OtherType, ReturnType>
+    ExceptionOr(const OtherType&);
+
 
     bool hasException() const;
     const Exception& exception() const;
@@ -100,7 +103,10 @@ template<typename ReturnType> inline ExceptionOr<ReturnType>::ExceptionOr(Return
 {
 }
 
-template<typename ReturnType> template<typename OtherType> inline ExceptionOr<ReturnType>::ExceptionOr(const OtherType& returnValue, typename std::enable_if<std::is_scalar<OtherType>::value && std::is_convertible<OtherType, ReturnType>::value>::type*)
+template<typename ReturnType>
+template<typename OtherType>
+    requires std::is_scalar_v<OtherType> && std::convertible_to<OtherType, ReturnType>
+inline ExceptionOr<ReturnType>::ExceptionOr(const OtherType& returnValue)
     : m_value(static_cast<ReturnType>(returnValue))
 {
 }
@@ -202,7 +208,8 @@ template <typename T> using TypeOrExceptionOrUnderlyingType = typename TypeOrExc
 
 namespace WTF {
 template<typename T> struct CrossThreadCopierBase<false, false, WebCore::ExceptionOr<T> > {
-    typedef WebCore::ExceptionOr<T> Type;
+    using Type = WebCore::ExceptionOr<T>;
+    static constexpr bool IsNeeded = true;
     static Type copy(const Type& source)
     {
         if (source.hasException())
@@ -218,7 +225,8 @@ template<typename T> struct CrossThreadCopierBase<false, false, WebCore::Excepti
 };
 
 template<> struct CrossThreadCopierBase<false, false, WebCore::ExceptionOr<void> > {
-    typedef WebCore::ExceptionOr<void> Type;
+    using Type = WebCore::ExceptionOr<void>;
+    static constexpr bool IsNeeded = true;
     static Type copy(const Type& source)
     {
         if (source.hasException())

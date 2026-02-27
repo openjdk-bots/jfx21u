@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2013-2016 Apple Inc. All rights reserved.
+ * Copyright (C) 2013-2024 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -32,10 +32,10 @@
 #include "ContentFilterClient.h"
 #include "ContentFilterUnblockHandler.h"
 #include "DocumentLoader.h"
-#include "Frame.h"
 #include "FrameLoadRequest.h"
 #include "FrameLoader.h"
-#include "FrameLoaderClient.h"
+#include "LocalFrame.h"
+#include "LocalFrameLoaderClient.h"
 #include "Logging.h"
 #include "NetworkExtensionContentFilter.h"
 #include "ParentalControlsContentFilter.h"
@@ -45,6 +45,10 @@
 #include <wtf/Ref.h>
 #include <wtf/SetForScope.h>
 #include <wtf/Vector.h>
+
+#if HAVE(WEBCONTENTRESTRICTIONS)
+#include "ParentalControlsURLFilter.h"
+#endif
 
 #if !LOG_DISABLED
 #include <wtf/text/CString.h>
@@ -67,8 +71,16 @@ Vector<ContentFilter::Type>& ContentFilter::types()
 
 std::unique_ptr<ContentFilter> ContentFilter::create(ContentFilterClient& client)
 {
-    auto filters = types().map([](auto& type) {
-        return type.create();
+    PlatformContentFilter::FilterParameters params {
+#if HAVE(WEBCONTENTRESTRICTIONS)
+        client.usesWebContentRestrictions(),
+#endif
+#if HAVE(WEBCONTENTRESTRICTIONS_PATH_SPI)
+        client.webContentRestrictionsConfigurationPath(),
+#endif
+    };
+    auto filters = types().map([params](auto& type) {
+        return type.create(params);
     });
 
     if (filters.isEmpty())
@@ -92,9 +104,9 @@ ContentFilter::~ContentFilter()
 
 bool ContentFilter::continueAfterWillSendRequest(ResourceRequest& request, const ResourceResponse& redirectResponse)
 {
-    Ref<ContentFilterClient> protectedClient { m_client };
+    Ref protectedClient { m_client.get() };
 
-    LOG(ContentFiltering, "ContentFilter received request for <%s> with redirect response from <%s>.\n", request.url().string().ascii().data(), redirectResponse.url().string().ascii().data());
+    LOG(ContentFiltering, "ContentFilter received request for <%{sensitive}s> with redirect response from <%{sensitive}s>.\n", request.url().string().ascii().data(), redirectResponse.url().string().ascii().data());
 #if !LOG_DISABLED
     ResourceRequest originalRequest { request };
 #endif
@@ -106,12 +118,11 @@ bool ContentFilter::continueAfterWillSendRequest(ResourceRequest& request, const
         request = ResourceRequest();
 #if !LOG_DISABLED
     if (request != originalRequest)
-        LOG(ContentFiltering, "ContentFilter changed request url to <%s>.\n", originalRequest.url().string().ascii().data());
+        LOG(ContentFiltering, "ContentFilter changed request url to <%{sensitive}s>.\n", originalRequest.url().string().ascii().data());
 #endif
     return !request.isNull();
 }
 
-#if ENABLE(CONTENT_FILTERING_IN_NETWORKING_PROCESS)
 void ContentFilter::startFilteringMainResource(const URL& url)
 {
     if (m_state != State::Stopped)
@@ -122,7 +133,6 @@ void ContentFilter::startFilteringMainResource(const URL& url)
     ASSERT(m_mainResourceURL.isEmpty());
     m_mainResourceURL = url;
 }
-#endif
 
 void ContentFilter::startFilteringMainResource(CachedRawResource& resource)
 {
@@ -132,26 +142,22 @@ void ContentFilter::startFilteringMainResource(CachedRawResource& resource)
     LOG(ContentFiltering, "ContentFilter will start filtering main resource at <%{sensitive}s>.\n", resource.url().string().ascii().data());
     m_state = State::Filtering;
     ASSERT(!m_mainResource);
-    m_mainResource = &resource;
+    m_mainResource = resource;
 }
 
 void ContentFilter::stopFilteringMainResource()
 {
     if (m_state != State::Blocked)
         m_state = State::Stopped;
-#if ENABLE(CONTENT_FILTERING_IN_NETWORKING_PROCESS)
     m_mainResourceURL = URL();
-#else
-    m_mainResource = nullptr;
-#endif
 }
 
 bool ContentFilter::continueAfterResponseReceived(const ResourceResponse& response)
 {
-    Ref<ContentFilterClient> protectedClient { m_client };
+    Ref protectedClient { m_client.get() };
 
     if (m_state == State::Filtering) {
-        LOG(ContentFiltering, "ContentFilter received response from <%s>.\n", response.url().string().ascii().data());
+        LOG(ContentFiltering, "ContentFilter received response from <%{sensitive}s>.\n", response.url().string().ascii().data());
         forEachContentFilterUntilBlocked([&response](PlatformContentFilter& contentFilter) {
             contentFilter.responseReceived(response);
         });
@@ -162,10 +168,9 @@ bool ContentFilter::continueAfterResponseReceived(const ResourceResponse& respon
     return m_state != State::Blocked;
 }
 
-#if ENABLE(CONTENT_FILTERING_IN_NETWORKING_PROCESS)
-bool ContentFilter::continueAfterDataReceived(const SharedBuffer& data, size_t encodedDataLength)
+bool ContentFilter::continueAfterDataReceived(const SharedBuffer& data, FromDocumentLoader fromDocumentLoader)
 {
-    Ref<ContentFilterClient> protectedClient { m_client };
+    Ref protectedClient { m_client.get() };
 
     if (m_state == State::Filtering) {
         LOG(ContentFiltering, "ContentFilter received %zu bytes of data from <%{sensitive}s>.\n", data.size(), url().string().ascii().data());
@@ -173,32 +178,18 @@ bool ContentFilter::continueAfterDataReceived(const SharedBuffer& data, size_t e
         forEachContentFilterUntilBlocked([data = Ref { data }](auto& contentFilter) {
             contentFilter.addData(data);
         });
-        if (m_state == State::Allowed) {
-            deliverStoredResourceData();
-            deliverResourceData(data, encodedDataLength);
-        } else
-            m_buffers.append(ResourceDataItem { RefPtr { &data }, encodedDataLength });
-        return false;
-    }
-
-    return m_state != State::Blocked;
-}
-#endif
-
-bool ContentFilter::continueAfterDataReceived(const SharedBuffer& data)
-{
-    Ref<ContentFilterClient> protectedClient { m_client };
-
-    if (m_state == State::Filtering) {
-        LOG(ContentFiltering, "ContentFilter received %zu bytes of data from <%{sensitive}s>.\n", data.size(), url().string().ascii().data());
-
-        forEachContentFilterUntilBlocked([data = Ref { data }](auto& contentFilter) {
-            contentFilter.addData(data);
-        });
+        if (fromDocumentLoader == FromDocumentLoader::Yes) {
         if (m_state == State::Allowed) {
             ASSERT(m_mainResource->dataBufferingPolicy() == DataBufferingPolicy::BufferData);
-            if (auto* buffer = m_mainResource->resourceBuffer())
+            if (RefPtr buffer = m_mainResource->resourceBuffer())
                 deliverResourceData(buffer->makeContiguous());
+        }
+        } else {
+            if (m_state == State::Allowed) {
+                deliverStoredResourceData();
+                deliverResourceData(data);
+            } else
+                m_buffers.append(ResourceDataItem { RefPtr { &data } });
         }
         return false;
     }
@@ -206,10 +197,9 @@ bool ContentFilter::continueAfterDataReceived(const SharedBuffer& data)
     return m_state != State::Blocked;
 }
 
-#if ENABLE(CONTENT_FILTERING_IN_NETWORKING_PROCESS)
 bool ContentFilter::continueAfterNotifyFinished(const URL& resourceURL)
 {
-    Ref<ContentFilterClient> protectedClient { m_client };
+    Ref protectedClient { m_client.get() };
     ASSERT_UNUSED(resourceURL, resourceURL == m_mainResourceURL);
 
     if (m_state == State::Filtering) {
@@ -229,11 +219,10 @@ bool ContentFilter::continueAfterNotifyFinished(const URL& resourceURL)
 
     return m_state != State::Blocked;
 }
-#endif
 
 bool ContentFilter::continueAfterNotifyFinished(CachedResource& resource)
 {
-    Ref<ContentFilterClient> protectedClient { m_client };
+    Ref protectedClient { m_client.get() };
     ASSERT_UNUSED(resource, &resource == m_mainResource);
     if (m_mainResource->errorOccurred())
         return true;
@@ -246,7 +235,7 @@ bool ContentFilter::continueAfterNotifyFinished(CachedResource& resource)
 
         if (m_state != State::Blocked) {
             m_state = State::Allowed;
-            if (auto* buffer = m_mainResource->resourceBuffer()) {
+            if (RefPtr buffer = m_mainResource->resourceBuffer()) {
                 ASSERT(m_mainResource->dataBufferingPolicy() == DataBufferingPolicy::BufferData);
                 deliverResourceData(buffer->makeContiguous());
             }
@@ -260,27 +249,29 @@ bool ContentFilter::continueAfterNotifyFinished(CachedResource& resource)
 }
 
 template <typename Function>
-inline void ContentFilter::forEachContentFilterUntilBlocked(Function&& function)
+void ContentFilter::forEachContentFilterUntilBlocked(Function&& getData)
 {
-    bool allFiltersAllowedLoad { true };
-    for (auto& contentFilter : m_contentFilters) {
-        if (!contentFilter->needsMoreData()) {
-            ASSERT(!contentFilter->didBlockData());
+    unsigned allowedCount = 0;
+    for (Ref contentFilter : m_contentFilters) {
+        if (contentFilter->needsMoreData())
+            getData(contentFilter.get());
+
+        // Still need more data for decision.
+        if (contentFilter->needsMoreData())
+            continue;
+
+        if (!contentFilter->didBlockData()) {
+            ++allowedCount;
             continue;
         }
 
-        function(contentFilter.get());
-
-        if (contentFilter->didBlockData()) {
-            ASSERT(!m_blockingContentFilter);
-            m_blockingContentFilter = &contentFilter;
+        ASSERT(!m_blockingContentFilter.get());
+            m_blockingContentFilter = contentFilter.get();
             didDecide(State::Blocked);
             return;
-        } else if (contentFilter->needsMoreData())
-            allFiltersAllowedLoad = false;
     }
 
-    if (allFiltersAllowedLoad)
+    if (m_contentFilters.size() == allowedCount)
         didDecide(State::Allowed);
 }
 
@@ -296,39 +287,43 @@ void ContentFilter::didDecide(State state)
     if (m_state != State::Blocked)
         return;
 
-    m_blockedError = m_client.contentFilterDidBlock(m_blockingContentFilter->unblockHandler(), m_blockingContentFilter->unblockRequestDeniedScript());
-    m_client.cancelMainResourceLoadForContentFilter(m_blockedError);
+    Ref client = m_client.get();
+    RefPtr blockingContentFilter = m_blockingContentFilter.get();
+    ASSERT(blockingContentFilter);
+    m_blockedError = client->contentFilterDidBlock(blockingContentFilter->unblockHandler(), blockingContentFilter->unblockRequestDeniedScript());
+    client->cancelMainResourceLoadForContentFilter(m_blockedError);
 }
 
-void ContentFilter::deliverResourceData(const SharedBuffer& buffer, size_t encodedDataLength)
+Ref<ContentFilterClient> ContentFilter::protectedClient() const
+{
+    return m_client.get();
+}
+
+void ContentFilter::deliverResourceData(const SharedBuffer& buffer)
 {
     ASSERT(m_state == State::Allowed);
-    m_client.dataReceivedThroughContentFilter(buffer, encodedDataLength);
+    protectedClient()->dataReceivedThroughContentFilter(buffer);
 }
 
 URL ContentFilter::url()
 {
     if (m_mainResource)
         return m_mainResource->url();
-#if ENABLE(CONTENT_FILTERING_IN_NETWORKING_PROCESS)
     return m_mainResourceURL;
-#else
-    return URL();
-#endif
 }
 
 const URL& ContentFilter::blockedPageURL()
 {
     static NeverDestroyed blockedPageURL = [] () -> URL {
-        auto webCoreBundle = CFBundleGetBundleWithIdentifier(CFSTR("com.apple.WebCore"));
-        return adoptCF(CFBundleCopyResourceURL(webCoreBundle, CFSTR("ContentFilterBlockedPage"), CFSTR("html"), nullptr)).get();
+        RetainPtr webCoreBundle = CFBundleGetBundleWithIdentifier(CFSTR("com.apple.WebCore"));
+        return adoptCF(CFBundleCopyResourceURL(webCoreBundle.get(), CFSTR("ContentFilterBlockedPage"), CFSTR("html"), nullptr)).get();
     }();
     return blockedPageURL;
 }
 
 bool ContentFilter::continueAfterSubstituteDataRequest(const DocumentLoader& activeLoader, const SubstituteData& substituteData)
 {
-    if (auto contentFilter = activeLoader.contentFilter()) {
+    if (CheckedPtr contentFilter = activeLoader.contentFilter()) {
         if (contentFilter->m_state == State::Blocked && !contentFilter->m_isLoadingBlockedPage)
             return contentFilter->m_blockedError.failingURL() != substituteData.failingURL();
     }
@@ -357,20 +352,43 @@ void ContentFilter::handleProvisionalLoadFailure(const ResourceError& error)
 {
     ASSERT(willHandleProvisionalLoadFailure(error));
 
-    RefPtr<FragmentedSharedBuffer> replacementData { m_blockingContentFilter->replacementData() };
+    RefPtr blockingContentFilter = m_blockingContentFilter.get();
+    ASSERT(blockingContentFilter);
+    RefPtr replacementData { blockingContentFilter->replacementData() };
     ResourceResponse response { URL(), "text/html"_s, static_cast<long long>(replacementData->size()), "UTF-8"_s };
-    SubstituteData substituteData { WTFMove(replacementData), error.failingURL(), response, SubstituteData::SessionHistoryVisibility::Hidden };
+    SubstituteData substituteData { WTFMove(replacementData), URL { error.failingURL() }, WTFMove(response), SubstituteData::SessionHistoryVisibility::Hidden };
     SetForScope loadingBlockedPage { m_isLoadingBlockedPage, true };
-    m_client.handleProvisionalLoadFailureFromContentFilter(blockedPageURL(), substituteData);
+    protectedClient()->handleProvisionalLoadFailureFromContentFilter(blockedPageURL(), WTFMove(substituteData));
 }
 
-#if ENABLE(CONTENT_FILTERING_IN_NETWORKING_PROCESS)
 void ContentFilter::deliverStoredResourceData()
 {
     for (auto& buffer : m_buffers)
-        deliverResourceData(*buffer.buffer, buffer.encodedDataLength);
+        deliverResourceData(Ref { *buffer.buffer });
     m_buffers.clear();
 }
+
+#if HAVE(AUDIT_TOKEN)
+void ContentFilter::setHostProcessAuditToken(const std::optional<audit_token_t>& token)
+{
+    for (auto& contentFilter : m_contentFilters)
+        contentFilter->setHostProcessAuditToken(token);
+}
+#endif
+
+#if HAVE(WEBCONTENTRESTRICTIONS)
+
+bool ContentFilter::isWebContentRestrictionsUnblockURL(const URL& url)
+{
+#if PLATFORM(MAC)
+    // FIXME: Remove this when rdar://145714903 is fixed.
+    if (url.host() == "127.0.0.1"_s && url.path() == "/webcontentfilter.override.local"_s)
+        return true;
+#endif
+
+    return url.protocolIs(ContentFilter::urlScheme()) && equalIgnoringASCIICase(url.host(), "unblock"_s);
+}
+
 #endif
 
 } // namespace WebCore

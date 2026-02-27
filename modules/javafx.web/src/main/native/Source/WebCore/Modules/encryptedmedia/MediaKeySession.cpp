@@ -33,10 +33,12 @@
 
 #include "CDM.h"
 #include "CDMInstance.h"
+#include "CDMKeyGroupingStrategy.h"
 #include "DOMPromiseProxy.h"
-#include "Document.h"
+#include "DocumentInlines.h"
 #include "EventLoop.h"
 #include "EventNames.h"
+#include "FrameInlines.h"
 #include "JSMediaKeyStatusMap.h"
 #include "Logging.h"
 #include "MediaKeyMessageEvent.h"
@@ -51,12 +53,12 @@
 #include "Settings.h"
 #include "SharedBuffer.h"
 #include <wtf/HashCountedSet.h>
-#include <wtf/IsoMallocInlines.h>
 #include <wtf/LoggerHelper.h>
+#include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
 
-WTF_MAKE_ISO_ALLOCATED_IMPL(MediaKeySession);
+WTF_MAKE_TZONE_OR_ISO_ALLOCATED_IMPL(MediaKeySession);
 
 Ref<MediaKeySession> MediaKeySession::create(Document& document, WeakPtr<MediaKeys>&& keys, MediaKeySessionType sessionType, bool useDistinctiveIdentifier, Ref<CDM>&& implementation, Ref<CDMInstanceSession>&& instanceSession)
 {
@@ -69,7 +71,7 @@ MediaKeySession::MediaKeySession(Document& document, WeakPtr<MediaKeys>&& keys, 
     : ActiveDOMObject(&document)
 #if !RELEASE_LOG_DISABLED
     , m_logger(document.logger())
-    , m_logIdentifier(keys ? keys->nextChildIdentifier() : nullptr)
+    , m_logIdentifier(keys ? keys->nextChildIdentifier() : 0)
 #endif
     , m_keys(WTFMove(keys))
     , m_expiration(std::numeric_limits<double>::quiet_NaN())
@@ -84,7 +86,7 @@ MediaKeySession::MediaKeySession(Document& document, WeakPtr<MediaKeys>&& keys, 
     // https://w3c.github.io/encrypted-media/#dom-mediakeys-createsession
     // W3C Editor's Draft 09 November 2016
     // createSession(), ctd.
-    ALWAYS_LOG(LOGIDENTIFIER, "sessionType(", sessionType, "), useDistinctiveIdentifier(", useDistinctiveIdentifier, ")");
+    ALWAYS_LOG(LOGIDENTIFIER, "sessionType("_s, sessionType, "), useDistinctiveIdentifier("_s, useDistinctiveIdentifier, ")"_s);
 
     // 3.1. Let the sessionId attribute be the empty string.
     // 3.2. Let the expiration attribute be NaN.
@@ -146,7 +148,7 @@ void MediaKeySession::generateRequest(const AtomString& initDataType, const Buff
 
     if (m_closed || !m_uninitialized) {
         ERROR_LOG(identifier, "Rejected: closed(", m_closed, ") or !uninitialized(", !m_uninitialized, ")");
-        promise->reject(InvalidStateError);
+        promise->reject(ExceptionCode::InvalidStateError);
         return;
     }
 
@@ -157,7 +159,7 @@ void MediaKeySession::generateRequest(const AtomString& initDataType, const Buff
     // 5. If initData is an empty array, return a promise rejected with a newly created TypeError.
     if (initDataType.isEmpty() || !initData.length()) {
         ERROR_LOG(identifier, "Rejected: initDataType empty(", initDataType.isEmpty(), ") or initData empty(", !initData.length(), ")");
-        promise->reject(TypeError);
+        promise->reject(ExceptionCode::TypeError);
         return;
     }
 
@@ -166,7 +168,7 @@ void MediaKeySession::generateRequest(const AtomString& initDataType, const Buff
     //    comparison is case-sensitive.
     if (!m_implementation->supportsInitDataType(initDataType)) {
         ERROR_LOG(identifier, "Rejected: initDataType(", initDataType, ") unsupported");
-        promise->reject(NotSupportedError);
+        promise->reject(ExceptionCode::NotSupportedError);
         return;
     }
 
@@ -174,22 +176,22 @@ void MediaKeySession::generateRequest(const AtomString& initDataType, const Buff
     // 8. Let session type be this object's session type.
     // 9. Let promise be a new promise.
     // 10. Run the following steps in parallel:
-    queueTaskKeepingObjectAlive(*this, TaskSource::Networking, [this, weakThis = WeakPtr { *this }, initData = SharedBuffer::create(initData.data(), initData.length()), initDataType, promise = WTFMove(promise), identifier = WTFMove(identifier)] () mutable {
+    queueTaskKeepingObjectAlive(*this, TaskSource::Networking, [initData = SharedBuffer::create(initData.span()), initDataType, promise = WTFMove(promise), identifier = WTFMove(identifier)] (auto& session) mutable {
         // 10.1. If the init data is not valid for initDataType, reject promise with a newly created TypeError.
         // 10.2. Let sanitized init data be a validated and sanitized version of init data.
-        RefPtr<SharedBuffer> sanitizedInitData = m_implementation->sanitizeInitData(initDataType, initData);
+        RefPtr<SharedBuffer> sanitizedInitData = session.m_implementation->sanitizeInitData(initDataType, initData);
 
         // 10.3. If the preceding step failed, reject promise with a newly created TypeError.
         if (!sanitizedInitData) {
-            ERROR_LOG(identifier, "::task() Rejected: cannot sanitize init data");
-            promise->reject(TypeError);
+            ERROR_LOG_WITH_THIS(&session, identifier, "::task() Rejected: cannot sanitize init data");
+            promise->reject(ExceptionCode::TypeError);
             return;
         }
 
         // 10.4. If sanitized init data is empty, reject promise with a NotSupportedError.
         if (sanitizedInitData->isEmpty()) {
-            ERROR_LOG(identifier, "::task() Rejected: empty sanitized init data");
-            promise->reject(NotSupportedError);
+            ERROR_LOG_WITH_THIS(&session, identifier, "::task() Rejected: empty sanitized init data");
+            promise->reject(ExceptionCode::NotSupportedError);
             return;
         }
 
@@ -199,9 +201,9 @@ void MediaKeySession::generateRequest(const AtomString& initDataType, const Buff
         // 10.8. Let cdm be the CDM instance represented by this object's cdm instance value.
         // 10.9. Use the cdm to execute the following steps:
         // 10.9.1. If the sanitized init data is not supported by the cdm, reject promise with a NotSupportedError.
-        if (!m_implementation->supportsInitData(initDataType, *sanitizedInitData)) {
-            ERROR_LOG(identifier, "::task() Rejected: unsupported initDataType (", initDataType, ") or sanitized initData");
-            promise->reject(NotSupportedError);
+        if (!session.m_implementation->supportsInitData(initDataType, *sanitizedInitData)) {
+            ERROR_LOG_WITH_THIS(&session, identifier, "::task() Rejected: unsupported initDataType (", initDataType, ") or sanitized initData");
+            promise->reject(ExceptionCode::NotSupportedError);
             return;
         }
 
@@ -218,14 +220,15 @@ void MediaKeySession::generateRequest(const AtomString& initDataType, const Buff
         //     2. Let requested license type be a non-persistable license that will
         //        persist a record of key usage.
 
-        if (m_sessionType == MediaKeySessionType::PersistentUsageRecord) {
-            m_recordOfKeyUsage.clear();
-            m_firstDecryptTime = 0;
-            m_latestDecryptTime = 0;
+        if (session.m_sessionType == MediaKeySessionType::PersistentUsageRecord) {
+            session.m_recordOfKeyUsage.clear();
+            session.m_firstDecryptTime = 0;
+            session.m_latestDecryptTime = 0;
         }
 
-        m_instanceSession->requestLicense(m_sessionType, initDataType, sanitizedInitData.releaseNonNull(), [this, weakThis, promise = WTFMove(promise), identifier = WTFMove(identifier)] (Ref<SharedBuffer>&& message, const String& sessionId, bool needsIndividualization, CDMInstanceSession::SuccessValue succeeded) mutable {
-            if (!weakThis)
+        session.m_instanceSession->requestLicense(session.m_sessionType, session.keyGroupingStrategy(), initDataType, sanitizedInitData.releaseNonNull(), [weakThis = WeakPtr { session }, promise = WTFMove(promise), identifier = WTFMove(identifier)] (Ref<SharedBuffer>&& message, const String& sessionId, bool needsIndividualization, CDMInstanceSession::SuccessValue succeeded) mutable {
+            RefPtr protectedThis = weakThis.get();
+            if (!protectedThis)
                 return;
 
             // 10.9.3. Let session id be a unique Session ID string.
@@ -245,24 +248,24 @@ void MediaKeySession::generateRequest(const AtomString& initDataType, const Buff
             }
 
             // 10.10. Queue a task to run the following steps:
-            queueTaskKeepingObjectAlive(*this, TaskSource::Networking, [this, promise = WTFMove(promise), message = WTFMove(message), messageType, sessionId, succeeded, identifier = WTFMove(identifier)] () mutable {
+            queueTaskKeepingObjectAlive(*protectedThis, TaskSource::Networking, [promise = WTFMove(promise), message = WTFMove(message), messageType, sessionId, succeeded, identifier = WTFMove(identifier)](auto& session) mutable {
                 // 10.10.1. If any of the preceding steps failed, reject promise with a new DOMException whose name is the appropriate error name.
                 if (succeeded == CDMInstanceSession::SuccessValue::Failed) {
-                    ERROR_LOG(identifier, "::task() Rejected: failed to request license");
-                    promise->reject(NotSupportedError);
+                    ERROR_LOG_WITH_THIS(&session, identifier, "::task() Rejected: failed to request license");
+                    promise->reject(ExceptionCode::NotSupportedError);
                     return;
                 }
                 // 10.10.2. Set the sessionId attribute to session id.
-                m_sessionId = sessionId;
+                session.m_sessionId = sessionId;
 
                 // 10.9.3. Let this object's callable value be true.
-                m_callable = true;
+                session.m_callable = true;
 
                 // 10.9.3. Run the Queue a "message" Event algorithm on the session, providing message type and message.
-                enqueueMessage(messageType, message);
+                session.enqueueMessage(messageType, message);
 
                 // 10.9.3. Resolve promise.
-                ALWAYS_LOG(identifier, "::task() Resolved");
+                ALWAYS_LOG_WITH_THIS(&session, identifier, "::task() Resolved");
                 promise->resolve();
             });
         });
@@ -283,7 +286,7 @@ void MediaKeySession::load(const String& sessionId, Ref<DeferredPromise>&& promi
     // 2. If this object's uninitialized value is false, return a promise rejected with an InvalidStateError.
     if (m_closed || !m_uninitialized) {
         ERROR_LOG(identifier, "Rejected: closed(", m_closed, ") or !uninitialized(", !m_uninitialized, ")");
-        promise->reject(InvalidStateError);
+        promise->reject(ExceptionCode::InvalidStateError);
         return;
     }
 
@@ -294,7 +297,7 @@ void MediaKeySession::load(const String& sessionId, Ref<DeferredPromise>&& promi
     // 5. If the result of running the Is persistent session type? algorithm on this object's session type is false, return a promise rejected with a newly created TypeError.
     if (sessionId.isEmpty() || m_sessionType == MediaKeySessionType::Temporary) {
         ERROR_LOG(identifier, "Rejected: sessionID empty(", sessionId.isEmpty(), ") or sessionType == Temporary (", m_sessionType == MediaKeySessionType::Temporary, ")");
-        promise->reject(TypeError);
+        promise->reject(ExceptionCode::TypeError);
         return;
     }
 
@@ -303,13 +306,13 @@ void MediaKeySession::load(const String& sessionId, Ref<DeferredPromise>&& promi
 
     // 7. Let promise be a new promise.
     // 8. Run the following steps in parallel:
-    queueTaskKeepingObjectAlive(*this, TaskSource::Networking, [this, weakThis = WeakPtr { *this }, sessionId, promise = WTFMove(promise), identifier = WTFMove(identifier)] () mutable {
+    queueTaskKeepingObjectAlive(*this, TaskSource::Networking, [sessionId, promise = WTFMove(promise), identifier = WTFMove(identifier)] (auto& session) mutable {
         // 8.1. Let sanitized session ID be a validated and/or sanitized version of sessionId.
         // 8.2. If the preceding step failed, or if sanitized session ID is empty, reject promise with a newly created TypeError.
-        std::optional<String> sanitizedSessionId = m_implementation->sanitizeSessionId(sessionId);
+        std::optional<String> sanitizedSessionId = session.m_implementation->sanitizeSessionId(sessionId);
         if (!sanitizedSessionId || sanitizedSessionId->isEmpty()) {
-            ERROR_LOG(identifier, "Rejected: sanitizedSSessionID empty");
-            promise->reject(TypeError);
+            ERROR_LOG_WITH_THIS(&session, identifier, "Rejected: sanitizedSSessionID empty");
+            promise->reject(ExceptionCode::TypeError);
             return;
         }
 
@@ -317,7 +320,7 @@ void MediaKeySession::load(const String& sessionId, Ref<DeferredPromise>&& promi
         // FIXME: This needs a global MediaKeySession tracker.
 
         String origin;
-        if (auto* document = downcast<Document>(scriptExecutionContext()))
+        if (RefPtr document = downcast<Document>(session.scriptExecutionContext()))
             origin = document->securityOrigin().toString();
 
         // 8.4. Let expiration time be NaN.
@@ -325,7 +328,13 @@ void MediaKeySession::load(const String& sessionId, Ref<DeferredPromise>&& promi
         // 8.6. Let message type be null.
         // 8.7. Let cdm be the CDM instance represented by this object's cdm instance value.
         // 8.8. Use the cdm to execute the following steps:
-        m_instanceSession->loadSession(m_sessionType, *sanitizedSessionId, origin, [this, weakThis, promise = WTFMove(promise), sanitizedSessionId = *sanitizedSessionId, identifier = WTFMove(identifier)] (std::optional<CDMInstanceSession::KeyStatusVector>&& knownKeys, std::optional<double>&& expiration, std::optional<CDMInstanceSession::Message>&& message, CDMInstanceSession::SuccessValue succeeded, CDMInstanceSession::SessionLoadFailure failure) mutable {
+        session.m_instanceSession->loadSession(session.m_sessionType, *sanitizedSessionId, origin, [weakThis = WeakPtr { session }, promise = WTFMove(promise), sanitizedSessionId = *sanitizedSessionId, identifier = WTFMove(identifier)] (std::optional<CDMInstanceSession::KeyStatusVector>&& knownKeys, std::optional<double>&& expiration, std::optional<CDMInstanceSession::Message>&& message, CDMInstanceSession::SuccessValue succeeded, CDMInstanceSession::SessionLoadFailure failure) mutable {
+            RefPtr protectedThis = weakThis.get();
+            if (!protectedThis) {
+                promise->reject(ExceptionCode::InvalidStateError);
+                return;
+            }
+
             // 8.8.1. If there is no data stored for the sanitized session ID in the origin, resolve promise with false and abort these steps.
             // 8.8.2. If the stored session's session type is not the same as the current MediaKeySession session type, reject promise with a newly created TypeError.
             // 8.8.3. Let session data be the data stored for the sanitized session ID in the origin. This must not include data from other origin(s) or that is not associated with an origin.
@@ -340,16 +349,16 @@ void MediaKeySession::load(const String& sessionId, Ref<DeferredPromise>&& promi
             if (succeeded == CDMInstanceSession::SuccessValue::Failed) {
                 switch (failure) {
                 case CDMInstanceSession::SessionLoadFailure::NoSessionData:
-                    ALWAYS_LOG(identifier, "::task() Resolved: NoSessionData");
+                    ALWAYS_LOG_WITH_THIS(protectedThis, identifier, "::task() Resolved: NoSessionData");
                     promise->resolve<IDLBoolean>(false);
                     return;
                 case CDMInstanceSession::SessionLoadFailure::MismatchedSessionType:
-                    ERROR_LOG(identifier, "::task() Rejected: MismatchedSessionType");
-                    promise->reject(TypeError);
+                    ERROR_LOG_WITH_THIS(protectedThis, identifier, "::task() Rejected: MismatchedSessionType");
+                    promise->reject(ExceptionCode::TypeError);
                     return;
                 case CDMInstanceSession::SessionLoadFailure::QuotaExceeded:
-                    ERROR_LOG(identifier, "::task() Rejected: QuotaExceeded");
-                    promise->reject(QuotaExceededError);
+                    ERROR_LOG_WITH_THIS(protectedThis, identifier, "::task() Rejected: QuotaExceeded");
+                    promise->reject(ExceptionCode::QuotaExceededError);
                     return;
                 case CDMInstanceSession::SessionLoadFailure::None:
                 case CDMInstanceSession::SessionLoadFailure::Other:
@@ -359,33 +368,33 @@ void MediaKeySession::load(const String& sessionId, Ref<DeferredPromise>&& promi
             }
 
             // 8.9. Queue a task to run the following steps:
-            queueTaskKeepingObjectAlive(*this, TaskSource::Networking, [this, knownKeys = WTFMove(knownKeys), expiration = WTFMove(expiration), message = WTFMove(message), sanitizedSessionId, succeeded, promise = WTFMove(promise), identifier = WTFMove(identifier)] () mutable {
+            queueTaskKeepingObjectAlive(*protectedThis, TaskSource::Networking, [knownKeys = WTFMove(knownKeys), expiration = WTFMove(expiration), message = WTFMove(message), sanitizedSessionId, succeeded, promise = WTFMove(promise), identifier = WTFMove(identifier)](auto& session) mutable {
                 // 8.9.1. If any of the preceding steps failed, reject promise with a the appropriate error name.
                 if (succeeded == CDMInstanceSession::SuccessValue::Failed) {
-                    ERROR_LOG(identifier, "::task() Rejected: Other failure");
-                    promise->reject(NotSupportedError);
+                    ERROR_LOG_WITH_THIS(&session, identifier, "::task() Rejected: Other failure");
+                    promise->reject(ExceptionCode::NotSupportedError);
                     return;
                 }
 
                 // 8.9.2. Set the sessionId attribute to sanitized session ID.
                 // 8.9.3. Let this object's callable value be true.
-                m_sessionId = sanitizedSessionId;
-                m_callable = true;
+                session.m_sessionId = sanitizedSessionId;
+                session.m_callable = true;
 
                 // 8.9.4. If the loaded session contains information about any keys (there are known keys), run the Update Key Statuses algorithm on the session, providing each key's key ID along with the appropriate MediaKeyStatus.
                 if (knownKeys)
-                    updateKeyStatuses(WTFMove(*knownKeys));
+                    session.updateKeyStatuses(WTFMove(*knownKeys));
 
                 // 8.9.5. Run the Update Expiration algorithm on the session, providing expiration time.
                 // This must be run, and NaN is the default value if the CDM instance doesn't provide one.
-                updateExpiration(expiration.value_or(std::numeric_limits<double>::quiet_NaN()));
+                session.updateExpiration(expiration.value_or(std::numeric_limits<double>::quiet_NaN()));
 
                 // 8.9.6. If message is not null, run the Queue a "message" Event algorithm on the session, providing message type and message.
                 if (message)
-                    enqueueMessage(message->first, WTFMove(message->second));
+                    session.enqueueMessage(message->first, WTFMove(message->second));
 
                 // 8.9.7. Resolve promise with true.
-                ALWAYS_LOG(identifier, "::task() Resolved");
+                ALWAYS_LOG_WITH_THIS(&session, identifier, "::task() Resolved");
                 promise->resolve<IDLBoolean>(true);
             });
         });
@@ -407,28 +416,28 @@ void MediaKeySession::update(const BufferSource& response, Ref<DeferredPromise>&
 
     if (m_closed || !m_callable) {
         ERROR_LOG(identifier, "Rejected: closed(", m_closed, ") or !callable(", !m_callable, ")");
-        promise->reject(InvalidStateError);
+        promise->reject(ExceptionCode::InvalidStateError);
         return;
     }
 
     // 3. If response is an empty array, return a promise rejected with a newly created TypeError.
     if (!response.length()) {
         ERROR_LOG(identifier, "Rejected: empty response");
-        promise->reject(TypeError);
+        promise->reject(ExceptionCode::TypeError);
         return;
     }
 
     // 4. Let response copy be a copy of the contents of the response parameter.
     // 5. Let promise be a new promise.
     // 6. Run the following steps in parallel:
-    queueTaskKeepingObjectAlive(*this, TaskSource::Networking, [this, weakThis = WeakPtr { *this }, response = SharedBuffer::create(response.data(), response.length()), promise = WTFMove(promise), identifier = WTFMove(identifier)] () mutable {
+    queueTaskKeepingObjectAlive(*this, TaskSource::Networking, [response = SharedBuffer::create(response.span()), promise = WTFMove(promise), identifier = WTFMove(identifier)](auto& session) mutable {
         // 6.1. Let sanitized response be a validated and/or sanitized version of response copy.
-        RefPtr<SharedBuffer> sanitizedResponse = m_implementation->sanitizeResponse(response);
+        RefPtr<SharedBuffer> sanitizedResponse = session.m_implementation->sanitizeResponse(response);
 
         // 6.2. If the preceding step failed, or if sanitized response is empty, reject promise with a newly created TypeError.
         if (!sanitizedResponse || sanitizedResponse->isEmpty()) {
-            ERROR_LOG(identifier, "::task - Rejected: empty sanitized response");
-            promise->reject(TypeError);
+            ERROR_LOG_WITH_THIS(&session, identifier, "::task - Rejected: empty sanitized response");
+            promise->reject(ExceptionCode::TypeError);
             return;
         }
 
@@ -437,8 +446,9 @@ void MediaKeySession::update(const BufferSource& response, Ref<DeferredPromise>&
         // 6.5. Let session closed be false.
         // 6.6. Let cdm be the CDM instance represented by this object's cdm instance value.
         // 6.7. Use the cdm to execute the following steps:
-        m_instanceSession->updateLicense(m_sessionId, m_sessionType, sanitizedResponse.releaseNonNull(), [this, weakThis, promise = WTFMove(promise), identifier = WTFMove(identifier)] (bool sessionWasClosed, std::optional<CDMInstanceSession::KeyStatusVector>&& changedKeys, std::optional<double>&& changedExpiration, std::optional<CDMInstanceSession::Message>&& message, CDMInstanceSession::SuccessValue succeeded) mutable {
-            if (!weakThis)
+        session.m_instanceSession->updateLicense(session.m_sessionId, session.m_sessionType, sanitizedResponse.releaseNonNull(), [weakThis = WeakPtr { session }, promise = WTFMove(promise), identifier = WTFMove(identifier)] (bool sessionWasClosed, std::optional<CDMInstanceSession::KeyStatusVector>&& changedKeys, std::optional<double>&& changedExpiration, std::optional<CDMInstanceSession::Message>&& message, CDMInstanceSession::SuccessValue succeeded) mutable {
+            RefPtr protectedThis = weakThis.get();
+            if (!protectedThis)
                 return;
 
             // 6.7.1. If the format of sanitized response is invalid in any way, reject promise with a newly created TypeError.
@@ -464,8 +474,8 @@ void MediaKeySession::update(const BufferSource& response, Ref<DeferredPromise>&
             // NOTE: Steps 6.7.1. and 6.7.2. should be implemented in CDMInstance.
 
             if (succeeded == CDMInstanceSession::SuccessValue::Failed) {
-                ERROR_LOG(identifier, "::task() Rejected: Failed");
-                promise->reject(TypeError);
+                ERROR_LOG_WITH_THIS(protectedThis, identifier, "::task() Rejected: Failed");
+                promise->reject(ExceptionCode::TypeError);
                 return;
             }
 
@@ -473,12 +483,12 @@ void MediaKeySession::update(const BufferSource& response, Ref<DeferredPromise>&
             //   6.7.3.1. Let message be that message.
             //   6.7.3.2. Let message type be the appropriate MediaKeyMessageType for the message.
             // 6.8. Queue a task to run the following steps:
-            queueTaskKeepingObjectAlive(*this, TaskSource::Networking, [this, sessionWasClosed, changedKeys = WTFMove(changedKeys), changedExpiration = WTFMove(changedExpiration), message = WTFMove(message), promise = WTFMove(promise), identifier = WTFMove(identifier)] () mutable {
+            queueTaskKeepingObjectAlive(*protectedThis, TaskSource::Networking, [sessionWasClosed, changedKeys = WTFMove(changedKeys), changedExpiration = WTFMove(changedExpiration), message = WTFMove(message), promise = WTFMove(promise), identifier = WTFMove(identifier)](auto& session) mutable {
                 // 6.8.1.
                 if (sessionWasClosed) {
                     // ↳ If session closed is true:
                     //   Run the Session Closed algorithm on this object.
-                    sessionClosed();
+                    session.sessionClosed();
                 } else {
                     // ↳ Otherwise:
                     //   Run the following steps:
@@ -487,11 +497,11 @@ void MediaKeySession::update(const BufferSource& response, Ref<DeferredPromise>&
                     //              processing be necessary to determine with certainty the status of a key, use "status-pending". Once the additional processing
                     //              for one or more keys has completed, run the Update Key Statuses algorithm again with the actual status(es).
                     if (changedKeys)
-                        updateKeyStatuses(WTFMove(*changedKeys));
+                        session.updateKeyStatuses(WTFMove(*changedKeys));
 
                     //     6.8.1.2. If the expiration time for the session changed, run the Update Expiration algorithm on the session, providing the new expiration time.
                     if (changedExpiration)
-                        updateExpiration(*changedExpiration);
+                        session.updateExpiration(*changedExpiration);
 
                     //     6.8.1.3. If any of the preceding steps failed, reject promise with a new DOMException whose name is the appropriate error name.
                     // FIXME: At this point the implementations of preceding steps can't fail.
@@ -514,12 +524,12 @@ void MediaKeySession::update(const BufferSource& response, Ref<DeferredPromise>&
                             break;
                         }
 
-                        enqueueMessage(messageType, WTFMove(message->second));
+                        session.enqueueMessage(messageType, WTFMove(message->second));
                     }
                 }
 
                 // 6.8.2. Resolve promise.
-                ALWAYS_LOG(identifier, "::task() Resolved");
+                ALWAYS_LOG_WITH_THIS(&session, identifier, "::task() Resolved");
                 promise->resolve();
             });
         });
@@ -548,26 +558,27 @@ void MediaKeySession::close(Ref<DeferredPromise>&& promise)
     // 3. If session's callable value is false, return a promise rejected with an InvalidStateError.
     if (!m_callable) {
         ERROR_LOG(identifier, "Rejected: !callable");
-        promise->reject(InvalidStateError);
+        promise->reject(ExceptionCode::InvalidStateError);
         return;
     }
 
     // 4. Let promise be a new promise.
     // 5. Run the following steps in parallel:
-    queueTaskKeepingObjectAlive(*this, TaskSource::Networking, [this, weakThis = WeakPtr { *this }, promise = WTFMove(promise), identifier = WTFMove(identifier)] () mutable {
+    queueTaskKeepingObjectAlive(*this, TaskSource::Networking, [promise = WTFMove(promise), identifier = WTFMove(identifier)](auto& session) mutable {
         // 5.1. Let cdm be the CDM instance represented by session's cdm instance value.
         // 5.2. Use cdm to close the key session associated with session.
-        m_instanceSession->closeSession(m_sessionId, [this, weakThis, promise = WTFMove(promise), identifier = WTFMove(identifier)] () mutable {
-            if (!weakThis)
+        session.m_instanceSession->closeSession(session.m_sessionId, [weakThis = WeakPtr { session }, promise = WTFMove(promise), identifier = WTFMove(identifier)] () mutable {
+            RefPtr protectedThis = weakThis.get();
+            if (!protectedThis)
                 return;
 
             // 5.3. Queue a task to run the following steps:
-            queueTaskKeepingObjectAlive(*this, TaskSource::Networking, [this, promise = WTFMove(promise), identifier = WTFMove(identifier)] () mutable {
+            queueTaskKeepingObjectAlive(*protectedThis, TaskSource::Networking, [promise = WTFMove(promise), identifier = WTFMove(identifier)](auto& session) mutable {
                 // 5.3.1. Run the Session Closed algorithm on the session.
-                sessionClosed();
+                session.sessionClosed();
 
                 // 5.3.2. Resolve promise.
-                ALWAYS_LOG(identifier, "::task() Resolved");
+                ALWAYS_LOG_WITH_THIS(&session, identifier, "::task() Resolved");
                 promise->resolve();
             });
         });
@@ -589,20 +600,21 @@ void MediaKeySession::remove(Ref<DeferredPromise>&& promise)
 
     if (m_closed || !m_callable) {
         ERROR_LOG(identifier, "Rejected: closed(", m_closed, ") or !callable(", !m_callable, ")");
-        promise->reject(InvalidStateError);
+        promise->reject(ExceptionCode::InvalidStateError);
         return;
     }
 
     // 3. Let promise be a new promise.
     // 4. Run the following steps in parallel:
-    queueTaskKeepingObjectAlive(*this, TaskSource::Networking, [this, weakThis = WeakPtr { *this }, promise = WTFMove(promise), identifier = WTFMove(identifier)] () mutable {
+    queueTaskKeepingObjectAlive(*this, TaskSource::Networking, [promise = WTFMove(promise), identifier = WTFMove(identifier)](auto& session) mutable {
         // 4.1. Let cdm be the CDM instance represented by this object's cdm instance value.
         // 4.2. Let message be null.
         // 4.3. Let message type be null.
 
         // 4.4. Use the cdm to execute the following steps:
-        m_instanceSession->removeSessionData(m_sessionId, m_sessionType, [this, weakThis, promise = WTFMove(promise), identifier = WTFMove(identifier)] (CDMInstanceSession::KeyStatusVector&& keys, RefPtr<SharedBuffer>&& message, CDMInstanceSession::SuccessValue succeeded) mutable {
-            if (!weakThis)
+        session.m_instanceSession->removeSessionData(session.m_sessionId, session.m_sessionType, [weakThis = WeakPtr { session }, promise = WTFMove(promise), identifier = WTFMove(identifier)] (CDMInstanceSession::KeyStatusVector&& keys, RefPtr<SharedBuffer>&& message, CDMInstanceSession::SuccessValue succeeded) mutable {
+            RefPtr protectedThis = weakThis.get();
+            if (!protectedThis)
                 return;
 
             // 4.4.1. If any license(s) and/or key(s) are associated with the session:
@@ -620,27 +632,27 @@ void MediaKeySession::remove(Ref<DeferredPromise>&& promise)
             // NOTE: Step 4.4.1. should be implemented in CDMInstance.
 
             // 4.5. Queue a task to run the following steps:
-            queueTaskKeepingObjectAlive(*this, TaskSource::Networking, [this, keys = WTFMove(keys), message = WTFMove(message), succeeded, promise = WTFMove(promise), identifier = WTFMove(identifier)] () mutable {
+            queueTaskKeepingObjectAlive(*protectedThis, TaskSource::Networking, [keys = WTFMove(keys), message = WTFMove(message), succeeded, promise = WTFMove(promise), identifier = WTFMove(identifier)](auto& session) mutable {
                 // 4.5.1. Run the Update Key Statuses algorithm on the session, providing all key ID(s) in the session along with the "released" MediaKeyStatus value for each.
-                updateKeyStatuses(WTFMove(keys));
+                session.updateKeyStatuses(WTFMove(keys));
 
                 // 4.5.2. Run the Update Expiration algorithm on the session, providing NaN.
-                updateExpiration(std::numeric_limits<double>::quiet_NaN());
+                session.updateExpiration(std::numeric_limits<double>::quiet_NaN());
 
                 // 4.5.3. If any of the preceding steps failed, reject promise with a new DOMException whose name is the appropriate error name.
                 if (succeeded == CDMInstanceSession::SuccessValue::Failed) {
-                    ERROR_LOG(identifier, "Rejected: failed");
-                    promise->reject(NotSupportedError);
+                    ERROR_LOG_WITH_THIS(&session, identifier, "Rejected: failed");
+                    promise->reject(ExceptionCode::NotSupportedError);
                     return;
                 }
 
                 // 4.5.4. Let message type be "license-release".
                 // 4.5.5. If message is not null, run the Queue a "message" Event algorithm on the session, providing message type and message.
                 if (message)
-                    enqueueMessage(MediaKeyMessageType::LicenseRelease, *message);
+                    session.enqueueMessage(MediaKeyMessageType::LicenseRelease, *message);
 
                 // 4.5.6. Resolve promise.
-                ALWAYS_LOG(identifier, "Resolved");
+                ALWAYS_LOG_WITH_THIS(&session, identifier, "Resolved");
                 promise->resolve();
             });
         });
@@ -718,8 +730,8 @@ void MediaKeySession::updateKeyStatuses(CDMInstanceSession::KeyStatusVector&& in
         if (!statusCount.value)
             continue;
         if (!statusString.isEmpty())
-            statusString.append(", ");
-        statusString.append(makeString(convertEnumerationToString(statusCount.key), ": ", statusCount.value));
+            statusString.append(", "_s);
+        statusString.append(convertEnumerationToString(statusCount.key), ": "_s, statusCount.value);
     }
     ALWAYS_LOG(LOGIDENTIFIER, "statuses: {", statusString.toString(), "}");
 #endif
@@ -728,10 +740,9 @@ void MediaKeySession::updateKeyStatuses(CDMInstanceSession::KeyStatusVector&& in
     queueTaskToDispatchEvent(*this, TaskSource::Networking, Event::create(eventNames().keystatuseschangeEvent, Event::CanBubble::No, Event::IsCancelable::No));
 
     // 6. Queue a task to run the Attempt to Resume Playback If Necessary algorithm on each of the media element(s) whose mediaKeys attribute is the MediaKeys object that created the session.
-    queueTaskKeepingObjectAlive(*this, TaskSource::Networking,
-        [this] () mutable {
-            if (m_keys)
-                m_keys->attemptToResumePlaybackOnClients();
+    queueTaskKeepingObjectAlive(*this, TaskSource::Networking, [](auto& session) mutable {
+            if (RefPtr keys = session.m_keys.get())
+                keys->attemptToResumePlaybackOnClients();
         });
 }
 
@@ -747,7 +758,7 @@ void MediaKeySession::sessionIdChanged(const String& sessionId)
 
 PlatformDisplayID MediaKeySession::displayID()
 {
-    auto* document = downcast<Document>(scriptExecutionContext());
+    RefPtr document = downcast<Document>(scriptExecutionContext());
     if (!document)
         return 0;
 
@@ -792,30 +803,25 @@ void MediaKeySession::sessionClosed()
 
 String MediaKeySession::mediaKeysStorageDirectory() const
 {
-    auto* document = downcast<Document>(scriptExecutionContext());
-    if (!document)
-        return emptyString();
+    RefPtr document = downcast<Document>(scriptExecutionContext());
+    return document ? document->mediaKeysStorageDirectory() : emptyString();
+}
 
-    auto* page = document->page();
-    if (!page || page->usesEphemeralSession())
-        return emptyString();
+CDMKeyGroupingStrategy MediaKeySession::keyGroupingStrategy() const
+{
+#if USE(MODERN_AVCONTENTKEYSESSION)
+    RefPtr document = downcast<Document>(scriptExecutionContext());
+    if (document && document->settings().shouldUseModernAVContentKeySession())
+        return CDMKeyGroupingStrategy::BuiltIn;
+#endif
 
-    auto storageDirectory = document->settings().mediaKeysStorageDirectory();
-    if (storageDirectory.isEmpty())
-        return emptyString();
-
-    return FileSystem::pathByAppendingComponent(storageDirectory, document->securityOrigin().data().databaseIdentifier());
+    return CDMKeyGroupingStrategy::Platform;
 }
 
 bool MediaKeySession::virtualHasPendingActivity() const
 {
     // A MediaKeySession object SHALL NOT be destroyed and SHALL continue to receive events if it is not closed and the MediaKeys object that created it remains accessible.
     return !m_closed && m_keys;
-}
-
-const char* MediaKeySession::activeDOMObjectName() const
-{
-    return "MediaKeySession";
 }
 
 void MediaKeySession::stop()
@@ -827,12 +833,13 @@ void MediaKeySession::stop()
 
     ALWAYS_LOG(LOGIDENTIFIER);
 
-    m_instanceSession->closeSession(m_sessionId, [this, weakThis = WeakPtr { this }, logIdentifier = LOGIDENTIFIER] {
-        if (!weakThis)
+    m_instanceSession->closeSession(m_sessionId, [weakThis = WeakPtr { this }, logIdentifier = LOGIDENTIFIER] {
+        RefPtr protectedThis = weakThis.get();
+        if (!protectedThis)
             return;
 
-        ALWAYS_LOG(logIdentifier, "::lambda, closed");
-        sessionClosed();
+        ALWAYS_LOG_WITH_THIS(protectedThis, logIdentifier, "::lambda, closed");
+        protectedThis->sessionClosed();
     });
 }
 

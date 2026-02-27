@@ -1,6 +1,6 @@
 /*
  * Copyright (C) 2021 Sony Interactive Entertainment Inc.
- * Copyright (C) 2021 Apple Inc. All rights reserved.
+ * Copyright (C) 2021-2023 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -30,8 +30,8 @@
 #include "IntlObjectInlines.h"
 #include "JSCInlines.h"
 #include "TemporalObject.h"
+#include <wtf/text/MakeString.h>
 #include <wtf/text/StringBuilder.h>
-#include <wtf/text/StringConcatenate.h>
 
 namespace JSC {
 
@@ -55,12 +55,6 @@ TemporalDuration::TemporalDuration(VM& vm, Structure* structure, ISO8601::Durati
     : Base(vm, structure)
     , m_duration(WTFMove(duration))
 {
-}
-
-void TemporalDuration::finishCreation(VM& vm)
-{
-    Base::finishCreation(vm);
-    ASSERT(inherits(info()));
 }
 
 // CreateTemporalDuration ( years, months, weeks, days, hours, minutes, seconds, milliseconds, microseconds, nanoseconds [ , newTarget ] )
@@ -98,7 +92,7 @@ ISO8601::Duration TemporalDuration::fromDurationLike(JSGlobalObject* globalObjec
             continue;
 
         hasRelevantProperty = true;
-        result[unit] = value.toIntegerWithoutRounding(globalObject);
+        result[unit] = value.toNumber(globalObject) + 0.0;
         RETURN_IF_EXCEPTION(scope, { });
 
         if (!isInteger(result[unit])) {
@@ -127,6 +121,11 @@ ISO8601::Duration TemporalDuration::toISO8601Duration(JSGlobalObject* globalObje
         duration = fromDurationLike(globalObject, asObject(itemValue));
         RETURN_IF_EXCEPTION(scope, { });
     } else {
+        if (!itemValue.isString()) {
+            throwTypeError(globalObject, scope, "can only convert to Duration from object or string values"_s);
+            return { };
+        }
+
         String string = itemValue.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, { });
 
@@ -307,9 +306,11 @@ static TemporalUnit largestSubduration(const ISO8601::Duration& duration)
 
 // BalanceDuration ( days, hours, minutes, seconds, milliseconds, microseconds, nanoseconds, largestUnit [ , relativeTo ] )
 // https://tc39.es/proposal-temporal/#sec-temporal-balanceduration
-void TemporalDuration::balance(ISO8601::Duration& duration, TemporalUnit largestUnit)
+std::optional<double> TemporalDuration::balance(ISO8601::Duration& duration, TemporalUnit largestUnit)
 {
     auto nanoseconds = totalNanoseconds(duration);
+    if (!std::isfinite(nanoseconds))
+        return nanoseconds;
     duration.clear();
 
     if (largestUnit <= TemporalUnit::Day) {
@@ -348,6 +349,8 @@ void TemporalDuration::balance(ISO8601::Duration& duration, TemporalUnit largest
         duration.setMicroseconds(microseconds);
     } else
         duration.setNanoseconds(nanoseconds);
+
+    return std::nullopt;
 }
 
 ISO8601::Duration TemporalDuration::add(JSGlobalObject* globalObject, JSValue otherValue) const
@@ -507,7 +510,7 @@ ISO8601::Duration TemporalDuration::round(JSGlobalObject* globalObject, JSValue 
         throwRangeError(globalObject, scope, "Cannot round a duration of years, months, or weeks without a relativeTo option"_s);
         return { };
     }
-    if (largestUnit <= TemporalUnit::Week) {
+    if (largestUnit <= TemporalUnit::Week || smallestUnit <= TemporalUnit::Week) {
         throwVMError(globalObject, scope, "FIXME: years, months, or weeks rounding with relativeTo not implemented yet"_s);
         return { };
     }
@@ -547,9 +550,15 @@ double TemporalDuration::total(JSGlobalObject* globalObject, JSValue optionsValu
         throwRangeError(globalObject, scope, "Cannot total a duration of years, months, or weeks without a relativeTo option"_s);
         return { };
     }
+    if (unit <= TemporalUnit::Week) {
+        throwVMError(globalObject, scope, "FIXME: years, months, or weeks totalling with relativeTo not implemented yet"_s);
+        return { };
+    }
 
     ISO8601::Duration newDuration = m_duration;
-    balance(newDuration, unit);
+    auto infiniteResult = balance(newDuration, unit);
+    if (infiniteResult)
+        return infiniteResult.value();
     double remainder = round(newDuration, 1, unit, RoundingMode::Trunc);
     return newDuration[static_cast<uint8_t>(unit)] + remainder;
 }
@@ -592,7 +601,7 @@ static void appendInteger(JSGlobalObject* globalObject, StringBuilder& builder, 
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     double absValue = std::abs(value);
-    if (LIKELY(absValue <= maxSafeInteger())) {
+    if (absValue <= maxSafeInteger()) [[likely]] {
         builder.append(absValue);
         return;
     }
@@ -671,7 +680,7 @@ String TemporalDuration::toString(JSGlobalObject* globalObject, const ISO8601::D
         // Although we must be able to display Number values beyond MAX_SAFE_INTEGER, it does not seem reasonable
         // to require that calculations be performed outside of double space purely to support a case like
         // `Temporal.Duration.from({ microseconds: Number.MAX_VALUE, nanoseconds: Number.MAX_VALUE }).toString()`.
-        if (UNLIKELY(!std::isfinite(balancedSeconds))) {
+        if (!std::isfinite(balancedSeconds)) [[unlikely]] {
             throwRangeError(globalObject, scope, "Cannot display infinite seconds!"_s);
             return { };
         }

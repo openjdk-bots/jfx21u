@@ -124,6 +124,7 @@ struct( IDLAsyncIterable => {
     isKeyValue => '$',
     keyType => 'IDLType',
     valueType => 'IDLType',
+    operations => '@',
     arguments => '@', # List of 'IDLArgument'
     extendedAttributes => '%',
 });
@@ -604,6 +605,9 @@ sub addBuiltinTypedefs()
 
     my $EpochTimeStampType = IDLType->new(name => "unsigned long long");
     $typedefs{"EpochTimeStamp"} = IDLTypedef->new(type => $EpochTimeStampType);
+
+    my $domStringType = IDLType->new(name => "DOMString");
+    $typedefs{"Base64URLString"} = IDLTypedef->new(type => $domStringType);
 }
 
 my $nextOptionallyReadonlyAttribute_1 = '^(readonly|attribute)$';
@@ -1455,6 +1459,12 @@ sub parseDefaultValue
         $self->assertTokenValue($self->getToken(), "]", __LINE__);
         return "[]";
     }
+    if ($next->value() eq "{") {
+        # Accept {} but just ignore it.
+        $self->assertTokenValue($self->getToken(), "{", __LINE__);
+        $self->assertTokenValue($self->getToken(), "}", __LINE__);
+        return undef;
+    }
     $self->assertUnexpectedToken($next->value(), __LINE__);
 }
 
@@ -2045,8 +2055,7 @@ sub parseAsyncIterable
         }
 
         $self->assertTokenValue($self->getToken(), ";", __LINE__);
-
-        die "'async iterable` interfaces are not currently supported by the code generators.";
+        $asyncIterable->extendedAttributes($extendedAttributeList);
 
         return $asyncIterable;
     }
@@ -2395,6 +2404,10 @@ sub parseExtendedAttributeRest2
     if ($next->type() == IdentifierToken) {
         my $name = $self->parseName();
         return $self->parseExtendedAttributeRest3($name);
+    }
+    if ($next->type() == StringToken) {
+        my $token = $self->getToken();
+        return $token->value();
     }
     if ($next->type() == IntegerToken) {
         my $token = $self->getToken();

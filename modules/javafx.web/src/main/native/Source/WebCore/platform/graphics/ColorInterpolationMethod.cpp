@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2022 Apple Inc. All rights reserved.
+ * Copyright (C) 2022-2023 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -26,42 +26,95 @@
 #include "config.h"
 #include "ColorInterpolationMethod.h"
 
+#include <wtf/text/StringBuilder.h>
 #include <wtf/text/TextStream.h>
 
 namespace WebCore {
+
+void serializationForCSS(StringBuilder& builder, ColorInterpolationColorSpace interpolationColorSpace)
+{
+    builder.append(serializationForCSS(interpolationColorSpace));
+}
+
+void serializationForCSS(StringBuilder& builder, HueInterpolationMethod hueInterpolationMethod)
+{
+    switch (hueInterpolationMethod) {
+    case HueInterpolationMethod::Shorter:
+        break;
+    case HueInterpolationMethod::Longer:
+        builder.append(" longer hue"_s);
+        break;
+    case HueInterpolationMethod::Increasing:
+        builder.append(" increasing hue"_s);
+        break;
+    case HueInterpolationMethod::Decreasing:
+        builder.append(" decreasing hue"_s);
+        break;
+    }
+}
+
+void serializationForCSS(StringBuilder& builder, const ColorInterpolationMethod& method)
+{
+    WTF::switchOn(method.colorSpace,
+        [&]<typename MethodColorSpace> (const MethodColorSpace& type) {
+            serializationForCSS(builder, type.interpolationColorSpace);
+            if constexpr (hasHueInterpolationMethod<MethodColorSpace>)
+                serializationForCSS(builder, type.hueInterpolationMethod);
+        }
+    );
+}
+
+String serializationForCSS(const ColorInterpolationMethod& method)
+{
+    StringBuilder builder;
+    serializationForCSS(builder, method);
+    return builder.toString();
+}
 
 TextStream& operator<<(TextStream& ts, ColorInterpolationColorSpace interpolationColorSpace)
 {
     switch (interpolationColorSpace) {
     case ColorInterpolationColorSpace::HSL:
-        ts << "HSL";
+        ts << "HSL"_s;
         break;
     case ColorInterpolationColorSpace::HWB:
-        ts << "HWB";
+        ts << "HWB"_s;
         break;
     case ColorInterpolationColorSpace::LCH:
-        ts << "LCH";
+        ts << "LCH"_s;
         break;
     case ColorInterpolationColorSpace::Lab:
-        ts << "Lab";
+        ts << "Lab"_s;
         break;
     case ColorInterpolationColorSpace::OKLCH:
-        ts << "OKLCH";
+        ts << "OKLCH"_s;
         break;
     case ColorInterpolationColorSpace::OKLab:
-        ts << "OKLab";
+        ts << "OKLab"_s;
         break;
     case ColorInterpolationColorSpace::SRGB:
-        ts << "sRGB";
+        ts << "sRGB"_s;
         break;
     case ColorInterpolationColorSpace::SRGBLinear:
-        ts << "sRGB linear";
+        ts << "sRGB linear"_s;
+        break;
+    case ColorInterpolationColorSpace::DisplayP3:
+        ts << "Display P3"_s;
+        break;
+    case ColorInterpolationColorSpace::A98RGB:
+        ts << "A98 RGB"_s;
+        break;
+    case ColorInterpolationColorSpace::ProPhotoRGB:
+        ts << "ProPhoto RGB"_s;
+        break;
+    case ColorInterpolationColorSpace::Rec2020:
+        ts << "Rec2020"_s;
         break;
     case ColorInterpolationColorSpace::XYZD50:
-        ts << "XYZ D50";
+        ts << "XYZ D50"_s;
         break;
     case ColorInterpolationColorSpace::XYZD65:
-        ts << "XYZ D65";
+        ts << "XYZ D65"_s;
         break;
     }
     return ts;
@@ -71,19 +124,16 @@ TextStream& operator<<(TextStream& ts, HueInterpolationMethod hueInterpolationMe
 {
     switch (hueInterpolationMethod) {
     case HueInterpolationMethod::Shorter:
-        ts << "shorter";
+        ts << "shorter"_s;
         break;
     case HueInterpolationMethod::Longer:
-        ts << "longer";
+        ts << "longer"_s;
         break;
     case HueInterpolationMethod::Increasing:
-        ts << "increasing";
+        ts << "increasing"_s;
         break;
     case HueInterpolationMethod::Decreasing:
-        ts << "decreasing";
-        break;
-    case HueInterpolationMethod::Specified:
-        ts << "specified";
+        ts << "decreasing"_s;
         break;
     }
     return ts;
@@ -92,9 +142,9 @@ TextStream& operator<<(TextStream& ts, HueInterpolationMethod hueInterpolationMe
 TextStream& operator<<(TextStream& ts, const ColorInterpolationMethod& method)
 {
     WTF::switchOn(method.colorSpace,
-        [&] (auto& type) {
+        [&]<typename ColorSpace> (const ColorSpace& type) {
             ts << type.interpolationColorSpace;
-            if constexpr (hasHueInterpolationMethod<decltype(type)>)
+            if constexpr (hasHueInterpolationMethod<ColorSpace>)
                 ts << ' ' << type.hueInterpolationMethod;
             ts << ' ' << method.alphaPremultiplication;
         }

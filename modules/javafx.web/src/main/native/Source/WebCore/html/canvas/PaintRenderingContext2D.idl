@@ -25,8 +25,7 @@
 
 [
     CustomIsReachable,
-    EnabledByDeprecatedGlobalSetting=CSSPaintingAPIEnabled,
-    Conditional=CSS_PAINTING_API,
+    EnabledBySetting=CSSPaintingAPIEnabled,
     JSGenerateToJSObject,
     JSCustomMarkFunction,
     Exposed=PaintWorklet,

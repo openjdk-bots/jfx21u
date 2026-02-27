@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2006-2021 Apple Inc. All rights reserved.
+ * Copyright (C) 2006-2024 Apple Inc. All rights reserved.
  * Copyright (C) 2010, 2011, 2012 Google Inc. All rights reserved.
  *
  * This library is free software; you can redistribute it and/or
@@ -24,22 +24,26 @@
 #include "FileChooser.h"
 #include "HTMLFormElement.h"
 #include "HTMLInputElement.h"
+#include "HTMLMaybeFormAssociatedCustomElement.h"
 #include "ScriptDisallowedScope.h"
-#include "TypedElementDescendantIterator.h"
+#include "TypedElementDescendantIteratorInlines.h"
 #include <wtf/NeverDestroyed.h>
+#include <wtf/TZoneMallocInlines.h>
 #include <wtf/WeakHashMap.h>
+#include <wtf/text/MakeString.h>
 #include <wtf/text/StringBuilder.h>
-#include <wtf/text/StringConcatenateNumbers.h>
 #include <wtf/text/StringToIntegerConversion.h>
 
 namespace WebCore {
 
-static HTMLFormElement* ownerForm(const HTMLFormControlElementWithState& control)
+WTF_MAKE_TZONE_ALLOCATED_IMPL(FormController);
+
+HTMLFormElement* FormController::ownerForm(const FormListedElement& control)
 {
     // Assume controls with form attribute have no owners because we restore
     // state during parsing and form owners of such controls might be
     // indeterminate.
-    return control.hasAttributeWithoutSynchronization(HTMLNames::formAttr) ? nullptr : control.form();
+    return control.asProtectedHTMLElement()->hasAttributeWithoutSynchronization(HTMLNames::formAttr) ? nullptr : control.form();
 }
 
 struct AtomStringVectorReader {
@@ -63,7 +67,7 @@ Vector<AtomString> AtomStringVectorReader::consumeSubvector(size_t subvectorSize
         return { };
     auto subvectorIndex = index;
     index += subvectorSize;
-    return { vector.data() + subvectorIndex, subvectorSize };
+    return vector.subvector(subvectorIndex, subvectorSize);
 }
 
 // ----------------------------------------------------------------------------
@@ -113,7 +117,7 @@ private:
 
 FormController::SavedFormState FormController::SavedFormState::consumeSerializedState(AtomStringVectorReader& reader)
 {
-    auto isNotFormControlTypeCharacter = [](UChar character) {
+    auto isNotFormControlTypeCharacter = [](char16_t character) {
         return !(character == '-' || isASCIILower(character));
     };
 
@@ -157,19 +161,33 @@ void FormController::SavedFormState::appendReferencedFilePaths(Vector<String>& v
 
 // ----------------------------------------------------------------------------
 
+
 class FormController::FormKeyGenerator {
+    typedef FormController::FormKeyGenerator FormControllerFormKeyGenerator;
+
+    WTF_MAKE_TZONE_ALLOCATED(FormKeyGenerator);
     WTF_MAKE_NONCOPYABLE(FormKeyGenerator);
-    WTF_MAKE_FAST_ALLOCATED;
 
 public:
     FormKeyGenerator() = default;
-    String formKey(const HTMLFormControlElementWithState&);
+    String formKey(const ValidatedFormListedElement&);
     void willDeleteForm(HTMLFormElement&);
 
 private:
-    WeakHashMap<HTMLFormElement, String> m_formToKeyMap;
+    WeakHashMap<HTMLFormElement, String, WeakPtrImplWithEventTargetData> m_formToKeyMap;
     HashMap<String, unsigned> m_formSignatureToNextIndexMap;
 };
+
+WTF_MAKE_TZONE_ALLOCATED_IMPL(FormController::FormKeyGenerator);
+
+static bool shouldBeUsedForFormSignature(const Element& element)
+{
+    if (auto* formControl = dynamicDowncast<HTMLFormControlElement>(element))
+        return formControl->shouldSaveAndRestoreFormControlState();
+    if (auto* customElement = dynamicDowncast<HTMLMaybeFormAssociatedCustomElement>(element))
+        return customElement->hasFormAssociatedInterface() || element.isCustomElementUpgradeCandidate();
+    return false;
+}
 
 static String formSignature(const HTMLFormElement& form)
 {
@@ -187,16 +205,12 @@ static String formSignature(const HTMLFormElement& form)
 
     ScriptDisallowedScope::InMainThread scriptDisallowedScope;
     unsigned count = 0;
-    builder.append(" [");
-    for (auto& control : form.unsafeAssociatedElements()) {
-        auto element = control->asFormAssociatedElement();
-        if (!is<HTMLFormControlElementWithState>(element))
+    builder.append(" ["_s);
+    for (Ref element : descendantsOfType<Element>(form)) {
+        if (!shouldBeUsedForFormSignature(element.get()) || element->hasAttributeWithoutSynchronization(HTMLNames::formAttr))
             continue;
-        Ref controlWithState = downcast<HTMLFormControlElementWithState>(*element);
-        if (!ownerForm(controlWithState))
-            continue;
-        auto& name = controlWithState->name();
-        if (name.isEmpty())
+        auto& name = element->getNameAttribute();
+        if (name.isNull() || name.isEmpty())
             continue;
         builder.append(name, ' ');
         if (++count >= maxNamedControlsToBeRecorded)
@@ -207,7 +221,7 @@ static String formSignature(const HTMLFormElement& form)
     return builder.toString();
 }
 
-String FormController::FormKeyGenerator::formKey(const HTMLFormControlElementWithState& control)
+String FormController::FormKeyGenerator::formKey(const ValidatedFormListedElement& control)
 {
     RefPtr form = ownerForm(control);
     if (!form) {
@@ -217,7 +231,7 @@ String FormController::FormKeyGenerator::formKey(const HTMLFormControlElementWit
     return m_formToKeyMap.ensure(*form, [this, form] {
         auto signature = formSignature(*form);
         auto nextIndex = m_formSignatureToNextIndexMap.add(signature, 0).iterator->value++;
-        return makeString(signature, " #", nextIndex);
+        return makeString(signature, " #"_s, nextIndex);
     }).iterator->value;
 }
 
@@ -243,44 +257,41 @@ static String formStateSignature()
 
 Vector<AtomString> FormController::formElementsState(const Document& document) const
 {
-    struct Control {
-        Ref<const HTMLFormControlElementWithState> control;
-        String formKey;
-    };
+    HashMap<AtomString, Vector<Ref<const ValidatedFormListedElement>>> formKeyToControlsMap;
 
-    Vector<Control> controls;
     {
         // FIXME: We should be saving the state of form controls in shadow trees, too.
         FormKeyGenerator keyGenerator;
-        for (auto& control : descendantsOfType<HTMLFormControlElementWithState>(document)) {
-            ASSERT(control.insertionIndex());
-            if (control.shouldSaveAndRestoreFormControlState())
-                controls.append({ control, keyGenerator.formKey(control) });
+        for (Ref element : descendantsOfType<Element>(document)) {
+            RefPtr control = const_cast<Element&>(element.get()).asValidatedFormListedElement();
+            if (!control || !control->isCandidateForSavingAndRestoringState())
+                continue;
+
+            AtomString formKey { keyGenerator.formKey(*control) };
+            auto& vector = formKeyToControlsMap.ensure(formKey, [] {
+                return Vector<Ref<const ValidatedFormListedElement>> { };
+            }).iterator->value;
+            vector.append(control.releaseNonNull());
         }
     }
-    if (controls.isEmpty())
+
+    if (formKeyToControlsMap.isEmpty())
         return { };
-    std::sort(controls.begin(), controls.end(), [](auto& a, auto& b) {
-        if (a.formKey != b.formKey)
-            return codePointCompareLessThan(a.formKey, b.formKey);
-        return a.control->insertionIndex() < b.control->insertionIndex();
-    });
 
     Vector<AtomString> stateVector;
     stateVector.append(formStateSignature());
-    for (size_t i = 0, size = controls.size(); i < size; ) {
-        auto formStart = i;
-        auto formKey = controls[formStart].formKey;
-        while (++i < size && controls[i].formKey == formKey) { }
-        stateVector.append(AtomString { formKey });
-        stateVector.append(AtomString::number(i - formStart));
-        for (size_t j = formStart; j < i; ++j) {
-            auto& control = controls[j].control.get();
-            stateVector.append(control.name());
-            stateVector.append(control.type());
-            appendSerializedFormControlState(stateVector, control.saveFormControlState());
+
+    for (const auto& entry : formKeyToControlsMap) {
+        stateVector.append(entry.key);
+        stateVector.append(AtomString::number(entry.value.size()));
+
+        for (const auto& control : entry.value) {
+            stateVector.append(control->name());
+            stateVector.append(control->formControlType());
+            appendSerializedFormControlState(stateVector, control->saveFormControlState());
         }
     }
+
     stateVector.shrinkToFit();
     return stateVector;
 }
@@ -290,7 +301,7 @@ void FormController::setStateForNewFormElements(const Vector<AtomString>& stateV
     m_savedFormStateMap = parseStateVector(stateVector);
 }
 
-FormControlState FormController::takeStateForFormElement(const HTMLFormControlElementWithState& control)
+FormControlState FormController::takeStateForFormElement(const ValidatedFormListedElement& control)
 {
     if (m_savedFormStateMap.isEmpty())
         return { };
@@ -299,7 +310,7 @@ FormControlState FormController::takeStateForFormElement(const HTMLFormControlEl
     auto iterator = m_savedFormStateMap.find(m_formKeyGenerator->formKey(control));
     if (iterator == m_savedFormStateMap.end())
         return { };
-    auto state = iterator->value.takeControlState({ control.name(), control.type() });
+    auto state = iterator->value.takeControlState({ control.name(), control.formControlType() });
     if (iterator->value.isEmpty())
         m_savedFormStateMap.remove(iterator);
     return state;
@@ -330,12 +341,12 @@ void FormController::willDeleteForm(HTMLFormElement& form)
         m_formKeyGenerator->willDeleteForm(form);
 }
 
-void FormController::restoreControlStateFor(HTMLFormControlElementWithState& control)
+void FormController::restoreControlStateFor(ValidatedFormListedElement& control)
 {
     // We don't save state of a control when shouldSaveAndRestoreFormControlState()
     // is false. But we need to skip restoring process too because a control in
     // another form might have the same pair of name and type and saved its state.
-    if (!control.shouldSaveAndRestoreFormControlState() || ownerForm(control))
+    if (!control.isCandidateForSavingAndRestoringState())
         return;
     auto state = takeStateForFormElement(control);
     if (!state.isEmpty())
@@ -344,15 +355,12 @@ void FormController::restoreControlStateFor(HTMLFormControlElementWithState& con
 
 void FormController::restoreControlStateIn(HTMLFormElement& form)
 {
-    for (auto& element : form.copyAssociatedElementsVector()) {
-        if (!is<HTMLFormControlElementWithState>(element))
+    for (Ref element : form.copyValidatedListedElementsVector()) {
+        if (!element->isCandidateForSavingAndRestoringState() || ownerForm(element) != &form)
             continue;
-        auto& control = downcast<HTMLFormControlElementWithState>(element.get());
-        if (!control.shouldSaveAndRestoreFormControlState() || ownerForm(control) != &form)
-            continue;
-        auto state = takeStateForFormElement(control);
+        auto state = takeStateForFormElement(element);
         if (!state.isEmpty())
-            control.restoreFormControlState(state);
+            element->restoreFormControlState(state);
     }
 }
 

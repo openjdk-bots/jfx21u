@@ -1,6 +1,6 @@
 /*
  * Copyright (C) 2010 Google Inc. All rights reserved.
- * Copyright (C) 2015-2020 Apple Inc. All rights reserved.
+ * Copyright (C) 2015-2025 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions are
@@ -35,24 +35,26 @@
 #include "InspectorFrontendClient.h"
 #include <wtf/Forward.h>
 #include <wtf/Noncopyable.h>
+#include <wtf/TZoneMalloc.h>
+#include <wtf/WeakPtr.h>
 #include <wtf/text/WTFString.h>
 
 namespace WebCore {
 
 class Color;
 class FloatRect;
-class Frame;
 class InspectorController;
 class InspectorBackendDispatchTask;
 class InspectorFrontendHost;
+class LocalFrame;
 class Page;
 
 class InspectorFrontendClientLocal : public InspectorFrontendClient {
+    WTF_MAKE_TZONE_ALLOCATED_EXPORT(InspectorFrontendClientLocal, WEBCORE_EXPORT);
     WTF_MAKE_NONCOPYABLE(InspectorFrontendClientLocal);
-    WTF_MAKE_FAST_ALLOCATED;
 public:
     class WEBCORE_EXPORT Settings {
-        WTF_MAKE_FAST_ALLOCATED;
+        WTF_MAKE_TZONE_ALLOCATED_EXPORT(Settings, WEBCORE_EXPORT);
     public:
         Settings() = default;
         virtual ~Settings() = default;
@@ -90,6 +92,8 @@ public:
     bool canPickColorFromScreen() override { return false; }
     void pickColorFromScreen(CompletionHandler<void(const std::optional<WebCore::Color>&)>&& completionHandler) override { completionHandler({ }); }
 
+    void setInspectorPageDeveloperExtrasEnabled(bool) override { };
+
     virtual void attachWindow(DockSide) = 0;
     virtual void detachWindow() = 0;
 
@@ -101,7 +105,7 @@ public:
     String backendCommandsURL() const final { return String(); };
 
     InspectorFrontendAPIDispatcher& frontendAPIDispatcher() final { return m_frontendAPIDispatcher; }
-    Page* frontendPage() final { return m_frontendPage; }
+    WEBCORE_EXPORT Page* frontendPage() final;
 
     WEBCORE_EXPORT bool canAttachWindow();
     WEBCORE_EXPORT void setDockingUnavailable(bool);
@@ -122,14 +126,13 @@ public:
 
     WEBCORE_EXPORT void showConsole();
 
-    WEBCORE_EXPORT void showMainResourceForFrame(Frame*);
+    WEBCORE_EXPORT void showMainResourceForFrame(LocalFrame*);
 
     WEBCORE_EXPORT void showResources();
 
     WEBCORE_EXPORT void setAttachedWindow(DockSide);
 
     WEBCORE_EXPORT Page* inspectedPage() const;
-    Page* frontendPage() const { return m_frontendPage; }
 
 protected:
     virtual void setAttachedWindowHeight(unsigned) = 0;
@@ -142,14 +145,16 @@ private:
     friend class FrontendMenuProvider;
     std::optional<bool> evaluationResultToBoolean(InspectorFrontendAPIDispatcher::EvaluationResult);
 
-    InspectorController* m_inspectedPageController { nullptr };
-    Page* m_frontendPage { nullptr };
+    RefPtr<InspectorController> protectedInspectedPageController() const;
+
+    WeakPtr<InspectorController> m_inspectedPageController;
+    WeakPtr<Page> m_frontendPage;
     // TODO(yurys): this ref shouldn't be needed.
     RefPtr<InspectorFrontendHost> m_frontendHost;
     std::unique_ptr<InspectorFrontendClientLocal::Settings> m_settings;
     DockSide m_dockSide;
-    Ref<InspectorBackendDispatchTask> m_dispatchTask;
-    Ref<InspectorFrontendAPIDispatcher> m_frontendAPIDispatcher;
+    const Ref<InspectorBackendDispatchTask> m_dispatchTask;
+    const Ref<InspectorFrontendAPIDispatcher> m_frontendAPIDispatcher;
 };
 
 } // namespace WebCore

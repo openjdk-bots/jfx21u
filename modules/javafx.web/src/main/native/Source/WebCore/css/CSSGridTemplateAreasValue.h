@@ -31,36 +31,28 @@
 
 #pragma once
 
+#include "CSSGridTemplateAreas.h"
 #include "CSSValue.h"
-#include "GridArea.h"
 
 namespace WebCore {
 
 class CSSGridTemplateAreasValue final : public CSSValue {
 public:
-    static Ref<CSSGridTemplateAreasValue> create(const NamedGridAreaMap& gridAreaMap, size_t rowCount, size_t columnCount)
-    {
-        return adoptRef(*new CSSGridTemplateAreasValue(gridAreaMap, rowCount, columnCount));
-    }
+    static Ref<CSSGridTemplateAreasValue> create(CSS::GridTemplateAreas&&);
+    static Ref<CSSGridTemplateAreasValue> create(const CSS::GridTemplateAreas&);
 
-    ~CSSGridTemplateAreasValue() = default;
+    const CSS::GridTemplateAreas& areas() const { return m_areas; }
 
-    String customCSSText() const;
-
-    const NamedGridAreaMap& gridAreaMap() const { return m_gridAreaMap; }
-    size_t rowCount() const { return m_rowCount; }
-    size_t columnCount() const { return m_columnCount; }
-
+    String customCSSText(const CSS::SerializationContext&) const;
     bool equals(const CSSGridTemplateAreasValue&) const;
 
-    String stringForRow(size_t row);
+    String stringForRow(size_t row) const;
 
 private:
-    CSSGridTemplateAreasValue(const NamedGridAreaMap&, size_t rowCount, size_t columnCount);
+    explicit CSSGridTemplateAreasValue(CSS::GridTemplateAreas&&);
+    explicit CSSGridTemplateAreasValue(const CSS::GridTemplateAreas&);
 
-    NamedGridAreaMap m_gridAreaMap;
-    size_t m_rowCount;
-    size_t m_columnCount;
+    CSS::GridTemplateAreas m_areas;
 };
 
 } // namespace WebCore

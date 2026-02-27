@@ -25,29 +25,33 @@
 
 #pragma once
 
-#if ENABLE(CSS_TYPED_OM)
-
-#include "StylePropertyMapReadOnly.h"
+#include "MainThreadStylePropertyMapReadOnly.h"
 
 namespace WebCore {
 class Element;
+class WeakPtrImplWithEventTargetData;
 
-class ComputedStylePropertyMapReadOnly final : public StylePropertyMapReadOnly {
+class ComputedStylePropertyMapReadOnly final : public MainThreadStylePropertyMapReadOnly {
 public:
     static Ref<ComputedStylePropertyMapReadOnly> create(Element&);
+
+    Type type() const final { return Type::Computed; }
+    Element* elementConcurrently() const { return m_element.get(); }
 
 private:
     explicit ComputedStylePropertyMapReadOnly(Element&);
 
-    ExceptionOr<RefPtr<CSSStyleValue>> get(const AtomString&) const final;
-    ExceptionOr<Vector<RefPtr<CSSStyleValue>>> getAll(const AtomString&) const final;
-    ExceptionOr<bool> has(const AtomString&) const final;
-    unsigned size() const final;
-    Vector<StylePropertyMapReadOnly::StylePropertyMapEntry> entries() const final;
+    RefPtr<Element> protectedElement() const { return m_element.get(); }
 
-    Ref<Element> m_element;
+    RefPtr<CSSValue> propertyValue(CSSPropertyID) const final;
+    String shorthandPropertySerialization(CSSPropertyID) const final;
+    RefPtr<CSSValue> customPropertyValue(const AtomString&) const final;
+    unsigned size() const final;
+    Vector<StylePropertyMapReadOnly::StylePropertyMapEntry> entries(ScriptExecutionContext*) const final;
+
+    WeakPtr<Element, WeakPtrImplWithEventTargetData> m_element;
 };
 
 } // namespace WebCore
 
-#endif // ENABLE(CSS_TYPED_OM)
+SPECIALIZE_TYPE_TRAITS_CSSOM_STYLE_PROPERTY_MAP(ComputedStylePropertyMapReadOnly, WebCore::StylePropertyMapReadOnly::Type::Computed);

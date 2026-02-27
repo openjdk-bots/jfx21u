@@ -27,9 +27,11 @@
 
 #include <cstdint>
 #include <utility>
+#include <wtf/FastMalloc.h>
 #include <wtf/Forward.h>
 #include <wtf/GetPtr.h>
 #include <wtf/HashFunctions.h>
+#include <wtf/Platform.h>
 #include <wtf/RawPtrTraits.h>
 #include <wtf/StdLibExtras.h>
 
@@ -40,7 +42,7 @@
 namespace WTF {
 
 #if CPU(ADDRESS64)
-#if CPU(ARM64) && OS(DARWIN)
+#if CPU(ARM64) && OS(DARWIN) && !PLATFORM(IOS_FAMILY_SIMULATOR)
 #if MACH_VM_MAX_ADDRESS_RAW < (1ULL << 36)
 #define HAVE_36BIT_ADDRESS 1
 #endif
@@ -49,14 +51,13 @@ namespace WTF {
 
 template <typename T>
 class CompactPtr {
-    WTF_MAKE_FAST_ALLOCATED;
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(CompactPtr);
 public:
 #if HAVE(36BIT_ADDRESS)
-    // The CompactPtr algorithm relies on being able to shift
-    // a 36-bit address right by 4 in order to fit in 32-bits.
-    // The only way this is an ok thing to do without information
-    // loss is if the if the address is always 16 bytes aligned i.e.
-    // the lower 4 bits is always 0.
+    // The CompactPtr algorithm relies on shifting a 36-bit address
+    // right by 4 bits to fit within 32 bits.
+    // This operation is lossless only if the address is always
+    // 16-byte aligned, meaning the lower 4 bits are always 0.
     using StorageType = uint32_t;
     static constexpr bool is32Bit = true;
 #else
@@ -64,6 +65,7 @@ public:
     static constexpr bool is32Bit = false;
 #endif
     static constexpr bool isCompactedType = true;
+    static_assert(::allowCompactPointers<T*>());
 
     ALWAYS_INLINE constexpr CompactPtr() = default;
 
@@ -177,7 +179,7 @@ public:
 
     static ALWAYS_INLINE StorageType encode(T* ptr)
     {
-        uintptr_t intPtr = bitwise_cast<uintptr_t>(ptr);
+        uintptr_t intPtr = std::bit_cast<uintptr_t>(ptr);
 #if HAVE(36BIT_ADDRESS)
         static_assert(alignof(T) >= (1ULL << bitsShift));
         ASSERT(!(intPtr & alignmentMask));
@@ -193,13 +195,21 @@ public:
     {
 #if HAVE(36BIT_ADDRESS)
         static_assert(alignof(T) >= (1ULL << bitsShift));
-        return bitwise_cast<T*>(static_cast<uintptr_t>(ptr) << bitsShift);
+        return std::bit_cast<T*>(static_cast<uintptr_t>(ptr) << bitsShift);
 #else
-        return bitwise_cast<T*>(ptr);
+        return std::bit_cast<T*>(ptr);
 #endif
     }
 
     bool isHashTableDeletedValue() const { return m_ptr == hashDeletedStorageValue; }
+
+    template<typename U>
+    friend bool operator==(const CompactPtr& a, const CompactPtr<U>& b)
+    {
+        return a.m_ptr == b.m_ptr;
+    }
+
+    StorageType storage() const { return m_ptr; }
 
 private:
     template <typename X>
@@ -212,15 +222,23 @@ private:
     StorageType m_ptr { 0 };
 };
 
+template<typename T, typename U>
+inline bool operator==(const CompactPtr<T>& a, U* b)
+{
+    return a.get() == b;
+}
+
 template <typename T>
 struct GetPtrHelper<CompactPtr<T>> {
     using PtrType = T*;
+    using UnderlyingType = T;
     static T* getPtr(const CompactPtr<T>& p) { return const_cast<T*>(p.get()); }
 };
 
 template <typename T>
 struct IsSmartPtr<CompactPtr<T>> {
     static constexpr bool value = true;
+    static constexpr bool isNullable = true;
 };
 
 template <typename T>
@@ -244,7 +262,12 @@ struct CompactPtrTraits {
     static ALWAYS_INLINE bool isHashTableDeletedValue(const StorageType& ptr) { return ptr.isHashTableDeletedValue(); }
 };
 
-template<typename P> struct DefaultHash<CompactPtr<P>> : PtrHash<CompactPtr<P>> { };
+template<typename P> struct DefaultHash<CompactPtr<P>> {
+    using PtrType = CompactPtr<P>;
+    static unsigned hash(PtrType key) { return IntHash<typename PtrType::StorageType>::hash(key.storage()); }
+    static bool equal(PtrType a, PtrType b) { return a == b; }
+    static constexpr bool safeToCompareToEmptyOrDeleted = true;
+};
 
 } // namespace WTF
 

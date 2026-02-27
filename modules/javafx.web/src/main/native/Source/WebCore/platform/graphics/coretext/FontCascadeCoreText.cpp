@@ -2,7 +2,7 @@
  * Copyright (C) 1999 Lars Knoll (knoll@kde.org)
  *           (C) 1999 Antti Koivisto (koivisto@kde.org)
  *           (C) 2000 Dirk Mueller (mueller@kde.org)
- * Copyright (C) 2003-2022 Apple Inc.
+ * Copyright (C) 2003-2023 Apple Inc. All rights reserved.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Library General Public
@@ -30,15 +30,12 @@
 #include "GraphicsContext.h"
 #include "LayoutRect.h"
 #include "Logging.h"
-#include "RuntimeApplicationChecks.h"
+#include "RenderStyleInlines.h"
 #include <pal/spi/cg/CoreGraphicsSPI.h>
 #include <wtf/MathExtras.h>
+#include <wtf/RuntimeApplicationChecks.h>
 
-#if PLATFORM(COCOA)
 #include <pal/spi/cf/CoreTextSPI.h>
-#else
-#include <pal/spi/win/CoreTextSPIWin.h>
-#endif
 
 namespace WebCore {
 
@@ -48,10 +45,12 @@ FontCascade::FontCascade(const FontPlatformData& fontData, FontSmoothingMode fon
     , m_requiresShaping(computeRequiresShaping())
 {
     m_fontDescription.setFontSmoothing(fontSmoothingMode);
-    m_fontDescription.setSpecifiedSize(CTFontGetSize(fontData.ctFont()));
-    m_fontDescription.setComputedSize(CTFontGetSize(fontData.ctFont()));
-    m_fontDescription.setIsItalic(CTFontGetSymbolicTraits(fontData.ctFont()) & kCTFontTraitItalic);
-    m_fontDescription.setWeight((CTFontGetSymbolicTraits(fontData.ctFont()) & kCTFontTraitBold) ? boldWeightValue() : normalWeightValue());
+    RetainPtr ctFont = fontData.ctFont();
+
+    m_fontDescription.setSpecifiedSize(CTFontGetSize(ctFont.get()));
+    m_fontDescription.setComputedSize(CTFontGetSize(ctFont.get()));
+    m_fontDescription.setIsItalic(CTFontGetSymbolicTraits(ctFont.get()) & kCTFontTraitItalic);
+    m_fontDescription.setWeight((CTFontGetSymbolicTraits(ctFont.get()) & kCTFontTraitBold) ? boldWeightValue() : normalWeightValue());
 }
 
 static const AffineTransform& rotateLeftTransform()
@@ -80,7 +79,7 @@ AffineTransform computeOverallTextMatrix(const Font& font)
     std::optional<AffineTransform> syntheticOblique;
     auto& platformData = font.platformData();
     if (platformData.syntheticOblique()) {
-        float obliqueSkew = tanf(deg2rad(FontCascade::syntheticObliqueAngle()));
+        static const float obliqueSkew = std::tanf(deg2rad(FontCascade::syntheticObliqueAngle()));
         if (platformData.orientation() == FontOrientation::Vertical) {
             if (font.isTextOrientationFallback())
                 syntheticOblique = AffineTransform(1, obliqueSkew, 0, 1, 0, 0);
@@ -111,27 +110,7 @@ AffineTransform computeVerticalTextMatrix(const Font& font, const AffineTransfor
     return computeBaseVerticalTextMatrix(previousTextMatrix);
 }
 
-#if !PLATFORM(WIN)
-
-// Confusingly, even when CGFontRenderingGetFontSmoothingDisabled() returns true, CGContextSetShouldSmoothFonts() still impacts text
-// rendering, which is why this function uses the "subpixel antialiasing" rather than "smoothing" terminology.
-bool FontCascade::isSubpixelAntialiasingAvailable()
-{
-#if HAVE(CG_FONT_RENDERING_GET_FONT_SMOOTHING_DISABLED)
-    static bool subpixelAntialiasingEnabled;
-    static std::once_flag onceFlag;
-    std::call_once(onceFlag, [&]() {
-        ALLOW_DEPRECATED_DECLARATIONS_BEGIN
-        subpixelAntialiasingEnabled = !CGFontRenderingGetFontSmoothingDisabled();
-        ALLOW_DEPRECATED_DECLARATIONS_END
-    });
-    return subpixelAntialiasingEnabled;
-#else
-    return false;
-#endif
-}
-
-static void fillVectorWithHorizontalGlyphPositions(Vector<CGPoint, 256>& positions, CGContextRef context, const CGSize* advances, unsigned count, const FloatPoint& point)
+static void fillVectorWithHorizontalGlyphPositions(Vector<CGPoint, 256>& positions, CGContextRef context, std::span<const CGSize> advances, const FloatPoint& point)
 {
     // Keep this in sync as the inverse of `DrawGlyphsRecorder::recordDrawGlyphs`.
     // The input positions are in the context's coordinate system, without the text matrix.
@@ -144,14 +123,14 @@ static void fillVectorWithHorizontalGlyphPositions(Vector<CGPoint, 256>& positio
     // positions we need to deliver to CT = inverse(text matrix) * input positions
     CGAffineTransform matrix = CGAffineTransformInvert(CGContextGetTextMatrix(context));
     positions[0] = CGPointApplyAffineTransform(point, matrix);
-    for (unsigned i = 1; i < count; ++i) {
+    for (size_t i = 1; i < advances.size(); ++i) {
         CGSize advance = CGSizeApplyAffineTransform(advances[i - 1], matrix);
         positions[i].x = positions[i - 1].x + advance.width;
         positions[i].y = positions[i - 1].y + advance.height;
     }
 }
 
-static void fillVectorWithVerticalGlyphPositions(Vector<CGPoint, 256>& positions, const CGSize translations[], const CGSize advances[], unsigned count, const FloatPoint& point, float ascentDelta, CGAffineTransform textMatrix)
+static void fillVectorWithVerticalGlyphPositions(Vector<CGPoint, 256>& positions, std::span<const CGSize> translations, std::span<const CGSize> advances, const FloatPoint& point, float ascentDelta, CGAffineTransform textMatrix)
 {
     // Keep this function in sync as the inverse of `DrawGlyphsRecorder::recordDrawGlyphs`.
 
@@ -265,7 +244,7 @@ static void fillVectorWithVerticalGlyphPositions(Vector<CGPoint, 256>& positions
 
     static const auto constantSyntheticTextMatrixOmittingOblique = computeBaseVerticalTextMatrix(computeBaseOverallTextMatrix(std::nullopt)); // See fillVectorWithVerticalGlyphPositions(), which describes what this is.
 
-    for (unsigned i = 0; i < count; ++i) {
+    for (unsigned i = 0; i < translations.size(); ++i) {
         // The "translations" parameter is in the "synthetic-oblique-less text coordinate system" and we want to add it to the position in the user
         // coordinate system. Luckily, the text matrix (or, at least the version of the text matrix that doesn't include synthetic oblique) does exactly
         // this. So, we just create the synthetic-oblique-less text matrix, and run the translation through it. This gives us the translation in user
@@ -284,60 +263,61 @@ static void fillVectorWithVerticalGlyphPositions(Vector<CGPoint, 256>& positions
     }
 }
 
-static void showGlyphsWithAdvances(const FloatPoint& point, const Font& font, CGContextRef context, const CGGlyph* glyphs, const CGSize* advances, unsigned count, const AffineTransform& textMatrix)
+static void showGlyphsWithAdvances(const FloatPoint& point, const Font& font, CGContextRef context, std::span<const CGGlyph> glyphs, std::span<const CGSize> advances, const AffineTransform& textMatrix)
 {
-    if (!count)
+    if (glyphs.empty())
         return;
 
     const FontPlatformData& platformData = font.platformData();
-    Vector<CGPoint, 256> positions(count);
+    Vector<CGPoint, 256> positions(glyphs.size());
     if (platformData.orientation() == FontOrientation::Vertical) {
         ScopedTextMatrix savedMatrix(computeVerticalTextMatrix(font, textMatrix), context);
 
-        Vector<CGSize, 256> translations(count);
-        CTFontGetVerticalTranslationsForGlyphs(platformData.ctFont(), glyphs, translations.data(), count);
+        Vector<CGSize, 256> translations(glyphs.size());
+        RetainPtr ctFont = platformData.ctFont();
+        CTFontGetVerticalTranslationsForGlyphs(ctFont.get(), glyphs.data(), translations.mutableSpan().data(), glyphs.size());
 
-        auto ascentDelta = font.fontMetrics().floatAscent(IdeographicBaseline) - font.fontMetrics().floatAscent();
-        fillVectorWithVerticalGlyphPositions(positions, translations.data(), advances, count, point, ascentDelta, CGContextGetTextMatrix(context));
-        CTFontDrawGlyphs(platformData.ctFont(), glyphs, positions.data(), count, context);
+        auto ascentDelta = font.fontMetrics().ascent(FontBaseline::Ideographic) - font.fontMetrics().ascent();
+        fillVectorWithVerticalGlyphPositions(positions, translations, advances, point, ascentDelta, CGContextGetTextMatrix(context));
+        CTFontDrawGlyphs(ctFont.get(), glyphs.data(), positions.span().data(), glyphs.size(), context);
     } else {
-        fillVectorWithHorizontalGlyphPositions(positions, context, advances, count, point);
-        CTFontDrawGlyphs(platformData.ctFont(), glyphs, positions.data(), count, context);
+        fillVectorWithHorizontalGlyphPositions(positions, context, advances, point);
+        CTFontDrawGlyphs(RetainPtr { platformData.ctFont() }.get(), glyphs.data(), positions.span().data(), glyphs.size(), context);
     }
 }
 
 static void setCGFontRenderingMode(GraphicsContext& context)
 {
-    CGContextRef cgContext = context.platformContext();
-    CGContextSetShouldAntialiasFonts(cgContext, true);
+    RetainPtr<CGContextRef> cgContext = context.platformContext();
+    CGContextSetShouldAntialiasFonts(cgContext.get(), true);
 
-    CGAffineTransform contextTransform = CGContextGetCTM(cgContext);
+    CGAffineTransform contextTransform = CGContextGetCTM(cgContext.get());
     bool isTranslationOrIntegralScale = WTF::isIntegral(contextTransform.a) && WTF::isIntegral(contextTransform.d) && contextTransform.b == 0.f && contextTransform.c == 0.f;
     bool isRotated = ((contextTransform.b || contextTransform.c) && (contextTransform.a || contextTransform.d));
     bool doSubpixelQuantization = isTranslationOrIntegralScale || (!isRotated && context.shouldSubpixelQuantizeFonts());
 
-    CGContextSetShouldSubpixelPositionFonts(cgContext, true);
-    CGContextSetShouldSubpixelQuantizeFonts(cgContext, doSubpixelQuantization);
+    CGContextSetShouldSubpixelPositionFonts(cgContext.get(), true);
+    CGContextSetShouldSubpixelQuantizeFonts(cgContext.get(), doSubpixelQuantization);
 }
 
-void FontCascade::drawGlyphs(GraphicsContext& context, const Font& font, const GlyphBufferGlyph* glyphs, const GlyphBufferAdvance* advances, unsigned numGlyphs, const FloatPoint& anchorPoint, FontSmoothingMode smoothingMode)
+void FontCascade::drawGlyphs(GraphicsContext& context, const Font& font, std::span<const GlyphBufferGlyph> glyphs, std::span<const GlyphBufferAdvance> advances, const FloatPoint& anchorPoint, FontSmoothingMode smoothingMode)
 {
     const auto& platformData = font.platformData();
     if (!platformData.size())
         return;
 
-    if (isInGPUProcess() && font.hasAnyComplexColorFormatGlyphs(glyphs, numGlyphs)) {
+    if (isInGPUProcess() && font.hasAnyComplexColorFormatGlyphs(glyphs)) {
         ASSERT_NOT_REACHED();
         return;
     }
 
-    CGContextRef cgContext = context.platformContext();
-
-    bool shouldAntialias = true;
-    bool shouldSmoothFonts = true;
+    RetainPtr<CGContextRef> cgContext = context.platformContext();
 
     if (!font.allowsAntialiasing())
         smoothingMode = FontSmoothingMode::NoSmoothing;
+
+    bool shouldAntialias = true;
+    bool shouldSmoothFonts = true;
 
     switch (smoothingMode) {
     case FontSmoothingMode::Antialiased:
@@ -345,7 +325,6 @@ void FontCascade::drawGlyphs(GraphicsContext& context, const Font& font, const G
         break;
     case FontSmoothingMode::AutoSmoothing:
     case FontSmoothingMode::SubpixelAntialiased:
-        shouldAntialias = true;
         break;
     case FontSmoothingMode::NoSmoothing:
         shouldAntialias = false;
@@ -356,30 +335,24 @@ void FontCascade::drawGlyphs(GraphicsContext& context, const Font& font, const G
 #if PLATFORM(IOS_FAMILY)
     UNUSED_VARIABLE(shouldSmoothFonts);
 #else
-    if (!shouldUseSmoothing())
-        shouldSmoothFonts = false;
-
-    bool originalShouldUseFontSmoothing = CGContextGetShouldSmoothFonts(cgContext);
+    bool originalShouldUseFontSmoothing = CGContextGetShouldSmoothFonts(cgContext.get());
     if (shouldSmoothFonts != originalShouldUseFontSmoothing)
-        CGContextSetShouldSmoothFonts(cgContext, shouldSmoothFonts);
+        CGContextSetShouldSmoothFonts(cgContext.get(), shouldSmoothFonts);
 #endif
 
-    bool originalShouldAntialias = CGContextGetShouldAntialias(cgContext);
+    bool originalShouldAntialias = CGContextGetShouldAntialias(cgContext.get());
     if (shouldAntialias != originalShouldAntialias)
-        CGContextSetShouldAntialias(cgContext, shouldAntialias);
+        CGContextSetShouldAntialias(cgContext.get(), shouldAntialias);
 
     FloatPoint point = anchorPoint;
 
     auto textMatrix = computeOverallTextMatrix(font);
-    ScopedTextMatrix restorer(textMatrix, cgContext);
+    ScopedTextMatrix restorer(textMatrix, cgContext.get());
 
     setCGFontRenderingMode(context);
-    CGContextSetFontSize(cgContext, platformData.size());
+    CGContextSetFontSize(cgContext.get(), platformData.size());
 
-    FloatSize shadowOffset;
-    float shadowBlur;
-    Color shadowColor;
-    context.getShadow(shadowOffset, shadowBlur, shadowColor);
+    auto shadow = context.dropShadow();
 
     AffineTransform contextCTM = context.getCTM();
     float syntheticBoldOffset = font.syntheticBoldOffset();
@@ -392,64 +365,70 @@ void FontCascade::drawGlyphs(GraphicsContext& context, const Font& font, const G
         }
     };
 
-    bool hasSimpleShadow = context.textDrawingMode() == TextDrawingMode::Fill && shadowColor.isValid() && !shadowBlur && !platformData.isColorBitmapFont() && (!context.shadowsIgnoreTransforms() || contextCTM.isIdentityOrTranslationOrFlipped()) && !context.isInTransparencyLayer();
+    bool hasSimpleShadow = context.textDrawingMode() == TextDrawingMode::Fill && shadow && shadow->color.isValid() && !shadow->radius && !platformData.isColorBitmapFont() && (!context.shadowsIgnoreTransforms() || contextCTM.isIdentityOrTranslationOrFlipped()) && !context.isInTransparencyLayer();
     if (hasSimpleShadow) {
         // Paint simple shadows ourselves instead of relying on CG shadows, to avoid losing subpixel antialiasing.
-        context.clearShadow();
+        context.clearDropShadow();
         Color fillColor = context.fillColor();
-        Color shadowFillColor = shadowColor.colorWithAlphaMultipliedBy(fillColor.alphaAsFloat());
+        Color shadowFillColor = shadow->color.colorWithAlphaMultipliedBy(fillColor.alphaAsFloat());
         context.setFillColor(shadowFillColor);
-        float shadowTextX = point.x() + shadowOffset.width();
-        // If shadows are ignoring transforms, then we haven't applied the Y coordinate flip yet, so down is negative.
-        float shadowTextY = point.y() + shadowOffset.height() * (context.shadowsIgnoreTransforms() ? -1 : 1);
-        showGlyphsWithAdvances(FloatPoint(shadowTextX, shadowTextY), font, cgContext, glyphs, advances, numGlyphs, textMatrix);
-        if (syntheticBoldOffset)
-            showGlyphsWithAdvances(FloatPoint(shadowTextX + syntheticBoldOffset, shadowTextY), font, cgContext, glyphs, advances, numGlyphs, textMatrix);
+        auto shadowTextOffset = point + context.platformShadowOffset(shadow->offset);
+        showGlyphsWithAdvances(shadowTextOffset, font, cgContext.get(), glyphs, advances, textMatrix);
+        if (syntheticBoldOffset) {
+            shadowTextOffset.move(syntheticBoldOffset, 0);
+            showGlyphsWithAdvances(shadowTextOffset, font, cgContext.get(), glyphs, advances, textMatrix);
+        }
         context.setFillColor(fillColor);
     }
 
-    showGlyphsWithAdvances(point, font, cgContext, glyphs, advances, numGlyphs, textMatrix);
+    showGlyphsWithAdvances(point, font, cgContext.get(), glyphs, advances, textMatrix);
 
     if (syntheticBoldOffset)
-        showGlyphsWithAdvances(FloatPoint(point.x() + syntheticBoldOffset, point.y()), font, cgContext, glyphs, advances, numGlyphs, textMatrix);
+        showGlyphsWithAdvances(FloatPoint(point.x() + syntheticBoldOffset, point.y()), font, cgContext.get(), glyphs, advances, textMatrix);
 
     if (hasSimpleShadow)
-        context.setShadow(shadowOffset, shadowBlur, shadowColor);
+        context.setDropShadow(*shadow);
 
 #if !PLATFORM(IOS_FAMILY)
     if (shouldSmoothFonts != originalShouldUseFontSmoothing)
-        CGContextSetShouldSmoothFonts(cgContext, originalShouldUseFontSmoothing);
+        CGContextSetShouldSmoothFonts(cgContext.get(), originalShouldUseFontSmoothing);
 #endif
 
     if (shouldAntialias != originalShouldAntialias)
-        CGContextSetShouldAntialias(cgContext, originalShouldAntialias);
+        CGContextSetShouldAntialias(cgContext.get(), originalShouldAntialias);
 }
 
 bool FontCascade::primaryFontIsSystemFont() const
 {
-    const auto& fontData = primaryFont();
-    return isSystemFont(fontData.platformData().ctFont());
+    Ref fontData = primaryFont();
+    return isSystemFont(RetainPtr { fontData->getCTFont() }.get());
 }
 
-// FIXME: Use this on all ports.
-const Font* FontCascade::fontForCombiningCharacterSequence(const UChar* characters, size_t length) const
+RefPtr<const Font> FontCascade::fontForCombiningCharacterSequence(StringView stringView) const
 {
-    UChar32 baseCharacter;
-    size_t baseCharacterLength = 0;
-    U16_NEXT(characters, baseCharacterLength, length, baseCharacter);
+    auto codePoints = stringView.codePoints();
+    auto codePointsIterator = codePoints.begin();
+
+    ASSERT(!stringView.isEmpty());
+    char32_t baseCharacter = *codePointsIterator;
+    ++codePointsIterator;
+    bool isOnlySingleCodePoint = codePointsIterator == codePoints.end();
 
     GlyphData baseCharacterGlyphData = glyphDataForCharacter(baseCharacter, false, NormalVariant);
 
     if (!baseCharacterGlyphData.glyph)
         return nullptr;
 
-    if (length == baseCharacterLength)
-        return baseCharacterGlyphData.font;
+    if (isOnlySingleCodePoint)
+        return baseCharacterGlyphData.font.get();
 
     bool triedBaseCharacterFont = false;
 
     for (unsigned i = 0; !fallbackRangesAt(i).isNull(); ++i) {
-        const Font* font = fallbackRangesAt(i).fontForCharacter(baseCharacter);
+        auto& fontRanges = fallbackRangesAt(i);
+        if (fontRanges.isGenericFontFamily() && isPrivateUseAreaCharacter(baseCharacter))
+            continue;
+        RefPtr font = fontRanges.fontForCharacter(baseCharacter);
         if (!font)
             continue;
 #if PLATFORM(IOS_FAMILY)
@@ -459,33 +438,93 @@ const Font* FontCascade::fontForCombiningCharacterSequence(const UChar* characte
         if (font->platformData().orientation() == FontOrientation::Vertical) {
             if (isCJKIdeographOrSymbol(baseCharacter)) {
                 if (!font->hasVerticalGlyphs())
-                    font = &font->brokenIdeographFont();
+                    font = font->brokenIdeographFont();
             } else if (m_fontDescription.nonCJKGlyphOrientation() == NonCJKGlyphOrientation::Mixed) {
-                const Font& verticalRightFont = font->verticalRightOrientationFont();
-                Glyph verticalRightGlyph = verticalRightFont.glyphForCharacter(baseCharacter);
+                Ref verticalRightFont = font->verticalRightOrientationFont();
+                Glyph verticalRightGlyph = verticalRightFont->glyphForCharacter(baseCharacter);
                 if (verticalRightGlyph == baseCharacterGlyphData.glyph)
-                    font = &verticalRightFont;
+                    font = verticalRightFont.ptr();
             } else {
-                const Font& uprightFont = font->uprightOrientationFont();
-                Glyph uprightGlyph = uprightFont.glyphForCharacter(baseCharacter);
+                Ref uprightFont = font->uprightOrientationFont();
+                Glyph uprightGlyph = uprightFont->glyphForCharacter(baseCharacter);
                 if (uprightGlyph != baseCharacterGlyphData.glyph)
-                    font = &uprightFont;
+                    font = uprightFont.ptr();
             }
         }
 
-        if (font == baseCharacterGlyphData.font)
+        if (font == baseCharacterGlyphData.font.get())
             triedBaseCharacterFont = true;
 
-        if (font->canRenderCombiningCharacterSequence(characters, length))
+        if (font->canRenderCombiningCharacterSequence(stringView))
             return font;
     }
 
-    if (!triedBaseCharacterFont && baseCharacterGlyphData.font && baseCharacterGlyphData.font->canRenderCombiningCharacterSequence(characters, length))
-        return baseCharacterGlyphData.font;
+    if (!triedBaseCharacterFont) {
+        RefPtr font = baseCharacterGlyphData.font.get();
+        if (font && font->canRenderCombiningCharacterSequence(stringView))
+            return font;
+    }
 
-    return Font::systemFallback();
+    return Font::createSystemFallbackFontPlaceholder();
 }
 
-#endif
+ResolvedEmojiPolicy FontCascade::resolveEmojiPolicy(FontVariantEmoji fontVariantEmoji, char32_t character)
+{
+    // You may think that this function should be different between macOS and iOS. And you may even be right!
+    //
+    // For "unqualified" characters on https://unicode.org/Public/emoji/latest/emoji-test.txt the apparent behavior
+    // of macOS and iOS is different. Both OSes cascade through the default cascade list, but on macOS,
+    // STIXTwo is ahead of AppleColorEmoji in the list. On iOS, however, AppleColorEmoji is really early in the list
+    // (it appears before almost everything else). So the observed effect is that a lot of these "unqualified"
+    // characters will be emoji style on iOS whereas they will be text style on macOS.
+    //
+    // On the other hand, when Unicode says that a character is Emoji_Presentation, then it needs to be rendered a
+    // emoji style, regardless of which OS you're on. Them's the rules.
+    //
+    // The fact that this function is the same on macOS and iOS is a somewhat-intentional choice. We *could* gather up
+    // all the characters that apparently render differently on macOS and iOS, and force them to maintain those
+    // differences here. However, that has 2 downsides:
+    // 1. Having a big list of characters in WebKit source code is unmaintanable. And generating it at build time is a
+    //        bit of a science project, given Apple's internal build system.
+    // 2. More importantly, it probably isn't what authors want. If authors have their own font-family fallback list,
+    //        they probably don't want us to sidestep _most_ of it in search of an emoji font, just because of the
+    //        particular order of Core Text's native cascade list for native apps.
+    //
+    // So, where we end up here is a situation where these characters will get platform-specific rendering, but only if
+    // the author is using `font-family: system-ui` or we end up falling off the end of the fallback list altogether.
+    // Otherwise, we honor the author's given font-family list. This is probably the best of both words:
+    // 1. If we have a positive signal from Unicode that a character has gotta be rendered in emoji style, then we'll
+    //        honor that,
+    // 2. In all other cases we'll honor the author's fallback list...
+    // 3. Unless the author has (intentionally or unintentionally) asked us to perform a platform-specific fallback
+    //        (via either asking for system-ui or by falling off the end of the list).
 
+    switch (fontVariantEmoji) {
+    case FontVariantEmoji::Normal:
+    case FontVariantEmoji::Unicode:
+        // https://www.unicode.org/reports/tr51/#Presentation_Style
+        // There had been no clear line for implementers between three categories of Unicode characters:
+        // 1. emoji-default: those expected to have an emoji presentation by default, but can also have a text presentation
+        // 2. text-default: those expected to have a text presentation by default, but could also have an emoji presentation
+        // 3. text-only: those that should only have a text presentation
+        // These categories can be distinguished using properties listed in Annex A: Emoji Properties and Data Files.
+        // The first category are characters with Emoji=Yes and Emoji_Presentation=Yes.
+        // The second category are characters with Emoji=Yes and Emoji_Presentation=No.
+        // The third category are characters with Emoji=No.
+        if (isEmojiWithPresentationByDefault(character))
+            return ResolvedEmojiPolicy::RequireEmoji;
+        return ResolvedEmojiPolicy::NoPreference;
+    case FontVariantEmoji::Text:
+        return ResolvedEmojiPolicy::RequireText;
+    case FontVariantEmoji::Emoji:
+        return ResolvedEmojiPolicy::RequireEmoji;
+    }
 }
+
+bool FontCascade::canUseGlyphDisplayList(const RenderStyle& style)
+{
+    // CoreText won't call the drawImage delegate for glyphs that are invisible, even if they have an associated shadow applied to its graphic context. This would result in a glyph display list without the invisible glyph which is drawn as image and we would not draw its associated shadow. Therefore, we won't use a display list for runs that are invisible and have an associated shadow.
+    return !(style.hasTextShadow() && !style.color().isVisible());
+}
+
+} // namespace WebCore

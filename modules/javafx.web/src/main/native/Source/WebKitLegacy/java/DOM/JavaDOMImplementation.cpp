@@ -30,6 +30,9 @@
 #include <WebCore/DOMException.h>
 #include <WebCore/DOMImplementation.h>
 #include <WebCore/Document.h>
+#if PLATFORM(JAVA)
+#include "DocumentInlines.h"
+#endif
 #include <WebCore/DocumentType.h>
 #include <WebCore/HTMLDocument.h>
 #include <WebCore/SVGTests.h>
@@ -49,16 +52,6 @@ extern "C" {
 
 JNIEXPORT void JNICALL Java_com_sun_webkit_dom_DOMImplementationImpl_dispose(JNIEnv*, jclass, jlong peer) {
     IMPL->deref();
-}
-
-
-// Functions
-JNIEXPORT jboolean JNICALL Java_com_sun_webkit_dom_DOMImplementationImpl_hasFeatureImpl(JNIEnv* env, jclass, jlong
-    , jstring feature
-    , jstring version)
-{
-    WebCore::JSMainThreadNullState state;
-    return WebCore::SVGTests::hasFeatureForLegacyBindings(AtomString{String(env, feature)}, AtomString{String(env, version)});
 }
 
 

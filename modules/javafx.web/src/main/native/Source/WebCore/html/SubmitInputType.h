@@ -31,18 +31,24 @@
 #pragma once
 
 #include "BaseButtonInputType.h"
+#include <wtf/TZoneMalloc.h>
 
 namespace WebCore {
 
 class SubmitInputType final : public BaseButtonInputType {
-    template<typename DowncastedType> friend bool isInvalidInputType(const InputType&, const String&);
+    WTF_MAKE_TZONE_ALLOCATED(SubmitInputType);
 public:
+    static Ref<SubmitInputType> create(HTMLInputElement& element)
+    {
+        return adoptRef(*new SubmitInputType(element));
+    }
+
+private:
     explicit SubmitInputType(HTMLInputElement& element)
         : BaseButtonInputType(Type::Submit, element)
     {
     }
 
-private:
     const AtomString& formControlType() const final;
     bool appendFormData(DOMFormData&) const final;
     bool supportsRequired() const final;

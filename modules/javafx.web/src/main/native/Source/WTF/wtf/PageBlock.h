@@ -26,7 +26,9 @@
 #pragma once
 
 #include <wtf/FastMalloc.h>
-#include <wtf/StdLibExtras.h>
+#include <wtf/MathExtras.h>
+
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 namespace WTF {
 
@@ -69,13 +71,13 @@ inline bool isPageAligned(size_t size) { return isPageAligned(pageSize(), size);
 
 
 class PageBlock {
-    WTF_MAKE_FAST_ALLOCATED;
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(PageBlock);
 public:
     PageBlock() = default;
     PageBlock(void*, size_t, bool hasGuardPages);
 
     void* base() const { return m_base; }
-    void* end() const { return reinterpret_cast<uint8_t*>(m_base) + size(); }
+    void* end() const { return static_cast<uint8_t*>(m_base) + size(); }
     size_t size() const { return m_size; }
 
     operator bool() const { return !!m_realBase; }
@@ -104,4 +106,5 @@ inline PageBlock::PageBlock(void* base, size_t size, bool hasGuardPages)
 using WTF::CeilingOnPageSize;
 using WTF::pageSize;
 using WTF::isPageAligned;
-using WTF::isPowerOfTwo;
+
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_END

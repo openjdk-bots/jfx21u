@@ -1,6 +1,6 @@
 /*
  * Copyright (C) 2019 Carlos Eduardo Ramalho <cadubentzen@gmail.com>.
- * Copyright (C) 2019 Apple Inc. All rights reserved.
+ * Copyright (C) 2019-2025 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -35,7 +35,7 @@ namespace WebCore {
 class PictureInPictureWindow;
 
 class PictureInPictureEvent final : public Event {
-    WTF_MAKE_ISO_ALLOCATED(PictureInPictureEvent);
+    WTF_MAKE_TZONE_OR_ISO_ALLOCATED(PictureInPictureEvent);
 public:
     struct Init : EventInit {
         RefPtr<PictureInPictureWindow> pictureInPictureWindow;
@@ -45,12 +45,10 @@ public:
 
     PictureInPictureWindow& pictureInPictureWindow() const { return m_pictureInPictureWindow.get(); }
 
-    EventInterface eventInterface() const final { return PictureInPictureEventInterfaceType; }
-
 private:
     PictureInPictureEvent(const AtomString&, Init&&, IsTrusted = IsTrusted::No);
 
-    Ref<PictureInPictureWindow> m_pictureInPictureWindow;
+    const Ref<PictureInPictureWindow> m_pictureInPictureWindow;
 };
 
 } // namespace WebCore

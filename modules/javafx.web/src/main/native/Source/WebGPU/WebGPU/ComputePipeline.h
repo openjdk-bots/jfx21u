@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021-2022 Apple Inc. All rights reserved.
+ * Copyright (c) 2021-2023 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -25,9 +25,17 @@
 
 #pragma once
 
+#import "BindGroupLayout.h"
+#import "Pipeline.h"
+#import "PipelineLayout.h"
+
 #import <wtf/FastMalloc.h>
+#import <wtf/HashMap.h>
+#import <wtf/HashTraits.h>
 #import <wtf/Ref.h>
-#import <wtf/RefCounted.h>
+#import <wtf/RefCountedAndCanMakeWeakPtr.h>
+#import <wtf/TZoneMalloc.h>
+#import <wtf/WeakPtr.h>
 
 struct WGPUComputePipelineImpl {
 };
@@ -36,14 +44,15 @@ namespace WebGPU {
 
 class BindGroupLayout;
 class Device;
+class PipelineLayout;
 
 // https://gpuweb.github.io/gpuweb/#gpucomputepipeline
-class ComputePipeline : public WGPUComputePipelineImpl, public RefCounted<ComputePipeline> {
-    WTF_MAKE_FAST_ALLOCATED;
+class ComputePipeline : public RefCountedAndCanMakeWeakPtr<ComputePipeline>, public WGPUComputePipelineImpl {
+    WTF_MAKE_TZONE_ALLOCATED(ComputePipeline);
 public:
-    static Ref<ComputePipeline> create(id<MTLComputePipelineState> computePipelineState, Device& device)
+    static Ref<ComputePipeline> create(id<MTLComputePipelineState> computePipelineState, Ref<PipelineLayout>&& pipelineLayout, MTLSize threadsPerThreadgroup, BufferBindingSizesForPipeline&& minimumBufferSizes, uint64_t uniqueId, Device& device)
     {
-        return adoptRef(*new ComputePipeline(computePipelineState, device));
+        return adoptRef(*new ComputePipeline(computePipelineState, WTFMove(pipelineLayout), threadsPerThreadgroup, WTFMove(minimumBufferSizes), uniqueId, device));
     }
     static Ref<ComputePipeline> createInvalid(Device& device)
     {
@@ -52,22 +61,32 @@ public:
 
     ~ComputePipeline();
 
-    BindGroupLayout* getBindGroupLayout(uint32_t groupIndex);
+    Ref<BindGroupLayout> getBindGroupLayout(uint32_t groupIndex);
     void setLabel(String&&);
 
-    bool isValid() const { return m_computePipelineState; }
+    bool isValid() const { return m_computePipelineState && m_pipelineLayout->isValid(); }
 
     id<MTLComputePipelineState> computePipelineState() const { return m_computePipelineState; }
 
     Device& device() const { return m_device; }
+    MTLSize threadsPerThreadgroup() const { return m_threadsPerThreadgroup; }
 
+    PipelineLayout& pipelineLayout() const { return m_pipelineLayout; }
+    Ref<PipelineLayout> protectedPipelineLayout() const { return m_pipelineLayout; }
+
+    const BufferBindingSizesForBindGroup* minimumBufferSizes(uint32_t) const;
+    uint64_t uniqueId() const { return m_uniqueId; }
 private:
-    ComputePipeline(id<MTLComputePipelineState>, Device&);
+    ComputePipeline(id<MTLComputePipelineState>, Ref<PipelineLayout>&&, MTLSize, BufferBindingSizesForPipeline&&, uint64_t uniqueId, Device&);
     ComputePipeline(Device&);
 
     const id<MTLComputePipelineState> m_computePipelineState { nil };
 
     const Ref<Device> m_device;
+    const MTLSize m_threadsPerThreadgroup;
+    const Ref<PipelineLayout> m_pipelineLayout;
+    const BufferBindingSizesForPipeline m_minimumBufferSizes;
+    const uint64_t m_uniqueId { 0 };
 };
 
 } // namespace WebGPU

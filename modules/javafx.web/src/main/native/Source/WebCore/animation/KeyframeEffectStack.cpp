@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2019 Apple Inc. All rights reserved.
+ * Copyright (C) 2019-2025 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -26,37 +26,45 @@
 #include "config.h"
 #include "KeyframeEffectStack.h"
 
+#include "AnimationTimeline.h"
 #include "CSSAnimation.h"
-#include "CSSPropertyAnimation.h"
 #include "CSSTransition.h"
+#include "Document.h"
 #include "KeyframeEffect.h"
+#include "RenderStyleInlines.h"
+#include "RotateTransformOperation.h"
+#include "ScaleTransformOperation.h"
+#include "Settings.h"
+#include "StyleInterpolation.h"
+#include "TransformOperations.h"
+#include "TranslateTransformOperation.h"
 #include "WebAnimation.h"
 #include "WebAnimationUtilities.h"
+#include <ranges>
 #include <wtf/PointerComparison.h>
 
 namespace WebCore {
 
-KeyframeEffectStack::KeyframeEffectStack()
-{
-}
+KeyframeEffectStack::KeyframeEffectStack() = default;
 
-KeyframeEffectStack::~KeyframeEffectStack()
-{
-}
+KeyframeEffectStack::~KeyframeEffectStack() = default;
 
 bool KeyframeEffectStack::addEffect(KeyframeEffect& effect)
 {
     // To qualify for membership in an effect stack, an effect must have a target, an animation, a timeline and be relevant.
     // This method will be called in WebAnimation and KeyframeEffect as those properties change.
-    if (!effect.targetStyleable() || !effect.animation() || !effect.animation()->timeline() || !effect.animation()->isRelevant())
+    if (!effect.targetStyleable() || !effect.animation() || !effect.animation()->isRelevant())
         return false;
 
-    effect.invalidate();
+    ASSERT(!m_effects.contains(&effect));
+
     m_effects.append(effect);
     m_isSorted = false;
 
     if (m_effects.size() > 1 && effect.preventsAcceleration())
         stopAcceleratedAnimations();
+
+    effect.wasAddedToEffectStack();
 
     return true;
 }
@@ -64,35 +72,52 @@ bool KeyframeEffectStack::addEffect(KeyframeEffect& effect)
 void KeyframeEffectStack::removeEffect(KeyframeEffect& effect)
 {
     auto removedEffect = m_effects.removeFirst(&effect);
-    if (removedEffect && !m_effects.isEmpty() && !effect.canBeAccelerated())
+
+    if (removedEffect)
+        effect.wasRemovedFromEffectStack();
+
+    if (!removedEffect || m_effects.isEmpty())
+        return;
+
+    if (!effect.canBeAccelerated())
         startAcceleratedAnimationsIfPossible();
+}
+
+bool KeyframeEffectStack::hasMatchingEffect(NOESCAPE const Function<bool(const KeyframeEffect&)>& function) const
+{
+    for (auto& effect : m_effects) {
+        if (function(*effect))
+            return true;
+    }
+    return false;
+}
+
+bool KeyframeEffectStack::containsProperty(CSSPropertyID property) const
+{
+    return hasMatchingEffect([property] (const KeyframeEffect& effect) {
+        return effect.animatesProperty(property);
+    });
 }
 
 bool KeyframeEffectStack::requiresPseudoElement() const
 {
-    for (auto& effect : m_effects) {
-        if (effect->requiresPseudoElement())
-            return true;
-    }
-    return false;
+    return hasMatchingEffect([] (const KeyframeEffect& effect) {
+        return effect.requiresPseudoElement();
+    });
 }
 
 bool KeyframeEffectStack::hasEffectWithImplicitKeyframes() const
 {
-    for (auto& effect : m_effects) {
-        if (effect->hasImplicitKeyframes())
-            return true;
-    }
-    return false;
+    return hasMatchingEffect([] (const KeyframeEffect& effect) {
+        return effect.hasImplicitKeyframes();
+    });
 }
 
 bool KeyframeEffectStack::isCurrentlyAffectingProperty(CSSPropertyID property) const
 {
-    for (auto& effect : m_effects) {
-        if (effect->isCurrentlyAffectingProperty(property) || effect->isRunningAcceleratedAnimationForProperty(property))
-            return true;
-    }
-    return false;
+    return hasMatchingEffect([property] (const KeyframeEffect& effect) {
+        return effect.isCurrentlyAffectingProperty(property) || effect.isRunningAcceleratedAnimationForProperty(property);
+    });
 }
 
 Vector<WeakPtr<KeyframeEffect>> KeyframeEffectStack::sortedEffects()
@@ -106,17 +131,9 @@ void KeyframeEffectStack::ensureEffectsAreSorted()
     if (m_isSorted || m_effects.size() < 2)
         return;
 
-    std::stable_sort(m_effects.begin(), m_effects.end(), [&](auto& lhs, auto& rhs) {
-        RELEASE_ASSERT(lhs.get());
-        RELEASE_ASSERT(rhs.get());
-
-        auto* lhsAnimation = lhs->animation();
-        auto* rhsAnimation = rhs->animation();
-
-        RELEASE_ASSERT(lhsAnimation);
-        RELEASE_ASSERT(rhsAnimation);
-
-        return compareAnimationsByCompositeOrder(*lhsAnimation, *rhsAnimation);
+    std::ranges::stable_sort(m_effects, compareAnimationsByCompositeOrder, [](auto& weakEffect) -> WebAnimation& {
+        RELEASE_ASSERT(weakEffect->animation());
+        return *weakEffect->animation();
     });
 
     m_isSorted = true;
@@ -129,41 +146,26 @@ void KeyframeEffectStack::setCSSAnimationList(RefPtr<const AnimationList>&& cssA
     m_isSorted = false;
 }
 
-OptionSet<AnimationImpact> KeyframeEffectStack::applyKeyframeEffects(RenderStyle& targetStyle, const RenderStyle* previousLastStyleChangeEventStyle, const Style::ResolutionContext& resolutionContext)
+OptionSet<AnimationImpact> KeyframeEffectStack::applyKeyframeEffects(RenderStyle& targetStyle, HashSet<AnimatableCSSProperty>& affectedProperties, const RenderStyle* previousLastStyleChangeEventStyle, const Style::ResolutionContext& resolutionContext)
 {
     OptionSet<AnimationImpact> impact;
 
-    auto& previousStyle = previousLastStyleChangeEventStyle ? *previousLastStyleChangeEventStyle : RenderStyle::defaultStyle();
+    auto& previousStyle = previousLastStyleChangeEventStyle ? *previousLastStyleChangeEventStyle : RenderStyle::defaultStyleSingleton();
 
     auto transformRelatedPropertyChanged = [&]() -> bool {
-        return !arePointingToEqualData(targetStyle.translate(), previousStyle.translate())
-            || !arePointingToEqualData(targetStyle.scale(), previousStyle.scale())
-            || !arePointingToEqualData(targetStyle.rotate(), previousStyle.rotate())
+        return targetStyle.translate() != previousStyle.translate()
+            || targetStyle.scale() != previousStyle.scale()
+            || targetStyle.rotate() != previousStyle.rotate()
             || targetStyle.transform() != previousStyle.transform();
     }();
-
-    auto fontSizeChanged = previousLastStyleChangeEventStyle && previousLastStyleChangeEventStyle->computedFontSize() != targetStyle.computedFontSize();
-    auto propertyAffectingLogicalPropertiesChanged = previousLastStyleChangeEventStyle && (previousLastStyleChangeEventStyle->direction() != targetStyle.direction() || previousLastStyleChangeEventStyle->writingMode() != targetStyle.writingMode());
 
     auto unanimatedStyle = RenderStyle::clone(targetStyle);
 
     for (const auto& effect : sortedEffects()) {
-        ASSERT(effect->animation());
+        auto keyframeRecomputationReason = effect->recomputeKeyframesIfNecessary(previousLastStyleChangeEventStyle, unanimatedStyle, resolutionContext);
 
-        auto inheritedPropertyChanged = [&]() {
-            if (previousLastStyleChangeEventStyle) {
-                for (auto property : effect->inheritedProperties()) {
-                    if (!CSSPropertyAnimation::propertiesEqual(property, *previousLastStyleChangeEventStyle, targetStyle))
-                        return true;
-                }
-            }
-            return false;
-        };
-
-        if (propertyAffectingLogicalPropertiesChanged || fontSizeChanged || inheritedPropertyChanged())
-            effect->propertyAffectingKeyframeResolutionDidChange(unanimatedStyle, resolutionContext);
-
-        effect->animation()->resolve(targetStyle, resolutionContext);
+        Ref animation = *effect->animation();
+        impact.add(animation->resolve(targetStyle, resolutionContext));
 
         if (effect->isRunningAccelerated() || effect->isAboutToRunAccelerated())
             impact.add(AnimationImpact::RequiresRecomposite);
@@ -173,6 +175,14 @@ OptionSet<AnimationImpact> KeyframeEffectStack::applyKeyframeEffects(RenderStyle
 
         if (transformRelatedPropertyChanged && effect->isRunningAcceleratedTransformRelatedAnimation())
             effect->transformRelatedPropertyDidChange();
+
+        // If one of the effect's resolved property changed it could affect whether that effect's animation is removed.
+        if (keyframeRecomputationReason && *keyframeRecomputationReason == KeyframeEffect::RecomputationReason::LogicalPropertyChange) {
+            if (RefPtr timeline = animation->timeline())
+                timeline->animationTimingDidChange(animation.get());
+        }
+
+        affectedProperties.addAll(effect->animatedProperties());
     }
 
     return impact;
@@ -215,11 +225,25 @@ bool KeyframeEffectStack::allowsAcceleration() const
     // all effects that could support acceleration using acceleration, then we might
     // as well not run any at all since we'll be updating effects for this stack
     // for each animation frame. So for now, we simply return false if any effect in the
-    // stack is unable to be accelerated.
+    // stack is unable to be accelerated, or if we have more than one effect animating
+    // an accelerated property with an implicit keyframe.
+
+    HashSet<AnimatableCSSProperty> allAcceleratedProperties;
+
     for (auto& effect : m_effects) {
         if (effect->preventsAcceleration())
             return false;
+        auto& acceleratedProperties = effect->acceleratedProperties();
+        if (!allAcceleratedProperties.isEmpty()) {
+            auto previouslySeenAcceleratedPropertiesAffectingCurrentEffect = allAcceleratedProperties.intersectionWith(acceleratedProperties);
+            if (!previouslySeenAcceleratedPropertiesAffectingCurrentEffect.isEmpty()
+                && !effect->acceleratedPropertiesWithImplicitKeyframe().intersectionWith(previouslySeenAcceleratedPropertiesAffectingCurrentEffect).isEmpty()) {
+                return false;
+            }
+        }
+        allAcceleratedProperties.addAll(acceleratedProperties);
     }
+
     return true;
 }
 
@@ -242,6 +266,60 @@ void KeyframeEffectStack::lastStyleChangeEventStyleDidChange(const RenderStyle* 
 {
     for (auto& effect : m_effects)
         effect->lastStyleChangeEventStyleDidChange(previousStyle, currentStyle);
+}
+
+void KeyframeEffectStack::cascadeDidOverrideProperties(const HashSet<AnimatableCSSProperty>& overriddenProperties, const Document& document)
+{
+    HashSet<AnimatableCSSProperty> acceleratedPropertiesOverriddenByCascade;
+    for (auto animatedProperty : overriddenProperties) {
+        if (Style::Interpolation::isAccelerated(animatedProperty, document.settings()))
+                acceleratedPropertiesOverriddenByCascade.add(animatedProperty);
+        }
+
+    if (acceleratedPropertiesOverriddenByCascade == m_acceleratedPropertiesOverriddenByCascade)
+        return;
+
+    m_acceleratedPropertiesOverriddenByCascade = WTFMove(acceleratedPropertiesOverriddenByCascade);
+
+    for (auto& effect : m_effects)
+        effect->acceleratedPropertiesOverriddenByCascadeDidChange();
+}
+
+void KeyframeEffectStack::applyPendingAcceleratedActions() const
+{
+    bool hasActiveAcceleratedEffect = m_effects.containsIf([](const auto& effect) {
+        return effect->canBeAccelerated() && effect->animation()->playState() == WebAnimation::PlayState::Running;
+    });
+
+    auto accelerationWasPrevented = false;
+
+    for (auto& effect : m_effects) {
+        if (hasActiveAcceleratedEffect)
+        effect->applyPendingAcceleratedActionsOrUpdateTimingProperties();
+        else
+            effect->applyPendingAcceleratedActions();
+        accelerationWasPrevented = accelerationWasPrevented || effect->accelerationWasPrevented() || effect->preventsAcceleration();
+    }
+
+    if (accelerationWasPrevented) {
+        for (auto& effect : m_effects)
+            effect->effectStackNoLongerAllowsAccelerationDuringAcceleratedActionApplication();
+    }
+}
+
+bool KeyframeEffectStack::hasAcceleratedEffects(const Settings& settings) const
+{
+#if ENABLE(THREADED_ANIMATION_RESOLUTION)
+    if (settings.threadedAnimationResolutionEnabled())
+        return !m_acceleratedEffects.isEmptyIgnoringNullReferences();
+#else
+    UNUSED_PARAM(settings);
+#endif
+    for (auto& effect : m_effects) {
+        if (effect->isRunningAccelerated())
+            return true;
+    }
+    return false;
 }
 
 } // namespace WebCore

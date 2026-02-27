@@ -51,7 +51,8 @@
 #include <JavaScriptCore/StrongInlines.h>
 #include <wtf/FileSystem.h>
 #include <wtf/NeverDestroyed.h>
-#include <wtf/text/StringConcatenateNumbers.h>
+#include <wtf/TZoneMallocInlines.h>
+#include <wtf/text/MakeString.h>
 #include <wtf/text/StringToIntegerConversion.h>
 
 namespace WebCore {
@@ -77,17 +78,17 @@ static const uint64_t maxGeneratorValue = 0x20000000000000;
 #define BLOB_RECORDS_TABLE_SCHEMA_SUFFIX " (objectStoreRow INTEGER NOT NULL ON CONFLICT FAIL, blobURL TEXT NOT NULL ON CONFLICT FAIL)"_s;
 #define BLOB_FILES_TABLE_SCHEMA_SUFFIX " (blobURL TEXT NOT NULL ON CONFLICT FAIL UNIQUE ON CONFLICT FAIL, fileName TEXT NOT NULL ON CONFLICT FAIL UNIQUE ON CONFLICT FAIL)"_s;
 
-static int idbKeyCollate(int aLength, const void* aBuffer, int bLength, const void* bBuffer)
+static int idbKeyCollate(std::span<const uint8_t> aBuffer, std::span<const uint8_t> bBuffer)
 {
     IDBKeyData a, b;
-    if (!deserializeIDBKeyData(static_cast<const uint8_t*>(aBuffer), aLength, a)) {
+    if (!deserializeIDBKeyData(aBuffer, a)) {
         LOG_ERROR("Unable to deserialize key A in collation function.");
 
         // There's no way to indicate an error to SQLite - we have to return a sorting decision.
         // We arbitrarily choose "A > B"
         return 1;
     }
-    if (!deserializeIDBKeyData(static_cast<const uint8_t*>(bBuffer), bLength, b)) {
+    if (!deserializeIDBKeyData(bBuffer, b)) {
         LOG_ERROR("Unable to deserialize key B in collation function.");
 
         // There's no way to indicate an error to SQLite - we have to return a sorting decision.
@@ -95,12 +96,15 @@ static int idbKeyCollate(int aLength, const void* aBuffer, int bLength, const vo
         return 1;
     }
 
-    return a.compare(b);
+    auto comparison = a <=> b;
+    if (is_eq(comparison))
+        return 0;
+    return is_lt(comparison) ? -1 : 1;
 }
 
 static const String v1RecordsTableSchema(ASCIILiteral tableName)
 {
-    return makeString("CREATE TABLE ", tableName, " (objectStoreID INTEGER NOT NULL ON CONFLICT FAIL, key TEXT COLLATE IDBKEY NOT NULL ON CONFLICT FAIL UNIQUE ON CONFLICT REPLACE, value NOT NULL ON CONFLICT FAIL)");
+    return makeString("CREATE TABLE "_s, tableName, " (objectStoreID INTEGER NOT NULL ON CONFLICT FAIL, key TEXT COLLATE IDBKEY NOT NULL ON CONFLICT FAIL UNIQUE ON CONFLICT REPLACE, value NOT NULL ON CONFLICT FAIL)"_s);
 }
 
 static const String& v1RecordsTableSchema()
@@ -117,7 +121,7 @@ static const String& v1RecordsTableSchemaAlternate()
 
 static const String v2RecordsTableSchema(ASCIILiteral tableName)
 {
-    return makeString("CREATE TABLE ", tableName, " (objectStoreID INTEGER NOT NULL ON CONFLICT FAIL, key TEXT COLLATE IDBKEY NOT NULL ON CONFLICT FAIL, value NOT NULL ON CONFLICT FAIL)");
+    return makeString("CREATE TABLE "_s, tableName, " (objectStoreID INTEGER NOT NULL ON CONFLICT FAIL, key TEXT COLLATE IDBKEY NOT NULL ON CONFLICT FAIL, value NOT NULL ON CONFLICT FAIL)"_s);
 }
 
 static const String& v2RecordsTableSchema()
@@ -149,7 +153,7 @@ static ASCIILiteral v3RecordsTableSchemaTemp()
 
 static const String v1IndexRecordsTableSchema(ASCIILiteral tableName)
 {
-    return makeString("CREATE TABLE ", tableName, " (indexID INTEGER NOT NULL ON CONFLICT FAIL, objectStoreID INTEGER NOT NULL ON CONFLICT FAIL, key TEXT COLLATE IDBKEY NOT NULL ON CONFLICT FAIL, value NOT NULL ON CONFLICT FAIL)");
+    return makeString("CREATE TABLE "_s, tableName, " (indexID INTEGER NOT NULL ON CONFLICT FAIL, objectStoreID INTEGER NOT NULL ON CONFLICT FAIL, key TEXT COLLATE IDBKEY NOT NULL ON CONFLICT FAIL, value NOT NULL ON CONFLICT FAIL)"_s);
 }
 
 static const String& v1IndexRecordsTableSchema()
@@ -166,7 +170,7 @@ static const String& v1IndexRecordsTableSchemaAlternate()
 
 static const String v2IndexRecordsTableSchema(ASCIILiteral tableName)
 {
-    return makeString("CREATE TABLE ", tableName, " (indexID INTEGER NOT NULL ON CONFLICT FAIL, objectStoreID INTEGER NOT NULL ON CONFLICT FAIL, key TEXT COLLATE IDBKEY NOT NULL ON CONFLICT FAIL, value TEXT COLLATE IDBKEY NOT NULL ON CONFLICT FAIL)");
+    return makeString("CREATE TABLE "_s, tableName, " (indexID INTEGER NOT NULL ON CONFLICT FAIL, objectStoreID INTEGER NOT NULL ON CONFLICT FAIL, key TEXT COLLATE IDBKEY NOT NULL ON CONFLICT FAIL, value TEXT COLLATE IDBKEY NOT NULL ON CONFLICT FAIL)"_s);
 }
 
 static const String& v2IndexRecordsTableSchema()
@@ -218,12 +222,12 @@ static ASCIILiteral blobFilesTableSchemaAlternate()
 
 static String createV1ObjectStoreInfoSchema(ASCIILiteral tableName)
 {
-    return makeString("CREATE TABLE ", tableName, " (id INTEGER PRIMARY KEY NOT NULL ON CONFLICT FAIL UNIQUE ON CONFLICT FAIL, name TEXT NOT NULL ON CONFLICT FAIL UNIQUE ON CONFLICT FAIL, keyPath BLOB NOT NULL ON CONFLICT FAIL, autoInc INTEGER NOT NULL ON CONFLICT FAIL, maxIndexID INTEGER NOT NULL ON CONFLICT FAIL)");
+    return makeString("CREATE TABLE "_s, tableName, " (id INTEGER PRIMARY KEY NOT NULL ON CONFLICT FAIL UNIQUE ON CONFLICT FAIL, name TEXT NOT NULL ON CONFLICT FAIL UNIQUE ON CONFLICT FAIL, keyPath BLOB NOT NULL ON CONFLICT FAIL, autoInc INTEGER NOT NULL ON CONFLICT FAIL, maxIndexID INTEGER NOT NULL ON CONFLICT FAIL)"_s);
 }
 
 static String createV2ObjectStoreInfoSchema(ASCIILiteral tableName)
 {
-    return makeString("CREATE TABLE ", tableName, " (id INTEGER PRIMARY KEY NOT NULL ON CONFLICT FAIL UNIQUE ON CONFLICT FAIL, name TEXT NOT NULL ON CONFLICT FAIL UNIQUE ON CONFLICT FAIL, keyPath BLOB NOT NULL ON CONFLICT FAIL, autoInc INTEGER NOT NULL ON CONFLICT FAIL)");
+    return makeString("CREATE TABLE "_s, tableName, " (id INTEGER PRIMARY KEY NOT NULL ON CONFLICT FAIL UNIQUE ON CONFLICT FAIL, name TEXT NOT NULL ON CONFLICT FAIL UNIQUE ON CONFLICT FAIL, keyPath BLOB NOT NULL ON CONFLICT FAIL, autoInc INTEGER NOT NULL ON CONFLICT FAIL)"_s);
 }
 
 static ASCIILiteral indexInfoTableSchema()
@@ -235,6 +239,8 @@ static ASCIILiteral indexInfoTableSchemaTemp()
 {
     return TABLE_SCHEMA_PREFIX "_Temp_IndexInfo" INDEX_INFO_TABLE_SCHEMA_SUFFIX;
 }
+
+WTF_MAKE_TZONE_ALLOCATED_IMPL(SQLiteIDBBackingStore);
 
 SQLiteIDBBackingStore::SQLiteIDBBackingStore(const IDBDatabaseIdentifier& identifier, const String& databaseDirectory)
     : m_identifier(identifier)
@@ -253,7 +259,7 @@ static IDBError createOrMigrateRecordsTableIfNecessary(SQLiteDatabase& database)
     String tableStatement = database.tableSQL("Records"_s);
     if (tableStatement.isEmpty()) {
         if (!database.executeCommand(v3RecordsTableSchema()))
-            return IDBError { UnknownError, makeString("Error creating Records table (", database.lastError(), ") - ", database.lastErrorMsg()) };
+            return IDBError { ExceptionCode::UnknownError, makeString("Error creating Records table ("_s, database.lastError(), ") - "_s, unsafeSpan(database.lastErrorMsg())) };
 
         return IDBError { };
     }
@@ -273,16 +279,16 @@ static IDBError createOrMigrateRecordsTableIfNecessary(SQLiteDatabase& database)
 
     // Create a temporary table with the correct schema and migrate all existing content over.
     if (!database.executeCommand(v3RecordsTableSchemaTemp()))
-        return IDBError { UnknownError, makeString("Error creating temporary Records table (", database.lastError(), ") - ", database.lastErrorMsg()) };
+        return IDBError { ExceptionCode::UnknownError, makeString("Error creating temporary Records table ("_s, database.lastError(), ") - "_s, unsafeSpan(database.lastErrorMsg())) };
 
     if (!database.executeCommand("INSERT INTO _Temp_Records (objectStoreID, key, value) SELECT objectStoreID, CAST(key AS TEXT), value FROM Records"_s))
-        return IDBError { UnknownError, makeString("Error migrating Records table (", database.lastError(), ") - ", database.lastErrorMsg()) };
+        return IDBError { ExceptionCode::UnknownError, makeString("Error migrating Records table ("_s, database.lastError(), ") - "_s, unsafeSpan(database.lastErrorMsg())) };
 
     if (!database.executeCommand("DROP TABLE Records"_s))
-        return IDBError { UnknownError, makeString("Error dropping Records table (", database.lastError(), ") - ", database.lastErrorMsg()) };
+        return IDBError { ExceptionCode::UnknownError, makeString("Error dropping Records table ("_s, database.lastError(), ") - "_s, unsafeSpan(database.lastErrorMsg())) };
 
     if (!database.executeCommand("ALTER TABLE _Temp_Records RENAME TO Records"_s))
-        return IDBError { UnknownError, makeString("Error renaming temporary Records table (", database.lastError(), ") - ", database.lastErrorMsg()) };
+        return IDBError { ExceptionCode::UnknownError, makeString("Error renaming temporary Records table ("_s, database.lastError(), ") - "_s, unsafeSpan(database.lastErrorMsg())) };
 
     transaction.commit();
 
@@ -297,7 +303,7 @@ IDBError SQLiteIDBBackingStore::ensureValidBlobTables()
     String recordsTableStatement = m_sqliteDB->tableSQL("BlobRecords"_s);
     if (recordsTableStatement.isEmpty()) {
         if (!m_sqliteDB->executeCommand(blobRecordsTableSchema()))
-            return IDBError { UnknownError, makeString("Error creating BlobRecords table (", m_sqliteDB->lastError(), ") - ", m_sqliteDB->lastErrorMsg()) };
+            return IDBError { ExceptionCode::UnknownError, makeString("Error creating BlobRecords table ("_s, m_sqliteDB->lastError(), ") - "_s, unsafeSpan(m_sqliteDB->lastErrorMsg())) };
 
         recordsTableStatement = blobRecordsTableSchema();
     }
@@ -307,7 +313,7 @@ IDBError SQLiteIDBBackingStore::ensureValidBlobTables()
     String filesTableStatement = m_sqliteDB->tableSQL("BlobFiles"_s);
     if (filesTableStatement.isEmpty()) {
         if (!m_sqliteDB->executeCommand(blobFilesTableSchema()))
-            return IDBError { UnknownError, makeString("Error creating BlobFiles table (", m_sqliteDB->lastError(), ") - ", m_sqliteDB->lastErrorMsg()) };
+            return IDBError { ExceptionCode::UnknownError, makeString("Error creating BlobFiles table ("_s, m_sqliteDB->lastError(), ") - "_s, unsafeSpan(m_sqliteDB->lastErrorMsg())) };
 
         filesTableStatement = blobFilesTableSchema();
     }
@@ -328,7 +334,7 @@ IDBError SQLiteIDBBackingStore::ensureValidRecordsTable()
     // Whether the updated records table already existed or if it was just created and the data migrated over,
     // make sure the uniqueness index exists.
     if (!m_sqliteDB->executeCommand("CREATE UNIQUE INDEX IF NOT EXISTS RecordsIndex ON Records (objectStoreID, key);"_s))
-        error = IDBError { UnknownError, makeString("Error creating RecordsIndex on Records table (", m_sqliteDB->lastError(), ") - ", m_sqliteDB->lastErrorMsg()) };
+        error = IDBError { ExceptionCode::UnknownError, makeString("Error creating RecordsIndex on Records table ("_s, m_sqliteDB->lastError(), ") - "_s, unsafeSpan(m_sqliteDB->lastErrorMsg())) };
 
     return error;
 }
@@ -341,7 +347,7 @@ IDBError SQLiteIDBBackingStore::ensureValidIndexRecordsTable()
     String tableStatement = m_sqliteDB->tableSQL("IndexRecords"_s);
     if (tableStatement.isEmpty()) {
         if (!m_sqliteDB->executeCommand(v3IndexRecordsTableSchema()))
-            return IDBError { UnknownError, makeString("Error creating IndexRecords table (", m_sqliteDB->lastError(), ") - ", m_sqliteDB->lastErrorMsg()) };
+            return IDBError { ExceptionCode::UnknownError, makeString("Error creating IndexRecords table ("_s, m_sqliteDB->lastError(), ") - "_s, unsafeSpan(m_sqliteDB->lastErrorMsg())) };
 
         return IDBError { };
     }
@@ -357,16 +363,16 @@ IDBError SQLiteIDBBackingStore::ensureValidIndexRecordsTable()
 
     // Create a temporary table with the correct schema and migrate all existing content over.
     if (!m_sqliteDB->executeCommand(v3IndexRecordsTableSchemaTemp()))
-        return IDBError { UnknownError, makeString("Error creating temporary IndexRecords table (", m_sqliteDB->lastError(), ") - ", m_sqliteDB->lastErrorMsg()) };
+        return IDBError { ExceptionCode::UnknownError, makeString("Error creating temporary IndexRecords table ("_s, m_sqliteDB->lastError(), ") - "_s, unsafeSpan(m_sqliteDB->lastErrorMsg())) };
 
     if (!m_sqliteDB->executeCommand("INSERT INTO _Temp_IndexRecords SELECT IndexRecords.indexID, IndexRecords.objectStoreID, IndexRecords.key, IndexRecords.value, Records.rowid FROM IndexRecords INNER JOIN Records ON Records.key = IndexRecords.value AND Records.objectStoreID = IndexRecords.objectStoreID"_s))
-        return IDBError { UnknownError, makeString("Error migrating IndexRecords table (", m_sqliteDB->lastError(), ") - ", m_sqliteDB->lastErrorMsg()) };
+        return IDBError { ExceptionCode::UnknownError, makeString("Error migrating IndexRecords table ("_s, m_sqliteDB->lastError(), ") - "_s, unsafeSpan(m_sqliteDB->lastErrorMsg())) };
 
     if (!m_sqliteDB->executeCommand("DROP TABLE IndexRecords"_s))
-        return IDBError { UnknownError, makeString("Error dropping IndexRecords table (", m_sqliteDB->lastError(), ") - ", m_sqliteDB->lastErrorMsg()) };
+        return IDBError { ExceptionCode::UnknownError, makeString("Error dropping IndexRecords table ("_s, m_sqliteDB->lastError(), ") - "_s, unsafeSpan(m_sqliteDB->lastErrorMsg())) };
 
     if (!m_sqliteDB->executeCommand("ALTER TABLE _Temp_IndexRecords RENAME TO IndexRecords"_s))
-        return IDBError { UnknownError, makeString("Error renaming temporary IndexRecords table (", m_sqliteDB->lastError(), ") - ", m_sqliteDB->lastErrorMsg()) };
+        return IDBError { ExceptionCode::UnknownError, makeString("Error renaming temporary IndexRecords table ("_s, m_sqliteDB->lastError(), ") - "_s, unsafeSpan(m_sqliteDB->lastErrorMsg())) };
 
     transaction.commit();
 
@@ -383,10 +389,10 @@ IDBError SQLiteIDBBackingStore::ensureValidIndexRecordsIndex()
         return IDBError { };
 
     if (!m_sqliteDB->executeCommand("DROP INDEX IF EXISTS IndexRecordsIndex"_s))
-        return IDBError { UnknownError, makeString("Error dropping IndexRecordsIndex index (", m_sqliteDB->lastError(), ") - ", m_sqliteDB->lastErrorMsg()) };
+        return IDBError { ExceptionCode::UnknownError, makeString("Error dropping IndexRecordsIndex index ("_s, m_sqliteDB->lastError(), ") - "_s, unsafeSpan(m_sqliteDB->lastErrorMsg())) };
 
     if (!m_sqliteDB->executeCommand(IndexRecordsIndexSchema))
-        return IDBError { UnknownError, makeString("Error creating IndexRecordsIndex index (", m_sqliteDB->lastError(), ") - ", m_sqliteDB->lastErrorMsg()) };
+        return IDBError { ExceptionCode::UnknownError, makeString("Error creating IndexRecordsIndex index ("_s, m_sqliteDB->lastError(), ") - "_s, unsafeSpan(m_sqliteDB->lastErrorMsg())) };
 
     return IDBError { };
 }
@@ -401,10 +407,10 @@ IDBError SQLiteIDBBackingStore::ensureValidIndexRecordsRecordIndex()
         return IDBError { };
 
     if (!m_sqliteDB->executeCommand("DROP INDEX IF EXISTS IndexRecordsRecordIndex"_s))
-        return IDBError { UnknownError, makeString("Error dropping IndexRecordsRecordIndex index (", m_sqliteDB->lastError(), ") - ", m_sqliteDB->lastErrorMsg()) };
+        return IDBError { ExceptionCode::UnknownError, makeString("Error dropping IndexRecordsRecordIndex index ("_s, m_sqliteDB->lastError(), ") - "_s, unsafeSpan(m_sqliteDB->lastErrorMsg())) };
 
     if (!m_sqliteDB->executeCommand(v1IndexRecordsRecordIndexSchema))
-        return IDBError { UnknownError, makeString("Error creating IndexRecordsRecordIndex index (", m_sqliteDB->lastError(), ") - ", m_sqliteDB->lastErrorMsg()) };
+        return IDBError { ExceptionCode::UnknownError, makeString("Error creating IndexRecordsRecordIndex index ("_s, m_sqliteDB->lastError(), ") - "_s, unsafeSpan(m_sqliteDB->lastErrorMsg())) };
 
     return IDBError { };
 }
@@ -524,7 +530,7 @@ std::optional<IsSchemaUpgraded> SQLiteIDBBackingStore::ensureValidObjectStoreInf
     return { IsSchemaUpgraded::Yes };
 }
 
-bool SQLiteIDBBackingStore::migrateIndexInfoTableForIDUpdate(const HashMap<std::pair<uint64_t, uint64_t>, uint64_t>& indexIDMap)
+bool SQLiteIDBBackingStore::migrateIndexInfoTableForIDUpdate(const HashMap<std::pair<IDBObjectStoreIdentifier, IDBIndexIdentifier>, IDBIndexIdentifier>& indexIDMap)
 {
     SQLiteDatabase& database = *m_sqliteDB;
     SQLiteTransaction transaction(database);
@@ -544,19 +550,19 @@ bool SQLiteIDBBackingStore::migrateIndexInfoTableForIDUpdate(const HashMap<std::
 
         int result = statement->step();
         while (result == SQLITE_ROW) {
-            uint64_t id = statement->columnInt64(0);
+            IDBIndexIdentifier id { static_cast<uint64_t>(statement->columnInt64(0)) };
             String name = statement->columnText(1);
-            uint64_t objectStoreID = statement->columnInt64(2);
-            uint64_t newID = indexIDMap.get({ objectStoreID, id });
+            IDBObjectStoreIdentifier objectStoreID { static_cast<uint64_t>(statement->columnInt64(2)) };
+            auto newID = indexIDMap.get({ objectStoreID, id });
             auto keyPathBufferSpan = statement->columnBlobAsSpan(3);
             bool unique = statement->columnInt(4);
             bool multiEntry = statement->columnInt(5);
 
             auto sql = cachedStatement(SQL::CreateTempIndexInfo, "INSERT INTO _Temp_IndexInfo VALUES (?, ?, ?, ?, ?, ?);"_s);
             if (!sql
-                || sql->bindInt64(1, newID) != SQLITE_OK
+                || sql->bindInt64(1, newID->toRawValue()) != SQLITE_OK
                 || sql->bindText(2, name) != SQLITE_OK
-                || sql->bindInt64(3, objectStoreID) != SQLITE_OK
+                || sql->bindInt64(3, objectStoreID.toRawValue()) != SQLITE_OK
                 || sql->bindBlob(4, keyPathBufferSpan) != SQLITE_OK
                 || sql->bindInt(5, unique) != SQLITE_OK
                 || sql->bindInt(6, multiEntry) != SQLITE_OK
@@ -588,7 +594,7 @@ bool SQLiteIDBBackingStore::migrateIndexInfoTableForIDUpdate(const HashMap<std::
     return true;
 }
 
-bool SQLiteIDBBackingStore::migrateIndexRecordsTableForIDUpdate(const HashMap<std::pair<uint64_t, uint64_t>, uint64_t>& indexIDMap)
+bool SQLiteIDBBackingStore::migrateIndexRecordsTableForIDUpdate(const HashMap<std::pair<IDBObjectStoreIdentifier, IDBIndexIdentifier>, IDBIndexIdentifier>& indexIDMap)
 {
     SQLiteDatabase& database = *m_sqliteDB;
     SQLiteTransaction transaction(database);
@@ -608,17 +614,17 @@ bool SQLiteIDBBackingStore::migrateIndexRecordsTableForIDUpdate(const HashMap<st
 
         int result = statement->step();
         while (result == SQLITE_ROW) {
-            uint64_t id = statement->columnInt64(0);
-            uint64_t objectStoreID = statement->columnInt64(1);
-            uint64_t newID = indexIDMap.get({ objectStoreID, id });
+            IDBIndexIdentifier id { static_cast<uint64_t>(statement->columnInt64(0)) };
+            IDBObjectStoreIdentifier objectStoreID { static_cast<uint64_t>(statement->columnInt64(1)) };
+            auto newID = indexIDMap.get({ objectStoreID, id });
             auto keyBufferSpan = statement->columnBlobAsSpan(2);
             auto valueBufferSpan = statement->columnBlobAsSpan(3);
             uint64_t recordID = statement->columnInt64(4);
 
             auto sql = cachedStatement(SQL::PutTempIndexRecord, "INSERT INTO _Temp_IndexRecords VALUES (?, ?, CAST(? AS TEXT), CAST(? AS TEXT), ?);"_s);
             if (!sql
-                || sql->bindInt64(1, newID) != SQLITE_OK
-                || sql->bindInt64(2, objectStoreID) != SQLITE_OK
+                || sql->bindInt64(1, newID->toRawValue()) != SQLITE_OK
+                || sql->bindInt64(2, objectStoreID.toRawValue()) != SQLITE_OK
                 || sql->bindBlob(3, keyBufferSpan) != SQLITE_OK
                 || sql->bindBlob(4, valueBufferSpan) != SQLITE_OK
                 || sql->bindInt64(5, recordID) != SQLITE_OK
@@ -647,127 +653,6 @@ bool SQLiteIDBBackingStore::migrateIndexRecordsTableForIDUpdate(const HashMap<st
     }
 
     transaction.commit();
-    return true;
-}
-
-bool SQLiteIDBBackingStore::removeExistingIndex(uint64_t indexID)
-{
-    SQLiteTransaction transaction(*m_sqliteDB);
-    transaction.begin();
-
-    {
-        auto sql = cachedStatement(SQL::RemoveIndexInfo, "DELETE FROM IndexInfo WHERE id = ?;"_s);
-        if (!sql
-            || sql->bindInt64(1, indexID) != SQLITE_OK
-            || sql->step() != SQLITE_DONE) {
-            LOG_ERROR("Unable to remove existing index from IndexInfo table (%i) - %s", m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return false;
-        }
-    }
-
-    {
-        auto sql = cachedStatement(SQL::DeleteIndexRecords, "DELETE FROM IndexRecords WHERE indexID = ?;"_s);
-        if (!sql
-            || sql->bindInt64(1, indexID) != SQLITE_OK
-            || sql->step() != SQLITE_DONE) {
-            LOG_ERROR("Unable to remove existing index from IndexRecords table (%i) - %s", m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return false;
-        }
-    }
-
-    transaction.commit();
-    return true;
-}
-
-bool SQLiteIDBBackingStore::addExistingIndex(IDBObjectStoreInfo& objectStoreInfo, const IDBIndexInfo& info)
-{
-    SQLiteTransaction transaction(*m_sqliteDB);
-    transaction.begin();
-
-    auto keyPathBlob = serializeIDBKeyPath(info.keyPath());
-    if (!keyPathBlob) {
-        LOG_ERROR("Unable to serialize IDBKeyPath to save in database");
-        return false;
-    }
-
-    {
-        auto sql = cachedStatement(SQL::CreateIndexInfo, "INSERT INTO IndexInfo VALUES (?, ?, ?, ?, ?, ?);"_s);
-        if (!sql
-            || sql->bindInt64(1, info.identifier()) != SQLITE_OK
-            || sql->bindText(2, info.name()) != SQLITE_OK
-            || sql->bindInt64(3, info.objectStoreIdentifier()) != SQLITE_OK
-            || sql->bindBlob(4, *keyPathBlob) != SQLITE_OK
-            || sql->bindInt(5, info.unique()) != SQLITE_OK
-            || sql->bindInt(6, info.multiEntry()) != SQLITE_OK
-            || sql->step() != SQLITE_DONE) {
-            LOG_ERROR("Could not add index '%s' to IndexInfo table (%i) - %s", info.name().utf8().data(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return false;
-        }
-    }
-
-    {
-        auto sql = cachedStatement(SQL::GetObjectStoreRecords, "SELECT key, value, recordID FROM Records WHERE objectStoreID = ?;"_s);
-        if (!sql
-            || sql->bindInt64(1, info.objectStoreIdentifier()) != SQLITE_OK) {
-            LOG_ERROR("Unable to prepare statement or bind values (%i) - %s", m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return false;
-        }
-
-        int result = sql->step();
-        while (result == SQLITE_ROW) {
-            auto keyBufferSpan = sql->columnBlobAsSpan(0);
-            IDBKeyData keyData;
-            if (!deserializeIDBKeyData(keyBufferSpan.data(), keyBufferSpan.size(), keyData)) {
-                LOG_ERROR("Unable to deserialize key data from database while getting all records");
-                return false;
-            }
-
-            auto value = ThreadSafeDataBuffer::create(sql->columnBlob(1));
-
-            uint64_t recordID = sql->columnInt64(2);
-            IDBError error = updateOneIndexForAddRecord(objectStoreInfo, info, keyData, value, recordID);
-            if (!error.isNull())
-                return false;
-
-            result = sql->step();
-        }
-
-        if (result != SQLITE_DONE) {
-            LOG_ERROR("Error fetching object records from Records table on disk");
-            return false;
-        }
-    }
-
-    transaction.commit();
-    return true;
-}
-
-bool SQLiteIDBBackingStore::handleDuplicateIndexIDs(const HashMap<uint64_t, Vector<IDBIndexInfo>>& indexInfoMap, IDBDatabaseInfo& databaseInfo)
-{
-    for (auto& iter : indexInfoMap) {
-        if (iter.value.size() == 1)
-            continue;
-
-        if (!removeExistingIndex(iter.key))
-            return false;
-
-        for (auto info : iter.value) {
-            auto objectStoreInfo = databaseInfo.infoForExistingObjectStore(info.objectStoreIdentifier());
-            ASSERT(objectStoreInfo);
-            objectStoreInfo->deleteIndex(info.identifier());
-
-            // A new index with the same name may already be added.
-            if (objectStoreInfo->hasIndex(info.name()))
-                continue;
-
-            info.setIdentifier(databaseInfo.generateNextIndexID());
-            if (!addExistingIndex(*objectStoreInfo, info))
-                return false;
-
-            objectStoreInfo->addExistingIndex(info);
-        }
-    }
-
     return true;
 }
 
@@ -814,12 +699,12 @@ std::unique_ptr<IDBDatabaseInfo> SQLiteIDBBackingStore::extractExistingDatabaseI
 
         int result = sql->step();
         while (result == SQLITE_ROW) {
-            uint64_t objectStoreID = sql->columnInt64(0);
+            IDBObjectStoreIdentifier objectStoreID { static_cast<uint64_t>(sql->columnInt64(0)) };
             String objectStoreName = sql->columnText(1);
             auto keyPathBufferSpan = sql->columnBlobAsSpan(2);
 
             std::optional<IDBKeyPath> objectStoreKeyPath;
-            if (!deserializeIDBKeyPath(keyPathBufferSpan.data(), keyPathBufferSpan.size(), objectStoreKeyPath)) {
+            if (!deserializeIDBKeyPath(keyPathBufferSpan, objectStoreKeyPath)) {
                 LOG_ERROR("Unable to extract key path from database");
                 return nullptr;
             }
@@ -838,8 +723,8 @@ std::unique_ptr<IDBDatabaseInfo> SQLiteIDBBackingStore::extractExistingDatabaseI
     }
 
     uint64_t maxIndexID = 0;
-    HashMap<std::pair<uint64_t, uint64_t>, uint64_t> indexIDMap;
-    HashMap<uint64_t, Vector<IDBIndexInfo>> indexInfoMap;
+    HashMap<std::pair<IDBObjectStoreIdentifier, IDBIndexIdentifier>, IDBIndexIdentifier> indexIDMap;
+    HashSet<IDBIndexIdentifier> existingIndexIDs;
     {
         auto sql = m_sqliteDB->prepareStatement("SELECT id, name, objectStoreID, keyPath, isUnique, multiEntry FROM IndexInfo;"_s);
         if (!sql) {
@@ -849,13 +734,13 @@ std::unique_ptr<IDBDatabaseInfo> SQLiteIDBBackingStore::extractExistingDatabaseI
 
         int result = sql->step();
         while (result == SQLITE_ROW) {
-            uint64_t indexID = sql->columnInt64(0);
+            IDBIndexIdentifier indexID { static_cast<uint64_t>(sql->columnInt64(0)) };
             String indexName = sql->columnText(1);
-            uint64_t objectStoreID = sql->columnInt64(2);
+            IDBObjectStoreIdentifier objectStoreID { static_cast<uint64_t>(sql->columnInt64(2)) };
             auto keyPathBufferSpan = sql->columnBlobAsSpan(3);
 
             std::optional<IDBKeyPath> indexKeyPath;
-            if (!deserializeIDBKeyPath(keyPathBufferSpan.data(), keyPathBufferSpan.size(), indexKeyPath)) {
+            if (!deserializeIDBKeyPath(keyPathBufferSpan, indexKeyPath)) {
                 LOG_ERROR("Unable to extract key path from database");
                 return nullptr;
             }
@@ -869,25 +754,26 @@ std::unique_ptr<IDBDatabaseInfo> SQLiteIDBBackingStore::extractExistingDatabaseI
 
             auto objectStore = databaseInfo->infoForExistingObjectStore(objectStoreID);
             if (!objectStore) {
-                LOG_ERROR("Found index referring to a non-existant object store");
+                LOG_ERROR("Found index referring to a non-existent object store");
                 return nullptr;
             }
 
             if (shouldUpdateIndexID) {
-                indexIDMap.set({ objectStoreID, indexID }, ++maxIndexID);
-                indexID = maxIndexID;
+                indexIDMap.set({ objectStoreID, indexID }, IDBIndexIdentifier { ++maxIndexID });
+                indexID = IDBIndexIdentifier { maxIndexID };
+            }
+
+            if (!shouldUpdateIndexID) {
+                auto addResult = existingIndexIDs.add(indexID);
+                if (!addResult.isNewEntry) {
+                    RELEASE_LOG_ERROR(IndexedDB, "%p - SQLiteIDBBackingStore::extractExistingDatabaseInfo(): Index with the same index ID already exists", this);
+                    return nullptr;
+                }
             }
 
             auto indexInfo = IDBIndexInfo { indexID, objectStoreID, indexName, WTFMove(indexKeyPath.value()), unique, multiEntry };
-            if (!shouldUpdateIndexID) {
-                auto& indexInfos = indexInfoMap.ensure(indexID, []() -> Vector<IDBIndexInfo> {
-                    return { };
-                }).iterator->value;
-                indexInfos.append(indexInfo);
-            }
-
-            objectStore->addExistingIndex(indexInfo);
-            maxIndexID = maxIndexID < indexID ? indexID : maxIndexID;
+            objectStore->addExistingIndex(WTFMove(indexInfo));
+            maxIndexID = maxIndexID < indexID.toRawValue() ? indexID.toRawValue() : maxIndexID;
 
             result = sql->step();
         }
@@ -901,9 +787,6 @@ std::unique_ptr<IDBDatabaseInfo> SQLiteIDBBackingStore::extractExistingDatabaseI
 
     if (shouldUpdateIndexID) {
         if (!migrateIndexInfoTableForIDUpdate(indexIDMap) || !migrateIndexRecordsTableForIDUpdate(indexIDMap))
-            return nullptr;
-    } else {
-        if (!handleDuplicateIndexIDs(indexInfoMap, *databaseInfo))
             return nullptr;
     }
 
@@ -929,14 +812,12 @@ String SQLiteIDBBackingStore::decodeDatabaseName(const String& encodedName)
 
 String SQLiteIDBBackingStore::fullDatabasePathForDirectory(const String& fullDatabaseDirectory)
 {
-   // return FileSystem::pathByAppendingComponent(fullDatabaseDirectory, "IndexedDB.sqlite3"_s);
-   return nullString();
+    return FileSystem::pathByAppendingComponent(fullDatabaseDirectory, "IndexedDB.sqlite3"_s);
 }
 
 String SQLiteIDBBackingStore::fullDatabasePath() const
 {
-    //return fullDatabasePathForDirectory(m_databaseDirectory);
-    return nullString();
+    return fullDatabasePathForDirectory(m_databaseDirectory);
 }
 
 std::optional<IDBDatabaseNameAndVersion> SQLiteIDBBackingStore::databaseNameAndVersionFromFile(const String& databasePath)
@@ -981,19 +862,19 @@ IDBError SQLiteIDBBackingStore::getOrEstablishDatabaseInfo(IDBDatabaseInfo& info
     String databasePath = fullDatabasePath();
     FileSystem::makeAllDirectories(FileSystem::parentPath(databasePath));
     m_sqliteDB = makeUnique<SQLiteDatabase>();
-    if (!m_sqliteDB->open(databasePath)) {
-        LOG_ERROR("Failed to open SQLite database at path '%s'", databasePath.utf8().data());
+    if (!m_sqliteDB->open(databasePath, SQLiteDatabase::OpenMode::ReadWriteCreate, SQLiteDatabase::OpenOptions::CanSuspendWhileLocked)) {
+        RELEASE_LOG_ERROR(IndexedDB, "%p - SQLiteIDBBackingStore::getOrEstablishDatabaseInfo: Failed to open database at path '%" PUBLIC_LOG_STRING "' (%d) - %" PUBLIC_LOG_STRING, this, databasePath.utf8().data(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
         closeSQLiteDB();
     }
 
     if (!m_sqliteDB)
-        return IDBError { UnknownError, "Unable to open database file on disk"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to open database file on disk"_s };
 
     m_sqliteDB->disableThreadingChecks();
     m_sqliteDB->enableAutomaticWALTruncation();
 
     m_sqliteDB->setCollationFunction("IDBKEY"_s, [](int aLength, const void* a, int bLength, const void* b) {
-        return idbKeyCollate(aLength, a, bLength, b);
+        return idbKeyCollate(unsafeMakeSpan(static_cast<const uint8_t*>(a), aLength), unsafeMakeSpan(static_cast<const uint8_t*>(b), bLength));
     });
 
     IDBError error = ensureValidRecordsTable();
@@ -1033,7 +914,7 @@ IDBError SQLiteIDBBackingStore::getOrEstablishDatabaseInfo(IDBDatabaseInfo& info
     if (!databaseInfo) {
         LOG_ERROR("Unable to establish IDB database at path '%s'", databasePath.utf8().data());
         closeSQLiteDB();
-        return IDBError { UnknownError, "Unable to establish IDB database file"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to establish IDB database file"_s };
     }
 
     m_databaseInfo = WTFMove(databaseInfo);
@@ -1079,7 +960,7 @@ IDBError SQLiteIDBBackingStore::beginTransaction(const IDBTransactionInfo& info)
     auto addResult = m_transactions.add(info.identifier(), nullptr);
     if (!addResult.isNewEntry) {
         LOG_ERROR("Attempt to establish transaction identifier that already exists");
-        return IDBError { UnknownError, "Attempt to establish transaction identifier that already exists"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to establish transaction identifier that already exists"_s };
     }
 
     addResult.iterator->value = makeUnique<SQLiteIDBTransaction>(*this, info);
@@ -1092,7 +973,7 @@ IDBError SQLiteIDBBackingStore::beginTransaction(const IDBTransactionInfo& info)
         if (!sql
             || sql->bindText(1, String::number(info.newVersion())) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
-            error = IDBError { UnknownError, "Failed to store new database version in database"_s };
+            error = IDBError { ExceptionCode::UnknownError, "Failed to store new database version in database"_s };
         }
     }
 
@@ -1109,7 +990,7 @@ IDBError SQLiteIDBBackingStore::abortTransaction(const IDBResourceIdentifier& id
     auto transaction = m_transactions.take(identifier);
     if (!transaction) {
         LOG_ERROR("Attempt to commit a transaction that hasn't been established");
-        return IDBError { UnknownError, "Attempt to abort a transaction that hasn't been established"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to abort a transaction that hasn't been established"_s };
     }
 
     if (transaction->mode() == IDBTransactionMode::Versionchange && m_originalDatabaseInfoBeforeVersionChange)
@@ -1128,7 +1009,7 @@ IDBError SQLiteIDBBackingStore::commitTransaction(const IDBResourceIdentifier& i
     auto transaction = m_transactions.take(identifier);
     if (!transaction) {
         LOG_ERROR("Attempt to commit a transaction that hasn't been established");
-        return IDBError { UnknownError, "Attempt to commit a transaction that hasn't been established"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to commit a transaction that hasn't been established"_s };
     }
 
     auto error = transaction->commit();
@@ -1148,46 +1029,46 @@ IDBError SQLiteIDBBackingStore::commitTransaction(const IDBResourceIdentifier& i
 
 IDBError SQLiteIDBBackingStore::createObjectStore(const IDBResourceIdentifier& transactionIdentifier, const IDBObjectStoreInfo& info)
 {
-    LOG(IndexedDB, "SQLiteIDBBackingStore::createObjectStore - adding OS %s with ID %" PRIu64, info.name().utf8().data(), info.identifier());
+    LOG(IndexedDB, "SQLiteIDBBackingStore::createObjectStore - adding OS %s with ID %" PRIu64, info.name().utf8().data(), info.identifier().toRawValue());
 
     ASSERT(m_sqliteDB);
     ASSERT(m_sqliteDB->isOpen());
 
     auto* transaction = m_transactions.get(transactionIdentifier);
-    if (!transaction || !transaction->inProgress())
-        return IDBError { UnknownError, "Attempt to create an object store without an in-progress transaction"_s };
+    if (!transaction || !transaction->inProgressOrReadOnly())
+        return IDBError { ExceptionCode::UnknownError, "Attempt to create an object store without an in-progress transaction"_s };
 
     if (transaction->mode() != IDBTransactionMode::Versionchange) {
         LOG_ERROR("Attempt to create an object store in a non-version-change transaction");
-        return IDBError { UnknownError, "Attempt to create an object store in a non-version-change transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to create an object store in a non-version-change transaction"_s };
     }
 
     auto keyPathBlob = serializeIDBKeyPath(info.keyPath());
     if (!keyPathBlob) {
         LOG_ERROR("Unable to serialize IDBKeyPath to save in database for new object store");
-        return IDBError { UnknownError, "Unable to serialize IDBKeyPath to save in database for new object store"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to serialize IDBKeyPath to save in database for new object store"_s };
     }
 
     {
         auto sql = cachedStatement(SQL::CreateObjectStoreInfo, "INSERT INTO ObjectStoreInfo VALUES (?, ?, ?, ?);"_s);
         if (!sql
-            || sql->bindInt64(1, info.identifier()) != SQLITE_OK
+            || sql->bindInt64(1, info.identifier().toRawValue()) != SQLITE_OK
             || sql->bindText(2, info.name()) != SQLITE_OK
-            || sql->bindBlob(3, *keyPathBlob) != SQLITE_OK
+            || sql->bindBlob(3, keyPathBlob->span()) != SQLITE_OK
             || sql->bindInt(4, info.autoIncrement()) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
             LOG_ERROR("Could not add object store '%s' to ObjectStoreInfo table (%i) - %s", info.name().utf8().data(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Could not create object store"_s };
+            return IDBError { ExceptionCode::UnknownError, "Could not create object store"_s };
         }
     }
 
     {
         auto sql = cachedStatement(SQL::CreateObjectStoreKeyGenerator, "INSERT INTO KeyGenerators VALUES (?, 0);"_s);
         if (!sql
-            || sql->bindInt64(1, info.identifier()) != SQLITE_OK
+            || sql->bindInt64(1, info.identifier().toRawValue()) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
             LOG_ERROR("Could not seed initial key generator value for ObjectStoreInfo table (%i) - %s", m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Could not seed initial key generator value for object store"_s };
+            return IDBError { ExceptionCode::UnknownError, "Could not seed initial key generator value for object store"_s };
         }
     }
 
@@ -1196,30 +1077,30 @@ IDBError SQLiteIDBBackingStore::createObjectStore(const IDBResourceIdentifier& t
     return IDBError { };
 }
 
-IDBError SQLiteIDBBackingStore::deleteObjectStore(const IDBResourceIdentifier& transactionIdentifier, uint64_t objectStoreIdentifier)
+IDBError SQLiteIDBBackingStore::deleteObjectStore(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier)
 {
-    LOG(IndexedDB, "SQLiteIDBBackingStore::deleteObjectStore - object store %" PRIu64, objectStoreIdentifier);
+    LOG(IndexedDB, "SQLiteIDBBackingStore::deleteObjectStore - object store %" PRIu64, objectStoreIdentifier.toRawValue());
 
     ASSERT(m_sqliteDB);
     ASSERT(m_sqliteDB->isOpen());
 
     auto* transaction = m_transactions.get(transactionIdentifier);
     if (!transaction || !transaction->inProgress())
-        return IDBError { UnknownError, "Attempt to delete an object store without an in-progress transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to delete an object store without an in-progress transaction"_s };
 
     if (transaction->mode() != IDBTransactionMode::Versionchange) {
         LOG_ERROR("Attempt to delete an object store in a non-version-change transaction");
-        return IDBError { UnknownError, "Attempt to delete an object store in a non-version-change transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to delete an object store in a non-version-change transaction"_s };
     }
 
     // Delete the ObjectStore record
     {
         auto sql = cachedStatement(SQL::DeleteObjectStoreInfo, "DELETE FROM ObjectStoreInfo WHERE id = ?;"_s);
         if (!sql
-            || sql->bindInt64(1, objectStoreIdentifier) != SQLITE_OK
+            || sql->bindInt64(1, objectStoreIdentifier.toRawValue()) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
-            LOG_ERROR("Could not delete object store id %" PRIi64 " from ObjectStoreInfo table (%i) - %s", objectStoreIdentifier, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Could not delete object store"_s };
+            LOG_ERROR("Could not delete object store id %" PRIi64 " from ObjectStoreInfo table (%i) - %s", objectStoreIdentifier.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+            return IDBError { ExceptionCode::UnknownError, "Could not delete object store"_s };
         }
     }
 
@@ -1227,10 +1108,10 @@ IDBError SQLiteIDBBackingStore::deleteObjectStore(const IDBResourceIdentifier& t
     {
         auto sql = cachedStatement(SQL::DeleteObjectStoreKeyGenerator, "DELETE FROM KeyGenerators WHERE objectStoreID = ?;"_s);
         if (!sql
-            || sql->bindInt64(1, objectStoreIdentifier) != SQLITE_OK
+            || sql->bindInt64(1, objectStoreIdentifier.toRawValue()) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
             LOG_ERROR("Could not delete object store from KeyGenerators table (%i) - %s", m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Could not delete key generator for deleted object store"_s };
+            return IDBError { ExceptionCode::UnknownError, "Could not delete key generator for deleted object store"_s };
         }
     }
 
@@ -1238,10 +1119,10 @@ IDBError SQLiteIDBBackingStore::deleteObjectStore(const IDBResourceIdentifier& t
     {
         auto sql = cachedStatement(SQL::DeleteObjectStoreRecords, "DELETE FROM Records WHERE objectStoreID = ?;"_s);
         if (!sql
-            || sql->bindInt64(1, objectStoreIdentifier) != SQLITE_OK
+            || sql->bindInt64(1, objectStoreIdentifier.toRawValue()) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
-            LOG_ERROR("Could not delete records for object store %" PRIi64 " (%i) - %s", objectStoreIdentifier, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Could not delete records for deleted object store"_s };
+            LOG_ERROR("Could not delete records for object store %" PRIi64 " (%i) - %s", objectStoreIdentifier.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+            return IDBError { ExceptionCode::UnknownError, "Could not delete records for deleted object store"_s };
         }
     }
 
@@ -1249,10 +1130,10 @@ IDBError SQLiteIDBBackingStore::deleteObjectStore(const IDBResourceIdentifier& t
     {
         auto sql = cachedStatement(SQL::DeleteObjectStoreIndexInfo, "DELETE FROM IndexInfo WHERE objectStoreID = ?;"_s);
         if (!sql
-            || sql->bindInt64(1, objectStoreIdentifier) != SQLITE_OK
+            || sql->bindInt64(1, objectStoreIdentifier.toRawValue()) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
             LOG_ERROR("Could not delete index from IndexInfo table (%i) - %s", m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Could not delete IDBIndex for deleted object store"_s };
+            return IDBError { ExceptionCode::UnknownError, "Could not delete IDBIndex for deleted object store"_s };
         }
     }
 
@@ -1260,10 +1141,10 @@ IDBError SQLiteIDBBackingStore::deleteObjectStore(const IDBResourceIdentifier& t
     {
         auto sql = cachedStatement(SQL::DeleteObjectStoreIndexRecords, "DELETE FROM IndexRecords WHERE objectStoreID = ?;"_s);
         if (!sql
-            || sql->bindInt64(1, objectStoreIdentifier) != SQLITE_OK
+            || sql->bindInt64(1, objectStoreIdentifier.toRawValue()) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
             LOG_ERROR("Could not delete index records(%i) - %s", m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Could not delete IDBIndex records for deleted object store"_s };
+            return IDBError { ExceptionCode::UnknownError, "Could not delete IDBIndex records for deleted object store"_s };
         }
     }
 
@@ -1273,7 +1154,7 @@ IDBError SQLiteIDBBackingStore::deleteObjectStore(const IDBResourceIdentifier& t
         if (!sql
             || sql->step() != SQLITE_DONE) {
             LOG_ERROR("Could not delete Blob URL records(%i) - %s", m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Could not delete stored blob records for deleted object store"_s };
+            return IDBError { ExceptionCode::UnknownError, "Could not delete stored blob records for deleted object store"_s };
         }
     }
 
@@ -1287,30 +1168,30 @@ IDBError SQLiteIDBBackingStore::deleteObjectStore(const IDBResourceIdentifier& t
     return IDBError { };
 }
 
-IDBError SQLiteIDBBackingStore::renameObjectStore(const IDBResourceIdentifier& transactionIdentifier, uint64_t objectStoreIdentifier, const String& newName)
+IDBError SQLiteIDBBackingStore::renameObjectStore(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier, const String& newName)
 {
-    LOG(IndexedDB, "SQLiteIDBBackingStore::renameObjectStore - object store %" PRIu64, objectStoreIdentifier);
+    LOG(IndexedDB, "SQLiteIDBBackingStore::renameObjectStore - object store %" PRIu64, objectStoreIdentifier.toRawValue());
 
     ASSERT(m_sqliteDB);
     ASSERT(m_sqliteDB->isOpen());
 
     auto* transaction = m_transactions.get(transactionIdentifier);
     if (!transaction || !transaction->inProgress())
-        return IDBError { UnknownError, "Attempt to rename an object store without an in-progress transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to rename an object store without an in-progress transaction"_s };
 
     if (transaction->mode() != IDBTransactionMode::Versionchange) {
         LOG_ERROR("Attempt to rename an object store in a non-version-change transaction");
-        return IDBError { UnknownError, "Attempt to rename an object store in a non-version-change transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to rename an object store in a non-version-change transaction"_s };
     }
 
     {
         auto sql = cachedStatement(SQL::RenameObjectStore, "UPDATE ObjectStoreInfo SET name = ? WHERE id = ?;"_s);
         if (!sql
             || sql->bindText(1, newName) != SQLITE_OK
-            || sql->bindInt64(2, objectStoreIdentifier) != SQLITE_OK
+            || sql->bindInt64(2, objectStoreIdentifier.toRawValue()) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
-            LOG_ERROR("Could not update name for object store id %" PRIi64 " in ObjectStoreInfo table (%i) - %s", objectStoreIdentifier, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Could not rename object store"_s };
+            LOG_ERROR("Could not update name for object store id %" PRIi64 " in ObjectStoreInfo table (%i) - %s", objectStoreIdentifier.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+            return IDBError { ExceptionCode::UnknownError, "Could not rename object store"_s };
         }
     }
 
@@ -1319,131 +1200,43 @@ IDBError SQLiteIDBBackingStore::renameObjectStore(const IDBResourceIdentifier& t
     return IDBError { };
 }
 
-IDBError SQLiteIDBBackingStore::clearObjectStore(const IDBResourceIdentifier& transactionIdentifier, uint64_t objectStoreID)
+IDBError SQLiteIDBBackingStore::clearObjectStore(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreID)
 {
-    LOG(IndexedDB, "SQLiteIDBBackingStore::clearObjectStore - object store %" PRIu64, objectStoreID);
+    LOG(IndexedDB, "SQLiteIDBBackingStore::clearObjectStore - object store %" PRIu64, objectStoreID.toRawValue());
 
     ASSERT(m_sqliteDB);
     ASSERT(m_sqliteDB->isOpen());
 
     auto* transaction = m_transactions.get(transactionIdentifier);
     if (!transaction || !transaction->inProgress())
-        return IDBError { UnknownError, "Attempt to clear an object store without an in-progress transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to clear an object store without an in-progress transaction"_s };
 
     if (transaction->mode() == IDBTransactionMode::Readonly) {
         LOG_ERROR("Attempt to clear an object store in a read-only transaction");
-        return IDBError { UnknownError, "Attempt to clear an object store in a read-only transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to clear an object store in a read-only transaction"_s };
     }
 
     {
         auto sql = cachedStatement(SQL::ClearObjectStoreRecords, "DELETE FROM Records WHERE objectStoreID = ?;"_s);
         if (!sql
-            || sql->bindInt64(1, objectStoreID) != SQLITE_OK
+            || sql->bindInt64(1, objectStoreID.toRawValue()) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
-            LOG_ERROR("Could not clear records from object store id %" PRIi64 " (%i) - %s", objectStoreID, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Unable to clear object store"_s };
+            LOG_ERROR("Could not clear records from object store id %" PRIi64 " (%i) - %s", objectStoreID.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+            return IDBError { ExceptionCode::UnknownError, "Unable to clear object store"_s };
         }
     }
 
     {
         auto sql = cachedStatement(SQL::ClearObjectStoreIndexRecords, "DELETE FROM IndexRecords WHERE objectStoreID = ?;"_s);
         if (!sql
-            || sql->bindInt64(1, objectStoreID) != SQLITE_OK
+            || sql->bindInt64(1, objectStoreID.toRawValue()) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
-            LOG_ERROR("Could not delete records from index record store id %" PRIi64 " (%i) - %s", objectStoreID, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Unable to delete index records while clearing object store"_s };
+            LOG_ERROR("Could not delete records from index record store id %" PRIi64 " (%i) - %s", objectStoreID.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+            return IDBError { ExceptionCode::UnknownError, "Unable to delete index records while clearing object store"_s };
         }
     }
 
     transaction->notifyCursorsOfChanges(objectStoreID);
-
-    return IDBError { };
-}
-
-IDBError SQLiteIDBBackingStore::createIndex(const IDBResourceIdentifier& transactionIdentifier, const IDBIndexInfo& info)
-{
-    LOG(IndexedDB, "SQLiteIDBBackingStore::createIndex - ObjectStore %" PRIu64 ", Index %" PRIu64, info.objectStoreIdentifier(), info.identifier());
-    ASSERT(m_sqliteDB);
-    ASSERT(m_sqliteDB->isOpen());
-
-    auto* transaction = m_transactions.get(transactionIdentifier);
-    if (!transaction || !transaction->inProgress())
-        return IDBError { UnknownError, "Attempt to create an index without an in-progress transaction"_s };
-
-    if (transaction->mode() != IDBTransactionMode::Versionchange) {
-        LOG_ERROR("Attempt to create an index in a non-version-change transaction");
-        return IDBError { UnknownError, "Attempt to create an index in a non-version-change transaction"_s };
-    }
-
-    auto keyPathBlob = serializeIDBKeyPath(info.keyPath());
-    if (!keyPathBlob) {
-        LOG_ERROR("Unable to serialize IDBKeyPath to save in database");
-        return IDBError { UnknownError, "Unable to serialize IDBKeyPath to create index in database"_s };
-    }
-
-    {
-        auto sql = cachedStatement(SQL::CreateIndexInfo, "INSERT INTO IndexInfo VALUES (?, ?, ?, ?, ?, ?);"_s);
-        if (!sql
-            || sql->bindInt64(1, info.identifier()) != SQLITE_OK
-            || sql->bindText(2, info.name()) != SQLITE_OK
-            || sql->bindInt64(3, info.objectStoreIdentifier()) != SQLITE_OK
-            || sql->bindBlob(4, *keyPathBlob) != SQLITE_OK
-            || sql->bindInt(5, info.unique()) != SQLITE_OK
-            || sql->bindInt(6, info.multiEntry()) != SQLITE_OK
-            || sql->step() != SQLITE_DONE) {
-            LOG_ERROR("Could not add index '%s' to IndexInfo table (%i) - %s", info.name().utf8().data(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Unable to create index in database"_s };
-        }
-    }
-
-    // Write index records for any records that already exist in this object store.
-
-    auto cursor = transaction->maybeOpenBackingStoreCursor(info.objectStoreIdentifier(), 0, IDBKeyRangeData::allKeys());
-
-    if (!cursor) {
-        LOG_ERROR("Cannot open cursor to populate indexes in database");
-        return IDBError { UnknownError, "Unable to populate indexes in database"_s };
-    }
-
-    while (!cursor->currentKey().isNull()) {
-        auto& key = cursor->currentKey();
-        auto value = cursor->currentValue();
-        ThreadSafeDataBuffer valueBuffer = value.data();
-
-        ASSERT(cursor->currentRecordRowID());
-
-        auto* objectStoreInfo = infoForObjectStore(info.objectStoreIdentifier());
-        ASSERT(objectStoreInfo);
-        IDBError error = updateOneIndexForAddRecord(*objectStoreInfo, info, key, valueBuffer, cursor->currentRecordRowID());
-        if (!error.isNull()) {
-            auto sql = cachedStatement(SQL::DeleteIndexInfo, "DELETE FROM IndexInfo WHERE id = ? AND objectStoreID = ?;"_s);
-            if (!sql
-                || sql->bindInt64(1, info.identifier()) != SQLITE_OK
-                || sql->bindInt64(2, info.objectStoreIdentifier()) != SQLITE_OK
-                || sql->step() != SQLITE_DONE) {
-                LOG_ERROR("Index creation failed due to uniqueness constraint failure, but there was an error deleting the Index record from the database");
-                return IDBError { UnknownError, "Index creation failed due to uniqueness constraint failure, but there was an error deleting the Index record from the database"_s };
-            }
-
-            return error;
-        }
-
-        if (!cursor->advance(1)) {
-            LOG_ERROR("Error advancing cursor while indexing existing records for new index.");
-            return IDBError { UnknownError, "Error advancing cursor while indexing existing records for new index"_s };
-        }
-    }
-
-    ASSERT(m_databaseInfo);
-    if (!m_databaseInfo) {
-        RELEASE_LOG_ERROR(IndexedDB, "%p - SQLiteIDBBackingStore::clearObjectStore: m_databaseInfo is null", this);
-        return IDBError { UnknownError, "Database info is invalid"_s };
-    }
-
-    auto* objectStore = m_databaseInfo->infoForExistingObjectStore(info.objectStoreIdentifier());
-    ASSERT(objectStore);
-    objectStore->addExistingIndex(info);
-    m_databaseInfo->setMaxIndexID(info.identifier());
 
     return IDBError { };
 }
@@ -1455,15 +1248,15 @@ IDBError SQLiteIDBBackingStore::uncheckedHasIndexRecord(const IDBIndexInfo& info
     auto indexKeyBuffer = serializeIDBKeyData(indexKey);
     if (!indexKeyBuffer) {
         LOG_ERROR("Unable to serialize index key to be stored in the database");
-        return IDBError { UnknownError, "Unable to serialize IDBKey to check for index record in database"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to serialize IDBKey to check for index record in database"_s };
     }
 
     auto sql = cachedStatement(SQL::HasIndexRecord, "SELECT rowid FROM IndexRecords WHERE indexID = ? AND key = CAST(? AS TEXT);"_s);
     if (!sql
-        || sql->bindInt64(1, info.identifier()) != SQLITE_OK
-        || sql->bindBlob(2, *indexKeyBuffer) != SQLITE_OK) {
+        || sql->bindInt64(1, info.identifier().toRawValue()) != SQLITE_OK
+        || sql->bindBlob(2, indexKeyBuffer->span()) != SQLITE_OK) {
         LOG_ERROR("Error checking for index record in database");
-        return IDBError { UnknownError, "Error checking for index record in database"_s };
+        return IDBError { ExceptionCode::UnknownError, "Error checking for index record in database"_s };
     }
 
     int sqlResult = sql->step();
@@ -1473,7 +1266,7 @@ IDBError SQLiteIDBBackingStore::uncheckedHasIndexRecord(const IDBIndexInfo& info
     if (sqlResult != SQLITE_ROW) {
         // There was an error fetching the record from the database.
         LOG_ERROR("Could not check if key exists in index (%i) - %s", m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-        return IDBError { UnknownError, "Error checking for existence of IDBKey in index"_s };
+        return IDBError { ExceptionCode::UnknownError, "Error checking for existence of IDBKey in index"_s };
     }
 
     hasRecord = true;
@@ -1482,7 +1275,7 @@ IDBError SQLiteIDBBackingStore::uncheckedHasIndexRecord(const IDBIndexInfo& info
 
 IDBError SQLiteIDBBackingStore::uncheckedPutIndexKey(const IDBIndexInfo& info, const IDBKeyData& key, const IndexKey& indexKey, int64_t recordID)
 {
-    LOG(IndexedDB, "SQLiteIDBBackingStore::uncheckedPutIndexKey - (%" PRIu64 ") %s, %s", info.identifier(), key.loggingString().utf8().data(), indexKey.asOneKey().loggingString().utf8().data());
+    LOG(IndexedDB, "SQLiteIDBBackingStore::uncheckedPutIndexKey - (%" PRIu64 ") %s, %s", info.identifier().toRawValue(), key.loggingString().utf8().data(), indexKey.asOneKey().loggingString().utf8().data());
 
     Vector<IDBKeyData> indexKeys;
     if (info.multiEntry())
@@ -1500,7 +1293,7 @@ IDBError SQLiteIDBBackingStore::uncheckedPutIndexKey(const IDBIndexInfo& info, c
             if (!error.isNull())
                 return error;
             if (hasRecord)
-                return IDBError(ConstraintError);
+                return IDBError { ExceptionCode::ConstraintError, "Index key is not unique"_s };
         }
     }
 
@@ -1517,33 +1310,33 @@ IDBError SQLiteIDBBackingStore::uncheckedPutIndexKey(const IDBIndexInfo& info, c
     return IDBError { };
 }
 
-IDBError SQLiteIDBBackingStore::uncheckedPutIndexRecord(int64_t objectStoreID, int64_t indexID, const WebCore::IDBKeyData& keyValue, const WebCore::IDBKeyData& indexKey, int64_t recordID)
+IDBError SQLiteIDBBackingStore::uncheckedPutIndexRecord(IDBObjectStoreIdentifier objectStoreID, IDBIndexIdentifier indexID, const WebCore::IDBKeyData& keyValue, const WebCore::IDBKeyData& indexKey, int64_t recordID)
 {
     LOG(IndexedDB, "SQLiteIDBBackingStore::uncheckedPutIndexRecord - %s, %s", keyValue.loggingString().utf8().data(), indexKey.loggingString().utf8().data());
 
     auto indexKeyBuffer = serializeIDBKeyData(indexKey);
     if (!indexKeyBuffer) {
         LOG_ERROR("Unable to serialize index key to be stored in the database");
-        return IDBError { UnknownError, "Unable to serialize index key to be stored in the database"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to serialize index key to be stored in the database"_s };
     }
 
     auto valueBuffer = serializeIDBKeyData(keyValue);
     if (!valueBuffer) {
         LOG_ERROR("Unable to serialize the value to be stored in the database");
-        return IDBError { UnknownError, "Unable to serialize value to be stored in the database"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to serialize value to be stored in the database"_s };
     }
 
     {
         auto sql = cachedStatement(SQL::PutIndexRecord, "INSERT INTO IndexRecords VALUES (?, ?, CAST(? AS TEXT), CAST(? AS TEXT), ?);"_s);
         if (!sql
-            || sql->bindInt64(1, indexID) != SQLITE_OK
-            || sql->bindInt64(2, objectStoreID) != SQLITE_OK
-            || sql->bindBlob(3, *indexKeyBuffer) != SQLITE_OK
-            || sql->bindBlob(4, *valueBuffer) != SQLITE_OK
+            || sql->bindInt64(1, indexID.toRawValue()) != SQLITE_OK
+            || sql->bindInt64(2, objectStoreID.toRawValue()) != SQLITE_OK
+            || sql->bindBlob(3, indexKeyBuffer->span()) != SQLITE_OK
+            || sql->bindBlob(4, valueBuffer->span()) != SQLITE_OK
             || sql->bindInt64(5, recordID) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
-            LOG_ERROR("Could not put index record for index %" PRIi64 " in object store %" PRIi64 " in Records table (%i) - %s", indexID, objectStoreID, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Error putting index record into database"_s };
+            LOG_ERROR("Could not put index record for index %" PRIi64 " in object store %" PRIi64 " in Records table (%i) - %s", indexID.toRawValue(), objectStoreID.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+            return IDBError { ExceptionCode::UnknownError, "Error putting index record into database"_s };
         }
     }
 
@@ -1551,40 +1344,40 @@ IDBError SQLiteIDBBackingStore::uncheckedPutIndexRecord(int64_t objectStoreID, i
 }
 
 
-IDBError SQLiteIDBBackingStore::deleteIndex(const IDBResourceIdentifier& transactionIdentifier, uint64_t objectStoreIdentifier, uint64_t indexIdentifier)
+IDBError SQLiteIDBBackingStore::deleteIndex(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier, IDBIndexIdentifier indexIdentifier)
 {
-    LOG(IndexedDB, "SQLiteIDBBackingStore::deleteIndex - object store %" PRIu64, objectStoreIdentifier);
+    LOG(IndexedDB, "SQLiteIDBBackingStore::deleteIndex - object store %" PRIu64, objectStoreIdentifier.toRawValue());
 
     ASSERT(m_sqliteDB);
     ASSERT(m_sqliteDB->isOpen());
 
     auto* transaction = m_transactions.get(transactionIdentifier);
     if (!transaction || !transaction->inProgress())
-        return IDBError { UnknownError, "Attempt to delete index without an in-progress transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to delete index without an in-progress transaction"_s };
 
     if (transaction->mode() != IDBTransactionMode::Versionchange) {
         LOG_ERROR("Attempt to delete index during a non-version-change transaction");
-        return IDBError { UnknownError, "Attempt to delete index during a non-version-change transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to delete index during a non-version-change transaction"_s };
     }
 
     {
         auto sql = cachedStatement(SQL::DeleteIndexInfo, "DELETE FROM IndexInfo WHERE id = ? AND objectStoreID = ?;"_s);
         if (!sql
-            || sql->bindInt64(1, indexIdentifier) != SQLITE_OK
-            || sql->bindInt64(2, objectStoreIdentifier) != SQLITE_OK
+            || sql->bindInt64(1, indexIdentifier.toRawValue()) != SQLITE_OK
+            || sql->bindInt64(2, objectStoreIdentifier.toRawValue()) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
-            LOG_ERROR("Could not delete index id %" PRIi64 " from IndexInfo table (%i) - %s", objectStoreIdentifier, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Error deleting index from database"_s };
+            LOG_ERROR("Could not delete index id %" PRIi64 " from IndexInfo table (%i) - %s", objectStoreIdentifier.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+            return IDBError { ExceptionCode::UnknownError, "Error deleting index from database"_s };
         }
     }
 
     {
         auto sql = cachedStatement(SQL::DeleteIndexRecords, "DELETE FROM IndexRecords WHERE indexID = ?;"_s);
         if (!sql
-            || sql->bindInt64(1, indexIdentifier) != SQLITE_OK
+            || sql->bindInt64(1, indexIdentifier.toRawValue()) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
-            LOG_ERROR("Could not delete index records for index id %" PRIi64 " from IndexRecords table (%i) - %s", indexIdentifier, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Error deleting index records from database"_s };
+            LOG_ERROR("Could not delete index records for index id %" PRIi64 " from IndexRecords table (%i) - %s", indexIdentifier.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+            return IDBError { ExceptionCode::UnknownError, "Error deleting index records from database"_s };
         }
     }
 
@@ -1595,39 +1388,39 @@ IDBError SQLiteIDBBackingStore::deleteIndex(const IDBResourceIdentifier& transac
     return IDBError { };
 }
 
-IDBError SQLiteIDBBackingStore::renameIndex(const IDBResourceIdentifier& transactionIdentifier, uint64_t objectStoreIdentifier, uint64_t indexIdentifier, const String& newName)
+IDBError SQLiteIDBBackingStore::renameIndex(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier, IDBIndexIdentifier indexIdentifier, const String& newName)
 {
-    LOG(IndexedDB, "SQLiteIDBBackingStore::renameIndex - object store %" PRIu64 ", index %" PRIu64, objectStoreIdentifier, indexIdentifier);
+    LOG(IndexedDB, "SQLiteIDBBackingStore::renameIndex - object store %" PRIu64 ", index %" PRIu64, objectStoreIdentifier.toRawValue(), indexIdentifier.toRawValue());
 
     ASSERT(m_sqliteDB);
     ASSERT(m_sqliteDB->isOpen());
 
     auto* objectStoreInfo = m_databaseInfo->infoForExistingObjectStore(objectStoreIdentifier);
     if (!objectStoreInfo)
-        return IDBError { UnknownError, "Could not rename index"_s };
+        return IDBError { ExceptionCode::UnknownError, "Could not rename index"_s };
 
     auto* indexInfo = objectStoreInfo->infoForExistingIndex(indexIdentifier);
     if (!indexInfo)
-        return IDBError { UnknownError, "Could not rename index"_s };
+        return IDBError { ExceptionCode::UnknownError, "Could not rename index"_s };
 
     auto* transaction = m_transactions.get(transactionIdentifier);
     if (!transaction || !transaction->inProgress())
-        return IDBError { UnknownError, "Attempt to rename an index without an in-progress transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to rename an index without an in-progress transaction"_s };
 
     if (transaction->mode() != IDBTransactionMode::Versionchange) {
         LOG_ERROR("Attempt to rename an index in a non-version-change transaction");
-        return IDBError { UnknownError, "Attempt to rename an index in a non-version-change transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to rename an index in a non-version-change transaction"_s };
     }
 
     {
         auto sql = cachedStatement(SQL::RenameIndex, "UPDATE IndexInfo SET name = ? WHERE objectStoreID = ? AND id = ?;"_s);
         if (!sql
             || sql->bindText(1, newName) != SQLITE_OK
-            || sql->bindInt64(2, objectStoreIdentifier) != SQLITE_OK
-            || sql->bindInt64(3, indexIdentifier) != SQLITE_OK
+            || sql->bindInt64(2, objectStoreIdentifier.toRawValue()) != SQLITE_OK
+            || sql->bindInt64(3, indexIdentifier.toRawValue()) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
-            LOG_ERROR("Could not update name for index id (%" PRIi64 ", %" PRIi64 ") in IndexInfo table (%i) - %s", objectStoreIdentifier, indexIdentifier, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Could not rename index"_s };
+            LOG_ERROR("Could not update name for index id (%" PRIi64 ", %" PRIi64 ") in IndexInfo table (%i) - %s", objectStoreIdentifier.toRawValue(), indexIdentifier.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+            return IDBError { ExceptionCode::UnknownError, "Could not rename index"_s };
         }
     }
 
@@ -1636,9 +1429,9 @@ IDBError SQLiteIDBBackingStore::renameIndex(const IDBResourceIdentifier& transac
     return IDBError { };
 }
 
-IDBError SQLiteIDBBackingStore::keyExistsInObjectStore(const IDBResourceIdentifier& transactionIdentifier, uint64_t objectStoreID, const IDBKeyData& keyData, bool& keyExists)
+IDBError SQLiteIDBBackingStore::keyExistsInObjectStore(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreID, const IDBKeyData& keyData, bool& keyExists)
 {
-    LOG(IndexedDB, "SQLiteIDBBackingStore::keyExistsInObjectStore - key %s, object store %" PRIu64, keyData.loggingString().utf8().data(), objectStoreID);
+    LOG(IndexedDB, "SQLiteIDBBackingStore::keyExistsInObjectStore - key %s, object store %" PRIu64, keyData.loggingString().utf8().data(), objectStoreID.toRawValue());
 
     ASSERT(m_sqliteDB);
     ASSERT(m_sqliteDB->isOpen());
@@ -1647,19 +1440,20 @@ IDBError SQLiteIDBBackingStore::keyExistsInObjectStore(const IDBResourceIdentifi
 
     auto* transaction = m_transactions.get(transactionIdentifier);
     if (!transaction || !transaction->inProgress())
-        return IDBError { UnknownError, "Attempt to see if key exists in objectstore without an in-progress transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to see if key exists in objectstore without an in-progress transaction"_s };
 
     auto keyBuffer = serializeIDBKeyData(keyData);
     if (!keyBuffer) {
         LOG_ERROR("Unable to serialize IDBKey to check for existence in object store");
-        return IDBError { UnknownError, "Unable to serialize IDBKey to check for existence in object store"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to serialize IDBKey to check for existence in object store"_s };
     }
+
     auto sql = cachedStatement(SQL::KeyExistsInObjectStore, "SELECT key FROM Records WHERE objectStoreID = ? AND key = CAST(? AS TEXT) LIMIT 1;"_s);
     if (!sql
-        || sql->bindInt64(1, objectStoreID) != SQLITE_OK
-        || sql->bindBlob(2, *keyBuffer) != SQLITE_OK) {
-        LOG_ERROR("Could not get record from object store %" PRIi64 " from Records table (%i) - %s", objectStoreID, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-        return IDBError { UnknownError, "Unable to check for existence of IDBKey in object store"_s };
+        || sql->bindInt64(1, objectStoreID.toRawValue()) != SQLITE_OK
+        || sql->bindBlob(2, keyBuffer->span()) != SQLITE_OK) {
+        LOG_ERROR("Could not get record from object store %" PRIi64 " from Records table (%i) - %s", objectStoreID.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+        return IDBError { ExceptionCode::UnknownError, "Unable to check for existence of IDBKey in object store"_s };
     }
 
     int sqlResult = sql->step();
@@ -1669,7 +1463,7 @@ IDBError SQLiteIDBBackingStore::keyExistsInObjectStore(const IDBResourceIdentifi
     if (sqlResult != SQLITE_ROW) {
         // There was an error fetching the record from the database.
         LOG_ERROR("Could not check if key exists in object store (%i) - %s", m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-        return IDBError { UnknownError, "Error checking for existence of IDBKey in object store"_s };
+        return IDBError { ExceptionCode::UnknownError, "Error checking for existence of IDBKey in object store"_s };
     }
 
     keyExists = true;
@@ -1687,7 +1481,7 @@ IDBError SQLiteIDBBackingStore::deleteUnusedBlobFileRecords(SQLiteIDBTransaction
 
         if (!sql) {
             LOG_ERROR("Error deleting stored blobs (%i) (Could not gather unused blobURLs) - %s", m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Error deleting stored blobs"_s };
+            return IDBError { ExceptionCode::UnknownError, "Error deleting stored blobs"_s };
         }
 
         int result = sql->step();
@@ -1698,7 +1492,7 @@ IDBError SQLiteIDBBackingStore::deleteUnusedBlobFileRecords(SQLiteIDBTransaction
 
         if (result != SQLITE_DONE) {
             LOG_ERROR("Error deleting stored blobs (%i) (Could not gather unused blobURLs) - %s", m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Error deleting stored blobs"_s };
+            return IDBError { ExceptionCode::UnknownError, "Error deleting stored blobs"_s };
         }
     }
 
@@ -1709,7 +1503,7 @@ IDBError SQLiteIDBBackingStore::deleteUnusedBlobFileRecords(SQLiteIDBTransaction
         if (!sql
             || sql->step() != SQLITE_DONE) {
             LOG_ERROR("Error deleting stored blobs (%i) (Could not delete blobFile records) - %s", m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Error deleting stored blobs"_s };
+            return IDBError { ExceptionCode::UnknownError, "Error deleting stored blobs"_s };
         }
     }
 
@@ -1719,9 +1513,9 @@ IDBError SQLiteIDBBackingStore::deleteUnusedBlobFileRecords(SQLiteIDBTransaction
     return IDBError { };
 }
 
-IDBError SQLiteIDBBackingStore::deleteRecord(SQLiteIDBTransaction& transaction, int64_t objectStoreID, const IDBKeyData& keyData)
+IDBError SQLiteIDBBackingStore::deleteRecord(SQLiteIDBTransaction& transaction, IDBObjectStoreIdentifier objectStoreID, const IDBKeyData& keyData)
 {
-    LOG(IndexedDB, "SQLiteIDBBackingStore::deleteRecord - key %s, object store %" PRIu64, keyData.loggingString().utf8().data(), objectStoreID);
+    LOG(IndexedDB, "SQLiteIDBBackingStore::deleteRecord - key %s, object store %" PRIu64, keyData.loggingString().utf8().data(), objectStoreID.toRawValue());
 
     ASSERT(m_sqliteDB);
     ASSERT(m_sqliteDB->isOpen());
@@ -1732,7 +1526,7 @@ IDBError SQLiteIDBBackingStore::deleteRecord(SQLiteIDBTransaction& transaction, 
     auto keyBuffer = serializeIDBKeyData(keyData);
     if (!keyBuffer) {
         LOG_ERROR("Unable to serialize IDBKeyData to be removed from the database");
-        return IDBError { UnknownError, "Unable to serialize IDBKeyData to be removed from the database"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to serialize IDBKeyData to be removed from the database"_s };
     }
 
     // Get the record ID and value.
@@ -1742,10 +1536,10 @@ IDBError SQLiteIDBBackingStore::deleteRecord(SQLiteIDBTransaction& transaction, 
         auto sql = cachedStatement(SQL::GetObjectStoreRecord, "SELECT recordID, value FROM Records WHERE objectStoreID = ? AND key = CAST(? AS TEXT);"_s);
 
         if (!sql
-            || sql->bindInt64(1, objectStoreID) != SQLITE_OK
-            || sql->bindBlob(2, *keyBuffer) != SQLITE_OK) {
-            LOG_ERROR("Could not delete record from object store %" PRIi64 " (%i) - %s", objectStoreID, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Failed to delete record from object store"_s };
+            || sql->bindInt64(1, objectStoreID.toRawValue()) != SQLITE_OK
+            || sql->bindBlob(2, keyBuffer->span()) != SQLITE_OK) {
+            LOG_ERROR("Could not delete record from object store %" PRIi64 " (%i) - %s", objectStoreID.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+            return IDBError { ExceptionCode::UnknownError, "Failed to delete record from object store"_s };
         }
 
         int result = sql->step();
@@ -1755,8 +1549,8 @@ IDBError SQLiteIDBBackingStore::deleteRecord(SQLiteIDBTransaction& transaction, 
             return IDBError { };
 
         if (result != SQLITE_ROW) {
-            LOG_ERROR("Could not delete record from object store %" PRIi64 " (%i) (unable to fetch record ID) - %s", objectStoreID, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Failed to delete record from object store"_s };
+            LOG_ERROR("Could not delete record from object store %" PRIi64 " (%i) (unable to fetch record ID) - %s", objectStoreID.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+            return IDBError { ExceptionCode::UnknownError, "Failed to delete record from object store"_s };
         }
 
         recordID = sql->columnInt64(0);
@@ -1764,8 +1558,8 @@ IDBError SQLiteIDBBackingStore::deleteRecord(SQLiteIDBTransaction& transaction, 
     }
 
     if (recordID < 1) {
-        LOG_ERROR("Could not delete record from object store %" PRIi64 " (%i) (record ID is invalid) - %s", objectStoreID, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-        return IDBError { UnknownError, "Failed to delete record from object store"_s };
+        LOG_ERROR("Could not delete record from object store %" PRIi64 " (%i) (record ID is invalid) - %s", objectStoreID.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+        return IDBError { ExceptionCode::UnknownError, "Failed to delete record from object store"_s };
     }
 
     // Delete the blob records for this object store record.
@@ -1775,8 +1569,8 @@ IDBError SQLiteIDBBackingStore::deleteRecord(SQLiteIDBTransaction& transaction, 
         if (!sql
             || sql->bindInt64(1, recordID) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
-            LOG_ERROR("Could not delete record from object store %" PRIi64 " (%i) (Could not delete BlobRecords records) - %s", objectStoreID, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Failed to delete record from object store"_s };
+            LOG_ERROR("Could not delete record from object store %" PRIi64 " (%i) (Could not delete BlobRecords records) - %s", objectStoreID.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+            return IDBError { ExceptionCode::UnknownError, "Failed to delete record from object store"_s };
         }
     }
 
@@ -1789,11 +1583,11 @@ IDBError SQLiteIDBBackingStore::deleteRecord(SQLiteIDBTransaction& transaction, 
         auto sql = cachedStatement(SQL::DeleteObjectStoreRecord, "DELETE FROM Records WHERE objectStoreID = ? AND key = CAST(? AS TEXT);"_s);
 
         if (!sql
-            || sql->bindInt64(1, objectStoreID) != SQLITE_OK
-            || sql->bindBlob(2, *keyBuffer) != SQLITE_OK
+            || sql->bindInt64(1, objectStoreID.toRawValue()) != SQLITE_OK
+            || sql->bindBlob(2, keyBuffer->span()) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
-            LOG_ERROR("Could not delete record from object store %" PRIi64 " (%i) - %s", objectStoreID, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Failed to delete record from object store"_s };
+            LOG_ERROR("Could not delete record from object store %" PRIi64 " (%i) - %s", objectStoreID.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+            return IDBError { ExceptionCode::UnknownError, "Failed to delete record from object store"_s };
         }
     }
 
@@ -1802,31 +1596,31 @@ IDBError SQLiteIDBBackingStore::deleteRecord(SQLiteIDBTransaction& transaction, 
         auto sql = cachedStatement(SQL::DeleteObjectStoreIndexRecord, "DELETE FROM IndexRecords WHERE objectStoreID = ? AND objectStoreRecordID = ?;"_s);
 
         if (!sql
-            || sql->bindInt64(1, objectStoreID) != SQLITE_OK
+            || sql->bindInt64(1, objectStoreID.toRawValue()) != SQLITE_OK
             || sql->bindInt64(2, recordID) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
-            LOG_ERROR("Could not delete record from indexes for object store %" PRIi64 " (%i) - %s", objectStoreID, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Failed to delete index entries for object store record"_s };
+            LOG_ERROR("Could not delete record from indexes for object store %" PRIi64 " (%i) - %s", objectStoreID.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+            return IDBError { ExceptionCode::UnknownError, "Failed to delete index entries for object store record"_s };
         }
     }
 
     return IDBError { };
 }
 
-IDBError SQLiteIDBBackingStore::deleteRange(const IDBResourceIdentifier& transactionIdentifier, uint64_t objectStoreID, const IDBKeyRangeData& keyRange)
+IDBError SQLiteIDBBackingStore::deleteRange(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreID, const IDBKeyRangeData& keyRange)
 {
-    LOG(IndexedDB, "SQLiteIDBBackingStore::deleteRange - range %s, object store %" PRIu64, keyRange.loggingString().utf8().data(), objectStoreID);
+    LOG(IndexedDB, "SQLiteIDBBackingStore::deleteRange - range %s, object store %" PRIu64, keyRange.loggingString().utf8().data(), objectStoreID.toRawValue());
 
     ASSERT(m_sqliteDB);
     ASSERT(m_sqliteDB->isOpen());
 
     auto* transaction = m_transactions.get(transactionIdentifier);
     if (!transaction || !transaction->inProgress())
-        return IDBError { UnknownError, "Attempt to delete range from database without an in-progress transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to delete range from database without an in-progress transaction"_s };
 
     if (transaction->mode() == IDBTransactionMode::Readonly) {
         LOG_ERROR("Attempt to delete records from an object store in a read-only transaction");
-        return IDBError { UnknownError, "Attempt to delete records from an object store in a read-only transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to delete records from an object store in a read-only transaction"_s };
     }
 
     // If the range to delete is exactly one key we can delete it right now.
@@ -1842,10 +1636,10 @@ IDBError SQLiteIDBBackingStore::deleteRange(const IDBResourceIdentifier& transac
         return IDBError { };
     }
 
-    auto cursor = transaction->maybeOpenBackingStoreCursor(objectStoreID, 0, keyRange);
+    auto cursor = transaction->maybeOpenBackingStoreCursor(objectStoreID, std::nullopt, keyRange);
     if (!cursor) {
         LOG_ERROR("Cannot open cursor to delete range of records from the database");
-        return IDBError { UnknownError, "Cannot open cursor to delete range of records from the database"_s };
+        return IDBError { ExceptionCode::UnknownError, "Cannot open cursor to delete range of records from the database"_s };
     }
 
     Vector<IDBKeyData> keys;
@@ -1856,7 +1650,7 @@ IDBError SQLiteIDBBackingStore::deleteRange(const IDBResourceIdentifier& transac
 
     if (cursor->didError()) {
         LOG_ERROR("Cursor failed while accumulating range of records from the database");
-        return IDBError { UnknownError, "Cursor failed while accumulating range of records from the database"_s };
+        return IDBError { ExceptionCode::UnknownError, "Cursor failed while accumulating range of records from the database"_s };
     }
 
     IDBError error;
@@ -1873,28 +1667,6 @@ IDBError SQLiteIDBBackingStore::deleteRange(const IDBResourceIdentifier& transac
     return error;
 }
 
-IDBError SQLiteIDBBackingStore::updateOneIndexForAddRecord(IDBObjectStoreInfo& objectStoreInfo, const IDBIndexInfo& info, const IDBKeyData& key, const ThreadSafeDataBuffer& value, int64_t recordID)
-{
-    std::optional<IndexKey> resultIndexKey;
-    callOnIDBSerializationThreadAndWait([objectStoreInfo = objectStoreInfo.isolatedCopy(), info = info.isolatedCopy(), key = key.isolatedCopy(), value, &resultIndexKey](auto& globalObject) {
-        auto jsValue = deserializeIDBValueToJSValue(globalObject, value);
-        if (jsValue.isUndefinedOrNull())
-            return;
-
-        IndexKey indexKey;
-        generateIndexKeyForValue(globalObject, info, jsValue, indexKey, objectStoreInfo.keyPath(), key);
-        resultIndexKey = WTFMove(indexKey).isolatedCopy();
-    });
-
-    if (!resultIndexKey)
-        return IDBError { };
-
-    if (resultIndexKey->isNull())
-        return IDBError { };
-
-    return uncheckedPutIndexKey(info, key, *resultIndexKey, recordID);
-}
-
 IDBError SQLiteIDBBackingStore::updateAllIndexesForAddRecord(const IDBObjectStoreInfo& info, const IDBKeyData& key, const IndexIDToIndexKeyMap& indexKeys, int64_t recordID)
 {
     IDBError error;
@@ -1906,7 +1678,7 @@ IDBError SQLiteIDBBackingStore::updateAllIndexesForAddRecord(const IDBObjectStor
         ASSERT(indexIterator != indexMap.end());
 
         if (indexIterator == indexMap.end()) {
-            error = IDBError { InvalidStateError, "Missing index metadata"_s };
+            error = IDBError { ExceptionCode::InvalidStateError, "Missing index metadata"_s };
             break;
         }
 
@@ -1921,11 +1693,11 @@ IDBError SQLiteIDBBackingStore::updateAllIndexesForAddRecord(const IDBObjectStor
         auto sql = cachedStatement(SQL::DeleteObjectStoreIndexRecord, "DELETE FROM IndexRecords WHERE objectStoreID = ? AND objectStoreRecordID = ?;"_s);
 
         if (!sql
-            || sql->bindInt64(1, info.identifier()) != SQLITE_OK
+            || sql->bindInt64(1, info.identifier().toRawValue()) != SQLITE_OK
             || sql->bindInt64(2, recordID) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
             LOG_ERROR("Adding one Index record failed, but failed to remove all others that previously succeeded");
-            return IDBError { UnknownError, "Adding one Index record failed, but failed to remove all others that previously succeeded"_s };
+            return IDBError { ExceptionCode::UnknownError, "Adding one Index record failed, but failed to remove all others that previously succeeded"_s };
         }
     }
 
@@ -1934,7 +1706,7 @@ IDBError SQLiteIDBBackingStore::updateAllIndexesForAddRecord(const IDBObjectStor
 
 IDBError SQLiteIDBBackingStore::addRecord(const IDBResourceIdentifier& transactionIdentifier, const IDBObjectStoreInfo& objectStoreInfo, const IDBKeyData& keyData, const IndexIDToIndexKeyMap& indexKeys, const IDBValue& value)
 {
-    LOG(IndexedDB, "SQLiteIDBBackingStore::addRecord - key %s, object store %" PRIu64, keyData.loggingString().utf8().data(), objectStoreInfo.identifier());
+    LOG(IndexedDB, "SQLiteIDBBackingStore::addRecord - key %s, object store %" PRIu64, keyData.loggingString().utf8().data(), objectStoreInfo.identifier().toRawValue());
 
     ASSERT(m_sqliteDB);
     ASSERT(m_sqliteDB->isOpen());
@@ -1943,29 +1715,29 @@ IDBError SQLiteIDBBackingStore::addRecord(const IDBResourceIdentifier& transacti
 
     auto* transaction = m_transactions.get(transactionIdentifier);
     if (!transaction || !transaction->inProgress())
-        return IDBError { UnknownError, "Attempt to store a record in an object store without an in-progress transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to store a record in an object store without an in-progress transaction"_s };
 
     if (transaction->mode() == IDBTransactionMode::Readonly) {
         LOG_ERROR("Attempt to store a record in an object store in a read-only transaction");
-        return IDBError { UnknownError, "Attempt to store a record in an object store in a read-only transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to store a record in an object store in a read-only transaction"_s };
     }
 
     auto keyBuffer = serializeIDBKeyData(keyData);
     if (!keyBuffer) {
         LOG_ERROR("Unable to serialize IDBKey to be stored in an object store");
-        return IDBError { UnknownError, "Unable to serialize IDBKey to be stored in an object store"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to serialize IDBKey to be stored in an object store"_s };
     }
 
     int64_t recordID = 0;
     {
         auto sql = cachedStatement(SQL::AddObjectStoreRecord, "INSERT INTO Records VALUES (?, CAST(? AS TEXT), ?, NULL);"_s);
         if (!sql
-            || sql->bindInt64(1, objectStoreInfo.identifier()) != SQLITE_OK
-            || sql->bindBlob(2, *keyBuffer) != SQLITE_OK
+            || sql->bindInt64(1, objectStoreInfo.identifier().toRawValue()) != SQLITE_OK
+            || sql->bindBlob(2, keyBuffer->span()) != SQLITE_OK
             || sql->bindBlob(3, *value.data().data()) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
-            LOG_ERROR("Could not put record for object store %" PRIi64 " in Records table (%i) - %s", objectStoreInfo.identifier(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Unable to store record in object store"_s };
+            LOG_ERROR("Could not put record for object store %" PRIi64 " in Records table (%i) - %s", objectStoreInfo.identifier().toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+            return IDBError { ExceptionCode::UnknownError, "Unable to store record in object store"_s };
         }
 
         recordID = m_sqliteDB->lastInsertRowID();
@@ -1976,11 +1748,11 @@ IDBError SQLiteIDBBackingStore::addRecord(const IDBResourceIdentifier& transacti
     if (!error.isNull()) {
         auto sql = cachedStatement(SQL::DeleteObjectStoreRecord, "DELETE FROM Records WHERE objectStoreID = ? AND key = CAST(? AS TEXT);"_s);
         if (!sql
-            || sql->bindInt64(1, objectStoreInfo.identifier()) != SQLITE_OK
-            || sql->bindBlob(2, *keyBuffer) != SQLITE_OK
+            || sql->bindInt64(1, objectStoreInfo.identifier().toRawValue()) != SQLITE_OK
+            || sql->bindBlob(2, keyBuffer->span()) != SQLITE_OK
             || sql->step() != SQLITE_DONE) {
             LOG_ERROR("Indexing new object store record failed, but unable to remove the object store record itself");
-            return IDBError { UnknownError, "Indexing new object store record failed, but unable to remove the object store record itself"_s };
+            return IDBError { ExceptionCode::UnknownError, "Indexing new object store record failed, but unable to remove the object store record itself"_s };
         }
 
         return error;
@@ -1997,7 +1769,7 @@ IDBError SQLiteIDBBackingStore::addRecord(const IDBResourceIdentifier& transacti
                 || sql->bindText(2, url) != SQLITE_OK
                 || sql->step() != SQLITE_DONE) {
                 LOG_ERROR("Unable to record Blob record in database");
-                return IDBError { UnknownError, "Unable to record Blob record in database"_s };
+                return IDBError { ExceptionCode::UnknownError, "Unable to record Blob record in database"_s };
             }
         }
         int64_t potentialFileNameInteger = m_sqliteDB->lastInsertRowID();
@@ -2008,13 +1780,13 @@ IDBError SQLiteIDBBackingStore::addRecord(const IDBResourceIdentifier& transacti
             if (!sql
                 || sql->bindText(1, url) != SQLITE_OK) {
                 LOG_ERROR("Unable to examine Blob filenames in database");
-                return IDBError { UnknownError, "Unable to examine Blob filenames in database"_s };
+                return IDBError { ExceptionCode::UnknownError, "Unable to examine Blob filenames in database"_s };
             }
 
             int result = sql->step();
             if (result != SQLITE_ROW && result != SQLITE_DONE) {
                 LOG_ERROR("Unable to examine Blob filenames in database");
-                return IDBError { UnknownError, "Unable to examine Blob filenames in database"_s };
+                return IDBError { ExceptionCode::UnknownError, "Unable to examine Blob filenames in database"_s };
             }
 
             if (result == SQLITE_ROW)
@@ -2022,7 +1794,7 @@ IDBError SQLiteIDBBackingStore::addRecord(const IDBResourceIdentifier& transacti
         }
 
         // We don't already have a file for this blobURL, so commit our file as a unique filename
-        auto storedFilename = makeString(potentialFileNameInteger, ".blob");
+        auto storedFilename = makeString(potentialFileNameInteger, ".blob"_s);
         {
             auto sql = cachedStatement(SQL::AddBlobFilename, "INSERT INTO BlobFiles VALUES (?, ?);"_s);
             if (!sql
@@ -2030,7 +1802,7 @@ IDBError SQLiteIDBBackingStore::addRecord(const IDBResourceIdentifier& transacti
                 || sql->bindText(2, storedFilename) != SQLITE_OK
                 || sql->step() != SQLITE_DONE) {
                 LOG_ERROR("Unable to record Blob file record in database");
-                return IDBError { UnknownError, "Unable to record Blob file record in database"_s };
+                return IDBError { ExceptionCode::UnknownError, "Unable to record Blob file record in database"_s };
             }
         }
 
@@ -2052,7 +1824,7 @@ IDBError SQLiteIDBBackingStore::getBlobRecordsForObjectStoreRecord(int64_t objec
         if (!sql
             || sql->bindInt64(1, objectStoreRecord) != SQLITE_OK) {
             LOG_ERROR("Could not prepare statement to fetch blob URLs for object store record (%i) - %s", m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Failed to look up blobURL records in object store by key range"_s };
+            return IDBError { ExceptionCode::UnknownError, "Failed to look up blobURL records in object store by key range"_s };
         }
 
         int sqlResult = sql->step();
@@ -2068,7 +1840,7 @@ IDBError SQLiteIDBBackingStore::getBlobRecordsForObjectStoreRecord(int64_t objec
 
         if (sqlResult != SQLITE_DONE) {
             LOG_ERROR("Could not fetch blob URLs for object store record (%i) - %s", m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Failed to look up blobURL records in object store by key range"_s };
+            return IDBError { ExceptionCode::UnknownError, "Failed to look up blobURL records in object store by key range"_s };
         }
     }
 
@@ -2078,12 +1850,12 @@ IDBError SQLiteIDBBackingStore::getBlobRecordsForObjectStoreRecord(int64_t objec
         if (!sql
             || sql->bindText(1, blobURL) != SQLITE_OK) {
             LOG_ERROR("Could not prepare statement to fetch blob filename for object store record (%i) - %s", m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Failed to look up blobURL records in object store by key range"_s };
+            return IDBError { ExceptionCode::UnknownError, "Failed to look up blobURL records in object store by key range"_s };
         }
 
         if (sql->step() != SQLITE_ROW) {
             LOG_ERROR("Entry for blob filename for blob url %s does not exist (%i) - %s", blobURL.utf8().data(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Failed to look up blobURL records in object store by key range"_s };
+            return IDBError { ExceptionCode::UnknownError, "Failed to look up blobURL records in object store by key range"_s };
         }
 
         blobURLs.append(blobURL);
@@ -2094,20 +1866,20 @@ IDBError SQLiteIDBBackingStore::getBlobRecordsForObjectStoreRecord(int64_t objec
     return IDBError { };
 }
 
-IDBError SQLiteIDBBackingStore::getRecord(const IDBResourceIdentifier& transactionIdentifier, uint64_t objectStoreID, const IDBKeyRangeData& keyRange, IDBGetRecordDataType type, IDBGetResult& resultValue)
+IDBError SQLiteIDBBackingStore::getRecord(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreID, const IDBKeyRangeData& keyRange, IDBGetRecordDataType type, IDBGetResult& resultValue)
 {
-    LOG(IndexedDB, "SQLiteIDBBackingStore::getRecord - key range %s, object store %" PRIu64, keyRange.loggingString().utf8().data(), objectStoreID);
+    LOG(IndexedDB, "SQLiteIDBBackingStore::getRecord - key range %s, object store %" PRIu64, keyRange.loggingString().utf8().data(), objectStoreID.toRawValue());
 
     ASSERT(m_sqliteDB);
     ASSERT(m_sqliteDB->isOpen());
 
     auto* transaction = m_transactions.get(transactionIdentifier);
-    if (!transaction || !transaction->inProgress())
-        return IDBError { UnknownError, "Attempt to get a record from database without an in-progress transaction"_s };
+    if (!transaction || !transaction->inProgressOrReadOnly())
+        return IDBError { ExceptionCode::UnknownError, "Attempt to get a record from database without an in-progress transaction"_s };
 
     auto* objectStoreInfo = infoForObjectStore(objectStoreID);
     if (!objectStoreInfo)
-        return IDBError { InvalidStateError, "Object store cannot be found in the backing store"_s };
+        return IDBError { ExceptionCode::InvalidStateError, "Object store cannot be found in the database"_s };
 
     auto key = keyRange.lowerKey;
     if (key.isNull())
@@ -2115,7 +1887,7 @@ IDBError SQLiteIDBBackingStore::getRecord(const IDBResourceIdentifier& transacti
     auto lowerBuffer = serializeIDBKeyData(key);
     if (!lowerBuffer) {
         LOG_ERROR("Unable to serialize lower IDBKey in lookup range");
-        return IDBError { UnknownError, "Unable to serialize lower IDBKey in lookup range"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to serialize lower IDBKey in lookup range"_s };
     }
 
     key = keyRange.upperKey;
@@ -2124,7 +1896,7 @@ IDBError SQLiteIDBBackingStore::getRecord(const IDBResourceIdentifier& transacti
     auto upperBuffer = serializeIDBKeyData(key);
     if (!upperBuffer) {
         LOG_ERROR("Unable to serialize upper IDBKey in lookup range");
-        return IDBError { UnknownError, "Unable to serialize upper IDBKey in lookup range"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to serialize upper IDBKey in lookup range"_s };
     }
 
     int64_t recordID = 0;
@@ -2161,11 +1933,11 @@ IDBError SQLiteIDBBackingStore::getRecord(const IDBResourceIdentifier& transacti
         }
 
         if (!sql
-            || sql->bindInt64(1, objectStoreID) != SQLITE_OK
-            || sql->bindBlob(2, *lowerBuffer) != SQLITE_OK
-            || sql->bindBlob(3, *upperBuffer) != SQLITE_OK) {
-            LOG_ERROR("Could not get key range record from object store %" PRIi64 " from Records table (%i) - %s", objectStoreID, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Failed to look up record in object store by key range"_s };
+            || sql->bindInt64(1, objectStoreID.toRawValue()) != SQLITE_OK
+            || sql->bindBlob(2, lowerBuffer->span()) != SQLITE_OK
+            || sql->bindBlob(3, upperBuffer->span()) != SQLITE_OK) {
+            LOG_ERROR("Could not get key range record from object store %" PRIi64 " from Records table (%i) - %s", objectStoreID.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+            return IDBError { ExceptionCode::UnknownError, "Failed to look up record in object store by key range"_s };
         }
 
         int sqlResult = sql->step();
@@ -2176,8 +1948,8 @@ IDBError SQLiteIDBBackingStore::getRecord(const IDBResourceIdentifier& transacti
         }
         if (sqlResult != SQLITE_ROW) {
             // There was an error fetching the record from the database.
-            LOG_ERROR("Could not get record from object store %" PRIi64 " from Records table (%i) - %s", objectStoreID, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Error looking up record in object store by key range"_s };
+            LOG_ERROR("Could not get record from object store %" PRIi64 " from Records table (%i) - %s", objectStoreID.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+            return IDBError { ExceptionCode::UnknownError, "Error looking up record in object store by key range"_s };
         }
 
         keyResultBuffer = ThreadSafeDataBuffer::create(sql->columnBlob(0));
@@ -2191,13 +1963,13 @@ IDBError SQLiteIDBBackingStore::getRecord(const IDBResourceIdentifier& transacti
     auto* keyVector = keyResultBuffer.data();
     if (!keyVector) {
         LOG_ERROR("Unable to deserialize key data from database for IDBObjectStore");
-        return IDBError { UnknownError, "Error extracting key data from database executing IDBObjectStore get"_s };
+        return IDBError { ExceptionCode::UnknownError, "Error extracting key data from database executing IDBObjectStore get"_s };
     }
 
     IDBKeyData keyData;
-    if (!deserializeIDBKeyData(keyVector->data(), keyVector->size(), keyData)) {
+    if (!deserializeIDBKeyData(keyVector->span(), keyData)) {
         LOG_ERROR("Unable to deserialize key data from database for IDBObjectStore");
-        return IDBError { UnknownError, "Error extracting key data from database executing IDBObjectStore get"_s };
+        return IDBError { ExceptionCode::UnknownError, "Error extracting key data from database executing IDBObjectStore get"_s };
     }
 
     if (type == IDBGetRecordDataType::KeyOnly) {
@@ -2255,8 +2027,8 @@ IDBError SQLiteIDBBackingStore::getAllObjectStoreRecords(const IDBResourceIdenti
     ASSERT(m_sqliteDB->isOpen());
 
     auto* transaction = m_transactions.get(transactionIdentifier);
-    if (!transaction || !transaction->inProgress())
-        return IDBError { UnknownError, "Attempt to get records from database without an in-progress transaction"_s };
+    if (!transaction || !transaction->inProgressOrReadOnly())
+        return IDBError { ExceptionCode::UnknownError, "Attempt to get records from database without an in-progress transaction"_s };
 
     auto key = getAllRecordsData.keyRangeData.lowerKey;
     if (key.isNull())
@@ -2264,7 +2036,7 @@ IDBError SQLiteIDBBackingStore::getAllObjectStoreRecords(const IDBResourceIdenti
     auto lowerBuffer = serializeIDBKeyData(key);
     if (!lowerBuffer) {
         LOG_ERROR("Unable to serialize lower IDBKey in lookup range");
-        return IDBError { UnknownError, "Unable to serialize lower IDBKey in lookup range"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to serialize lower IDBKey in lookup range"_s };
     }
 
     key = getAllRecordsData.keyRangeData.upperKey;
@@ -2273,22 +2045,21 @@ IDBError SQLiteIDBBackingStore::getAllObjectStoreRecords(const IDBResourceIdenti
     auto upperBuffer = serializeIDBKeyData(key);
     if (!upperBuffer) {
         LOG_ERROR("Unable to serialize upper IDBKey in lookup range");
-        return IDBError { UnknownError, "Unable to serialize upper IDBKey in lookup range"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to serialize upper IDBKey in lookup range"_s };
     }
 
     auto sql = cachedStatementForGetAllObjectStoreRecords(getAllRecordsData);
     if (!sql
-        || sql->bindInt64(1, getAllRecordsData.objectStoreIdentifier) != SQLITE_OK
-        || sql->bindBlob(2, *lowerBuffer) != SQLITE_OK
-        || sql->bindBlob(3, *upperBuffer) != SQLITE_OK) {
-        LOG_ERROR("Could not get key range record from object store %" PRIi64 " from Records table (%i) - %s", getAllRecordsData.objectStoreIdentifier, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-        return IDBError { UnknownError, "Failed to look up record in object store by key range"_s };
+        || sql->bindInt64(1, getAllRecordsData.objectStoreIdentifier.toRawValue()) != SQLITE_OK
+        || sql->bindBlob(2, lowerBuffer->span()) != SQLITE_OK
+        || sql->bindBlob(3, upperBuffer->span()) != SQLITE_OK) {
+        LOG_ERROR("Could not get key range record from object store %" PRIi64 " from Records table (%i) - %s", getAllRecordsData.objectStoreIdentifier.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+        return IDBError { ExceptionCode::UnknownError, "Failed to look up record in object store by key range"_s };
     }
 
     auto* objectStoreInfo = infoForObjectStore(getAllRecordsData.objectStoreIdentifier);
-    ASSERT(objectStoreInfo);
     if (!objectStoreInfo)
-        return IDBError { UnknownError, "Failed to look up IDBObjectStoreInfo from identifier"_s };
+        return IDBError { ExceptionCode::InvalidStateError, "Object store cannot be found in the database"_s };
 
     result = { getAllRecordsData.getAllType, objectStoreInfo->keyPath() };
 
@@ -2304,9 +2075,9 @@ IDBError SQLiteIDBBackingStore::getAllObjectStoreRecords(const IDBResourceIdenti
     while (sqlResult == SQLITE_ROW && returnedResults < targetResults) {
         auto keyBufferSpan = sql->columnBlobAsSpan(0);
         IDBKeyData keyData;
-        if (!deserializeIDBKeyData(keyBufferSpan.data(), keyBufferSpan.size(), keyData)) {
+        if (!deserializeIDBKeyData(keyBufferSpan, keyData)) {
             LOG_ERROR("Unable to deserialize key data from database while getting all records");
-            return IDBError { UnknownError, "Unable to deserialize key data while getting all records"_s };
+            return IDBError { ExceptionCode::UnknownError, "Unable to deserialize key data while getting all records"_s };
         }
         result.addKey(WTFMove(keyData));
 
@@ -2336,8 +2107,8 @@ IDBError SQLiteIDBBackingStore::getAllObjectStoreRecords(const IDBResourceIdenti
     }
 
     // There was an error fetching records from the database.
-    LOG_ERROR("Could not get record from object store %" PRIi64 " from Records table (%i) - %s", getAllRecordsData.objectStoreIdentifier, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-    return IDBError { UnknownError, "Error looking up record in object store by key range"_s };
+    LOG_ERROR("Could not get record from object store %" PRIi64 " from Records table (%i) - %s", getAllRecordsData.objectStoreIdentifier.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+    return IDBError { ExceptionCode::UnknownError, "Error looking up record in object store by key range"_s };
 }
 
 IDBError SQLiteIDBBackingStore::getAllIndexRecords(const IDBResourceIdentifier& transactionIdentifier, const IDBGetAllRecordsData& getAllRecordsData, IDBGetAllResult& result)
@@ -2348,22 +2119,24 @@ IDBError SQLiteIDBBackingStore::getAllIndexRecords(const IDBResourceIdentifier& 
     ASSERT(m_sqliteDB->isOpen());
 
     auto* transaction = m_transactions.get(transactionIdentifier);
-    if (!transaction || !transaction->inProgress())
-        return IDBError { UnknownError, "Attempt to get all index records from database without an in-progress transaction"_s };
+    if (!transaction || !transaction->inProgressOrReadOnly())
+        return IDBError { ExceptionCode::UnknownError, "Attempt to get all index records from database without an in-progress transaction"_s };
 
     auto cursor = transaction->maybeOpenBackingStoreCursor(getAllRecordsData.objectStoreIdentifier, getAllRecordsData.indexIdentifier, getAllRecordsData.keyRangeData);
     if (!cursor) {
         LOG_ERROR("Cannot open cursor to perform index gets in database");
-        return IDBError { UnknownError, "Cannot open cursor to perform index gets in database"_s };
+        return IDBError { ExceptionCode::UnknownError, "Cannot open cursor to perform index gets in database"_s };
     }
 
     if (cursor->didError()) {
         LOG_ERROR("Cursor failed while looking up index records in database");
-        return IDBError { UnknownError, "Cursor failed while looking up index records in database"_s };
+        return IDBError { ExceptionCode::UnknownError, "Cursor failed while looking up index records in database"_s };
     }
 
     auto* objectStoreInfo = infoForObjectStore(getAllRecordsData.objectStoreIdentifier);
-    ASSERT(objectStoreInfo);
+    if (!objectStoreInfo)
+        return IDBError { ExceptionCode::InvalidStateError, "Object store cannot be found in the database"_s };
+
     result = { getAllRecordsData.getAllType, objectStoreInfo->keyPath() };
 
     uint32_t currentCount = 0;
@@ -2382,13 +2155,13 @@ IDBError SQLiteIDBBackingStore::getAllIndexRecords(const IDBResourceIdentifier& 
 
     if (cursor->didError()) {
         LOG_ERROR("Cursor failed while looking up index records in database");
-        return IDBError { UnknownError, "Cursor failed while looking up index records in database"_s };
+        return IDBError { ExceptionCode::UnknownError, "Cursor failed while looking up index records in database"_s };
     }
 
     return IDBError { };
 }
 
-IDBError SQLiteIDBBackingStore::getIndexRecord(const IDBResourceIdentifier& transactionIdentifier, uint64_t objectStoreID, uint64_t indexID, IndexedDB::IndexRecordType type, const IDBKeyRangeData& range, IDBGetResult& getResult)
+IDBError SQLiteIDBBackingStore::getIndexRecord(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreID, IDBIndexIdentifier indexID, IndexedDB::IndexRecordType type, const IDBKeyRangeData& range, IDBGetResult& getResult)
 {
     LOG(IndexedDB, "SQLiteIDBBackingStore::getIndexRecord - %s", range.loggingString().utf8().data());
 
@@ -2396,8 +2169,8 @@ IDBError SQLiteIDBBackingStore::getIndexRecord(const IDBResourceIdentifier& tran
     ASSERT(m_sqliteDB->isOpen());
 
     auto* transaction = m_transactions.get(transactionIdentifier);
-    if (!transaction || !transaction->inProgress())
-        return IDBError { UnknownError, "Attempt to get an index record from database without an in-progress transaction"_s };
+    if (!transaction || !transaction->inProgressOrReadOnly())
+        return IDBError { ExceptionCode::UnknownError, "Attempt to get an index record from database without an in-progress transaction"_s };
 
     if (range.isExactlyOneKey())
         return uncheckedGetIndexRecordForOneKey(indexID, objectStoreID, type, range.lowerKey, getResult);
@@ -2405,12 +2178,12 @@ IDBError SQLiteIDBBackingStore::getIndexRecord(const IDBResourceIdentifier& tran
     auto cursor = transaction->maybeOpenBackingStoreCursor(objectStoreID, indexID, range);
     if (!cursor) {
         LOG_ERROR("Cannot open cursor to perform index get in database");
-        return IDBError { UnknownError, "Cannot open cursor to perform index get in database"_s };
+        return IDBError { ExceptionCode::UnknownError, "Cannot open cursor to perform index get in database"_s };
     }
 
     if (cursor->didError()) {
         LOG_ERROR("Cursor failed while looking up index record in database");
-        return IDBError { UnknownError, "Cursor failed while looking up index record in database"_s };
+        return IDBError { ExceptionCode::UnknownError, "Cursor failed while looking up index record in database"_s };
     }
 
     if (cursor->didComplete())
@@ -2428,7 +2201,7 @@ IDBError SQLiteIDBBackingStore::getIndexRecord(const IDBResourceIdentifier& tran
     return IDBError { };
 }
 
-IDBError SQLiteIDBBackingStore::uncheckedGetIndexRecordForOneKey(int64_t indexID, int64_t objectStoreID, IndexedDB::IndexRecordType type, const IDBKeyData& key, IDBGetResult& getResult)
+IDBError SQLiteIDBBackingStore::uncheckedGetIndexRecordForOneKey(IDBIndexIdentifier indexID, IDBObjectStoreIdentifier objectStoreID, IndexedDB::IndexRecordType type, const IDBKeyData& key, IDBGetResult& getResult)
 {
     LOG(IndexedDB, "SQLiteIDBBackingStore::uncheckedGetIndexRecordForOneKey");
 
@@ -2437,22 +2210,22 @@ IDBError SQLiteIDBBackingStore::uncheckedGetIndexRecordForOneKey(int64_t indexID
     auto buffer = serializeIDBKeyData(key);
     if (!buffer) {
         LOG_ERROR("Unable to serialize IDBKey to look up one index record");
-        return IDBError { UnknownError, "Unable to serialize IDBKey to look up one index record"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to serialize IDBKey to look up one index record"_s };
     }
 
     auto sql = cachedStatement(SQL::GetIndexRecordForOneKey, "SELECT IndexRecords.value, Records.value, Records.recordID FROM Records INNER JOIN IndexRecords ON Records.objectStoreID = IndexRecords.objectStoreID AND Records.recordID = IndexRecords.objectStoreRecordID WHERE IndexRecords.indexID = ? AND IndexRecords.key = CAST(? AS TEXT) ORDER BY IndexRecords.key, IndexRecords.value"_s);
 
     if (!sql
-        || sql->bindInt64(1, indexID) != SQLITE_OK
-        || sql->bindBlob(2, *buffer) != SQLITE_OK) {
+        || sql->bindInt64(1, indexID.toRawValue()) != SQLITE_OK
+        || sql->bindBlob(2, buffer->span()) != SQLITE_OK) {
         LOG_ERROR("Unable to lookup index record in database");
-        return IDBError { UnknownError, "Unable to lookup index record in database"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to lookup index record in database"_s };
     }
 
     int result = sql->step();
     if (result != SQLITE_ROW && result != SQLITE_DONE) {
         LOG_ERROR("Unable to lookup index record in database");
-        return IDBError { UnknownError, "Unable to lookup index record in database"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to lookup index record in database"_s };
     }
 
     if (result == SQLITE_DONE)
@@ -2461,9 +2234,9 @@ IDBError SQLiteIDBBackingStore::uncheckedGetIndexRecordForOneKey(int64_t indexID
     IDBKeyData objectStoreKey;
     auto keySpan = sql->columnBlobAsSpan(0);
 
-    if (!deserializeIDBKeyData(keySpan.data(), keySpan.size(), objectStoreKey)) {
+    if (!deserializeIDBKeyData(keySpan, objectStoreKey)) {
         LOG_ERROR("Unable to deserialize key looking up index record in database");
-        return IDBError { UnknownError, "Unable to deserialize key looking up index record in database"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to deserialize key looking up index record in database"_s };
     }
 
     if (type == IndexedDB::IndexRecordType::Key) {
@@ -2486,15 +2259,15 @@ IDBError SQLiteIDBBackingStore::uncheckedGetIndexRecordForOneKey(int64_t indexID
     return IDBError { };
 }
 
-IDBError SQLiteIDBBackingStore::getCount(const IDBResourceIdentifier& transactionIdentifier, uint64_t objectStoreIdentifier, uint64_t indexIdentifier, const IDBKeyRangeData& range, uint64_t& outCount)
+IDBError SQLiteIDBBackingStore::getCount(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier, std::optional<IDBIndexIdentifier> indexIdentifier, const IDBKeyRangeData& range, uint64_t& outCount)
 {
-    LOG(IndexedDB, "SQLiteIDBBackingStore::getCount - object store %" PRIu64, objectStoreIdentifier);
+    LOG(IndexedDB, "SQLiteIDBBackingStore::getCount - object store %" PRIu64, objectStoreIdentifier.toRawValue());
     ASSERT(m_sqliteDB);
     ASSERT(m_sqliteDB->isOpen());
 
     auto* transaction = m_transactions.get(transactionIdentifier);
-    if (!transaction || !transaction->inProgress())
-        return IDBError { UnknownError, "Attempt to get count from database without an in-progress transaction"_s };
+    if (!transaction || !transaction->inProgressOrReadOnly())
+        return IDBError { ExceptionCode::UnknownError, "Attempt to get count from database without an in-progress transaction"_s };
 
     outCount = 0;
 
@@ -2502,14 +2275,14 @@ IDBError SQLiteIDBBackingStore::getCount(const IDBResourceIdentifier& transactio
     auto lowerBuffer = serializeIDBKeyData(lowerKey);
     if (!lowerBuffer) {
         LOG_ERROR("Unable to serialize lower IDBKey in lookup range");
-        return IDBError { UnknownError, "Unable to serialize lower IDBKey in lookup range for count operation"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to serialize lower IDBKey in lookup range for count operation"_s };
     }
 
     auto upperKey = range.upperKey.isNull() ? IDBKeyData::maximum() : range.upperKey;
     auto upperBuffer = serializeIDBKeyData(upperKey);
     if (!upperBuffer) {
         LOG_ERROR("Unable to serialize upper IDBKey in lookup range");
-        return IDBError { UnknownError, "Unable to serialize upper IDBKey in lookup range for count operation"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to serialize upper IDBKey in lookup range for count operation"_s };
     }
 
     SQLiteStatementAutoResetScope statement;
@@ -2525,11 +2298,11 @@ IDBError SQLiteIDBBackingStore::getCount(const IDBResourceIdentifier& transactio
             statement = cachedStatement(SQL::CountRecordsLowerClosedUpperClosed, "SELECT COUNT(*) FROM Records WHERE objectStoreID = ? AND key >= CAST(? AS TEXT) AND key <= CAST(? AS TEXT);"_s);
 
         if (!statement
-            || statement->bindInt64(1, objectStoreIdentifier) != SQLITE_OK
-            || statement->bindBlob(2, *lowerBuffer) != SQLITE_OK
-            || statement->bindBlob(3, *upperBuffer) != SQLITE_OK) {
-            LOG_ERROR("Could not count records in object store %" PRIi64 " from Records table (%i) - %s", objectStoreIdentifier, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Unable to count records in object store due to binding failure"_s };
+            || statement->bindInt64(1, objectStoreIdentifier.toRawValue()) != SQLITE_OK
+            || statement->bindBlob(2, lowerBuffer->span()) != SQLITE_OK
+            || statement->bindBlob(3, upperBuffer->span()) != SQLITE_OK) {
+            LOG_ERROR("Could not count records in object store %" PRIi64 " from Records table (%i) - %s", objectStoreIdentifier.toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+            return IDBError { ExceptionCode::UnknownError, "Unable to count records in object store due to binding failure"_s };
         }
     } else {
         if (range.lowerOpen && range.upperOpen)
@@ -2542,58 +2315,58 @@ IDBError SQLiteIDBBackingStore::getCount(const IDBResourceIdentifier& transactio
             statement = cachedStatement(SQL::CountIndexRecordsLowerClosedUpperClosed, "SELECT COUNT(*) FROM IndexRecords WHERE indexID = ? AND key >= CAST(? AS TEXT) AND key <= CAST(? AS TEXT);"_s);
 
         if (!statement
-            || statement->bindInt64(1, indexIdentifier) != SQLITE_OK
-            || statement->bindBlob(2, *lowerBuffer) != SQLITE_OK
-            || statement->bindBlob(3, *upperBuffer) != SQLITE_OK) {
-            LOG_ERROR("Could not count records with index %" PRIi64 " from IndexRecords table (%i) - %s", indexIdentifier, m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-            return IDBError { UnknownError, "Unable to count records for index due to binding failure"_s };
+            || statement->bindInt64(1, indexIdentifier->toRawValue()) != SQLITE_OK
+            || statement->bindBlob(2, lowerBuffer->span()) != SQLITE_OK
+            || statement->bindBlob(3, upperBuffer->span()) != SQLITE_OK) {
+            LOG_ERROR("Could not count records with index %" PRIi64 " from IndexRecords table (%i) - %s", indexIdentifier->toRawValue(), m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
+            return IDBError { ExceptionCode::UnknownError, "Unable to count records for index due to binding failure"_s };
         }
     }
 
     if (statement->step() != SQLITE_ROW)
-        return IDBError { UnknownError, "Unable to count records"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to count records"_s };
 
     outCount = statement->columnInt(0);
     return IDBError { };
 }
 
-IDBError SQLiteIDBBackingStore::uncheckedGetKeyGeneratorValue(int64_t objectStoreID, uint64_t& outValue)
+IDBError SQLiteIDBBackingStore::uncheckedGetKeyGeneratorValue(IDBObjectStoreIdentifier objectStoreID, uint64_t& outValue)
 {
     auto sql = cachedStatement(SQL::GetKeyGeneratorValue, "SELECT currentKey FROM KeyGenerators WHERE objectStoreID = ?;"_s);
     if (!sql
-        || sql->bindInt64(1, objectStoreID) != SQLITE_OK) {
+        || sql->bindInt64(1, objectStoreID.toRawValue()) != SQLITE_OK) {
         LOG_ERROR("Could not retrieve currentKey from KeyGenerators table (%i) - %s", m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-        return IDBError { UnknownError, "Error getting current key generator value from database"_s };
+        return IDBError { ExceptionCode::UnknownError, "Error getting current key generator value from database"_s };
     }
     int result = sql->step();
     if (result != SQLITE_ROW) {
         LOG_ERROR("Could not retreive key generator value for object store, but it should be there.");
-        return IDBError { UnknownError, "Error finding current key generator value in database"_s };
+        return IDBError { ExceptionCode::UnknownError, "Error finding current key generator value in database"_s };
     }
 
     int64_t value = sql->columnInt64(0);
     if (value < 0)
-        return IDBError { ConstraintError, "Current key generator value from database is invalid"_s };
+        return IDBError { ExceptionCode::ConstraintError, "Current key generator value from database is invalid"_s };
 
     outValue = value;
     return IDBError { };
 }
 
-IDBError SQLiteIDBBackingStore::uncheckedSetKeyGeneratorValue(int64_t objectStoreID, uint64_t value)
+IDBError SQLiteIDBBackingStore::uncheckedSetKeyGeneratorValue(IDBObjectStoreIdentifier objectStoreID, uint64_t value)
 {
     auto sql = cachedStatement(SQL::SetKeyGeneratorValue, "INSERT INTO KeyGenerators VALUES (?, ?);"_s);
     if (!sql
-        || sql->bindInt64(1, objectStoreID) != SQLITE_OK
+        || sql->bindInt64(1, objectStoreID.toRawValue()) != SQLITE_OK
         || sql->bindInt64(2, value) != SQLITE_OK
         || sql->step() != SQLITE_DONE) {
         LOG_ERROR("Could not update key generator value (%i) - %s", m_sqliteDB->lastError(), m_sqliteDB->lastErrorMsg());
-        return IDBError { ConstraintError, "Error storing new key generator value in database"_s };
+        return IDBError { ExceptionCode::ConstraintError, "Error storing new key generator value in database"_s };
     }
 
     return IDBError { };
 }
 
-IDBError SQLiteIDBBackingStore::generateKeyNumber(const IDBResourceIdentifier& transactionIdentifier, uint64_t objectStoreID, uint64_t& generatedKey)
+IDBError SQLiteIDBBackingStore::generateKeyNumber(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreID, uint64_t& generatedKey)
 {
     LOG(IndexedDB, "SQLiteIDBBackingStore::generateKeyNumber");
 
@@ -2602,11 +2375,11 @@ IDBError SQLiteIDBBackingStore::generateKeyNumber(const IDBResourceIdentifier& t
 
     auto* transaction = m_transactions.get(transactionIdentifier);
     if (!transaction || !transaction->inProgress())
-        return IDBError { UnknownError, "Attempt to generate key in database without an in-progress transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to generate key in database without an in-progress transaction"_s };
 
     if (transaction->mode() == IDBTransactionMode::Readonly) {
         LOG_ERROR("Attempt to generate key in a read-only transaction");
-        return IDBError { UnknownError, "Attempt to generate key in a read-only transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to generate key in a read-only transaction"_s };
     }
 
     uint64_t currentValue;
@@ -2615,33 +2388,33 @@ IDBError SQLiteIDBBackingStore::generateKeyNumber(const IDBResourceIdentifier& t
         return error;
 
     if (currentValue + 1 > maxGeneratorValue)
-        return IDBError { ConstraintError, "Cannot generate new key value over 2^53 for object store operation"_s };
+        return IDBError { ExceptionCode::ConstraintError, "Cannot generate new key value over 2^53 for object store operation"_s };
 
     generatedKey = currentValue + 1;
     return uncheckedSetKeyGeneratorValue(objectStoreID, generatedKey);
 }
 
-IDBError SQLiteIDBBackingStore::revertGeneratedKeyNumber(const IDBResourceIdentifier& transactionIdentifier, uint64_t objectStoreID, uint64_t newKeyNumber)
+IDBError SQLiteIDBBackingStore::revertGeneratedKeyNumber(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreID, uint64_t newKeyNumber)
 {
-    LOG(IndexedDB, "SQLiteIDBBackingStore::revertGeneratedKeyNumber - object store %" PRIu64 ", reverted number %" PRIu64, objectStoreID, newKeyNumber);
+    LOG(IndexedDB, "SQLiteIDBBackingStore::revertGeneratedKeyNumber - object store %" PRIu64 ", reverted number %" PRIu64, objectStoreID.toRawValue(), newKeyNumber);
 
     ASSERT(m_sqliteDB);
     ASSERT(m_sqliteDB->isOpen());
 
     auto* transaction = m_transactions.get(transactionIdentifier);
     if (!transaction || !transaction->inProgress())
-        return IDBError { UnknownError, "Attempt to revert key generator value in database without an in-progress transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to revert key generator value in database without an in-progress transaction"_s };
 
     if (transaction->mode() == IDBTransactionMode::Readonly) {
         LOG_ERROR("Attempt to revert key generator value in a read-only transaction");
-        return IDBError { UnknownError, "Attempt to revert key generator value in a read-only transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to revert key generator value in a read-only transaction"_s };
     }
 
     ASSERT(newKeyNumber);
     return uncheckedSetKeyGeneratorValue(objectStoreID, newKeyNumber - 1);
 }
 
-IDBError SQLiteIDBBackingStore::maybeUpdateKeyGeneratorNumber(const IDBResourceIdentifier& transactionIdentifier, uint64_t objectStoreID, double newKeyNumber)
+IDBError SQLiteIDBBackingStore::maybeUpdateKeyGeneratorNumber(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreID, double newKeyNumber)
 {
     LOG(IndexedDB, "SQLiteIDBBackingStore::maybeUpdateKeyGeneratorNumber");
 
@@ -2650,11 +2423,11 @@ IDBError SQLiteIDBBackingStore::maybeUpdateKeyGeneratorNumber(const IDBResourceI
 
     auto* transaction = m_transactions.get(transactionIdentifier);
     if (!transaction || !transaction->inProgress())
-        return IDBError { UnknownError, "Attempt to update key generator value in database without an in-progress transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to update key generator value in database without an in-progress transaction"_s };
 
     if (transaction->mode() == IDBTransactionMode::Readonly) {
         LOG_ERROR("Attempt to update key generator value in a read-only transaction");
-        return IDBError { UnknownError, "Attempt to update key generator value in a read-only transaction"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to update key generator value in a read-only transaction"_s };
     }
 
     uint64_t currentValue;
@@ -2674,13 +2447,13 @@ IDBError SQLiteIDBBackingStore::openCursor(const IDBResourceIdentifier& transact
     ASSERT(m_sqliteDB->isOpen());
 
     auto* transaction = m_transactions.get(transactionIdentifier);
-    if (!transaction || !transaction->inProgress())
-        return IDBError { UnknownError, "Attempt to open a cursor in database without an in-progress transaction"_s };
+    if (!transaction || !transaction->inProgressOrReadOnly())
+        return IDBError { ExceptionCode::UnknownError, "Attempt to open a cursor in database without an in-progress transaction"_s };
 
     auto* cursor = transaction->maybeOpenCursor(info);
     if (!cursor) {
         LOG_ERROR("Unable to open cursor");
-        return IDBError { UnknownError, "Unable to open cursor"_s };
+        return IDBError { ExceptionCode::UnknownError, "Unable to open cursor"_s };
     }
 
     m_cursors.set(cursor->identifier(), cursor);
@@ -2701,13 +2474,13 @@ IDBError SQLiteIDBBackingStore::iterateCursor(const IDBResourceIdentifier& trans
     auto* cursor = m_cursors.get(cursorIdentifier);
     if (!cursor) {
         LOG_ERROR("Attempt to iterate a cursor that doesn't exist");
-        return IDBError { UnknownError, "Attempt to iterate a cursor that doesn't exist"_s };
+        return IDBError { ExceptionCode::UnknownError, "Attempt to iterate a cursor that doesn't exist"_s };
     }
 
     ASSERT_UNUSED(transactionIdentifier, cursor->transaction()->transactionIdentifier() == transactionIdentifier);
 
-    if (!cursor->transaction() || !cursor->transaction()->inProgress())
-        return IDBError { UnknownError, "Attempt to iterate a cursor without an in-progress transaction"_s };
+    if (!cursor->transaction() || !cursor->transaction()->inProgressOrReadOnly())
+        return IDBError { ExceptionCode::UnknownError, "Attempt to iterate a cursor without an in-progress transaction"_s };
 
     auto key = data.keyData;
     auto primaryKey = data.primaryKeyData;
@@ -2716,7 +2489,7 @@ IDBError SQLiteIDBBackingStore::iterateCursor(const IDBResourceIdentifier& trans
     if (key.isValid()) {
         if (!cursor->iterate(key, primaryKey)) {
             LOG_ERROR("Attempt to iterate cursor failed");
-            return IDBError { UnknownError, "Attempt to iterate cursor failed"_s };
+            return IDBError { ExceptionCode::UnknownError, "Attempt to iterate cursor failed"_s };
         }
     } else {
         ASSERT(!primaryKey.isValid());
@@ -2724,7 +2497,7 @@ IDBError SQLiteIDBBackingStore::iterateCursor(const IDBResourceIdentifier& trans
             count = 1;
         if (!cursor->advance(count)) {
             LOG_ERROR("Attempt to advance cursor failed");
-            return IDBError { UnknownError, "Attempt to advance cursor failed"_s };
+            return IDBError { ExceptionCode::UnknownError, "Attempt to advance cursor failed"_s };
         }
     }
 
@@ -2742,7 +2515,7 @@ IDBError SQLiteIDBBackingStore::iterateCursor(const IDBResourceIdentifier& trans
     return IDBError { };
 }
 
-IDBObjectStoreInfo* SQLiteIDBBackingStore::infoForObjectStore(uint64_t objectStoreIdentifier)
+IDBObjectStoreInfo* SQLiteIDBBackingStore::infoForObjectStore(IDBObjectStoreIdentifier objectStoreIdentifier)
 {
     ASSERT(m_databaseInfo);
     return m_databaseInfo->infoForExistingObjectStore(objectStoreIdentifier);
@@ -2842,6 +2615,102 @@ void SQLiteIDBBackingStore::handleLowMemoryWarning()
 {
     if (m_sqliteDB)
         m_sqliteDB->releaseMemory();
+}
+
+IDBError SQLiteIDBBackingStore::addIndex(const IDBResourceIdentifier& transactionIdentifier, const IDBIndexInfo& indexInfo)
+{
+    if (!m_sqliteDB || !m_sqliteDB->isOpen())
+        return IDBError { ExceptionCode::UnknownError, "Database connection is closed."_s };
+
+    auto* transaction = m_transactions.get(transactionIdentifier);
+    if (!transaction || !transaction->inProgress())
+        return IDBError { ExceptionCode::UnknownError, "Transaction is not in progress."_s };
+
+    if (transaction->mode() != IDBTransactionMode::Versionchange)
+        return IDBError { ExceptionCode::UnknownError, "Transaction is not in versionchange mode."_s };
+
+    if (!m_databaseInfo) {
+        RELEASE_LOG_ERROR(IndexedDB, "%p - SQLiteIDBBackingStore::addIndex: m_databaseInfo is null", this);
+        return IDBError { ExceptionCode::UnknownError, "Database info is invalid."_s };
+    }
+
+    auto* objectStore = m_databaseInfo->infoForExistingObjectStore(indexInfo.objectStoreIdentifier());
+    if (!objectStore) {
+        RELEASE_LOG_ERROR(IndexedDB, "%p - SQLiteIDBBackingStore::addIndex: object store cannot be found in database", this);
+        return IDBError { ExceptionCode::UnknownError, "Object store cannot be found in the database."_s };
+    }
+    auto keyPathBlob = serializeIDBKeyPath(indexInfo.keyPath());
+    if (!keyPathBlob)
+        return IDBError { ExceptionCode::UnknownError, "Failed to serialize IDBKeyPath to create index in database."_s };
+
+    {
+        auto sql = cachedStatement(SQL::CreateIndexInfo, "INSERT INTO IndexInfo VALUES (?, ?, ?, ?, ?, ?);"_s);
+        if (!sql
+            || sql->bindInt64(1, indexInfo.identifier().toRawValue()) != SQLITE_OK
+            || sql->bindText(2, indexInfo.name()) != SQLITE_OK
+            || sql->bindInt64(3, indexInfo.objectStoreIdentifier().toRawValue()) != SQLITE_OK
+            || sql->bindBlob(4, keyPathBlob->span()) != SQLITE_OK
+            || sql->bindInt(5, indexInfo.unique()) != SQLITE_OK
+            || sql->bindInt(6, indexInfo.multiEntry()) != SQLITE_OK
+            || sql->step() != SQLITE_DONE)
+            return IDBError { ExceptionCode::UnknownError, "Failed to create index in database."_s };
+    }
+
+    objectStore->addExistingIndex(indexInfo);
+    m_databaseInfo->setMaxIndexID(indexInfo.identifier().toRawValue());
+
+    return IDBError { };
+}
+
+void SQLiteIDBBackingStore::revertAddIndex(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier, IDBIndexIdentifier indexIdentifier)
+{
+    deleteIndex(transactionIdentifier, objectStoreIdentifier, indexIdentifier);
+}
+
+IDBError SQLiteIDBBackingStore::updateIndexRecordsWithIndexKey(const IDBResourceIdentifier& transactionIdentifier, const IDBIndexInfo& indexInfo, const IDBKeyData& key, const IndexKey& indexKey, std::optional<int64_t> recordID)
+{
+    if (!m_sqliteDB || !m_sqliteDB->isOpen())
+        return IDBError { ExceptionCode::UnknownError, "Database connection is closed."_s };
+
+    auto* transaction = m_transactions.get(transactionIdentifier);
+    if (!transaction || !transaction->inProgress())
+        return IDBError { ExceptionCode::UnknownError, "Transaction is not in progress."_s };
+
+    if (!recordID)
+        return IDBError { ExceptionCode::UnknownError, "Record ID is invalid."_s };
+
+    if (indexKey.isNull())
+        return IDBError { };
+
+    return uncheckedPutIndexKey(indexInfo, key, indexKey, *recordID);
+}
+
+void SQLiteIDBBackingStore::forEachObjectStoreRecord(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier, Function<void(RecordOrError&&)>&& apply)
+{
+    auto* transaction = m_transactions.get(transactionIdentifier);
+    if (!transaction || !transaction->inProgress()) {
+        IDBError error { ExceptionCode::UnknownError, "Cannot iterate object store records without in-progress transaction"_s };
+        apply(makeUnexpected(WTFMove(error)));
+        return;
+    }
+
+    auto cursor = transaction->maybeOpenBackingStoreCursor(objectStoreIdentifier, std::nullopt, IDBKeyRangeData::allKeys());
+    if (!cursor) {
+        IDBError error { ExceptionCode::UnknownError, "Failed to create object store cursor"_s };
+        apply(makeUnexpected(WTFMove(error)));
+        return;
+    }
+
+    while (!cursor->currentKey().isNull()) {
+        ASSERT(cursor->currentRecordRowID());
+        apply(ObjectStoreRecord { cursor->currentKey(), cursor->currentValue(), cursor->currentRecordRowID() });
+        if (cursor->advance(1))
+            continue;
+
+        IDBError error { ExceptionCode::UnknownError, "Error advancing cursor when iterating object store records"_s };
+        apply(makeUnexpected(WTFMove(error)));
+        return;
+    }
 }
 
 #undef TABLE_SCHEMA_PREFIX

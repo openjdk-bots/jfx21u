@@ -27,6 +27,7 @@
 
 #if ENABLE(WEB_AUTHN)
 
+#include "AuthenticationResponseJSON.h"
 #include "AuthenticatorResponse.h"
 #include <wtf/RetainPtr.h>
 #include <wtf/spi/cocoa/SecuritySPI.h>
@@ -52,6 +53,8 @@ public:
     const String& group() const { return m_group; }
     bool synchronizable() const { return m_synchronizable; }
     LAContext * laContext() const { return m_laContext.get(); }
+    RefPtr<ArrayBuffer> largeBlob() const { return m_largeBlob; }
+    const String& accessGroup() const { return m_accessGroup; }
 
     WEBCORE_EXPORT void setAuthenticatorData(Vector<uint8_t>&&);
     void setSignature(Ref<ArrayBuffer>&& signature) { m_signature = WTFMove(signature); }
@@ -61,6 +64,10 @@ public:
     void setGroup(const String& group) { m_group = group; }
     void setSynchronizable(bool synchronizable) { m_synchronizable = synchronizable; }
     void setLAContext(LAContext *context) { m_laContext = context; }
+    void setLargeBlob(Ref<ArrayBuffer>&& largeBlob) { m_largeBlob = WTFMove(largeBlob); }
+    void setAccessGroup(const String& accessGroup) { m_accessGroup = accessGroup; }
+
+    AuthenticationResponseJSON::AuthenticatorAssertionResponseJSON toJSON();
 
 private:
     AuthenticatorAssertionResponse(Ref<ArrayBuffer>&&, Ref<ArrayBuffer>&&, Ref<ArrayBuffer>&&, RefPtr<ArrayBuffer>&&, AuthenticatorAttachment);
@@ -71,15 +78,17 @@ private:
 
     RefPtr<ArrayBuffer> m_authenticatorData;
     RefPtr<ArrayBuffer> m_signature;
-    RefPtr<ArrayBuffer> m_userHandle;
+    const RefPtr<ArrayBuffer> m_userHandle;
 
     String m_name;
     String m_displayName;
     String m_group;
     bool m_synchronizable;
     size_t m_numberOfCredentials { 0 };
-    RetainPtr<SecAccessControlRef> m_accessControl;
+    const RetainPtr<SecAccessControlRef> m_accessControl;
     RetainPtr<LAContext> m_laContext;
+    RefPtr<ArrayBuffer> m_largeBlob;
+    String m_accessGroup;
 };
 
 } // namespace WebCore

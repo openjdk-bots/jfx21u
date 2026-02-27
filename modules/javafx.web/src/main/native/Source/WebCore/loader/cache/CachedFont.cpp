@@ -34,11 +34,17 @@
 #include "FontCustomPlatformData.h"
 #include "FontDescription.h"
 #include "FontPlatformData.h"
+#include "Logging.h"
+#include "MemoryCache.h"
 #include "SharedBuffer.h"
+#include "SubresourceLoader.h"
 #include "TextResourceDecoder.h"
-#include "TypedElementDescendantIterator.h"
+#include "TrustedFonts.h"
+#include "TypedElementDescendantIteratorInlines.h"
 #include "WOFFFileFormat.h"
+#include <pal/crypto/CryptoDigest.h>
 #include <wtf/Vector.h>
+#include <wtf/text/Base64.h>
 
 namespace WebCore {
 
@@ -64,10 +70,32 @@ void CachedFont::didAddClient(CachedResourceClient& client)
         downcast<CachedFontClient>(client).fontLoaded(*this);
 }
 
+
+FontParsingPolicy CachedFont::policyForCustomFont(const Ref<SharedBuffer>& data)
+{
+    RefPtr loader = m_loader;
+    if (!loader)
+        return FontParsingPolicy::Deny;
+
+    RefPtr frame = loader->frame();
+    if (!frame)
+        return FontParsingPolicy::Deny;
+
+    return fontBinaryParsingPolicy(data->span(), frame->settings().downloadableBinaryFontTrustedTypes());
+}
+
 void CachedFont::finishLoading(const FragmentedSharedBuffer* data, const NetworkLoadMetrics& metrics)
 {
     if (data) {
-        m_data = data->makeContiguous();
+        Ref dataContiguous = data->makeContiguous();
+        m_fontParsingPolicy = policyForCustomFont(dataContiguous);
+        if (m_fontParsingPolicy == FontParsingPolicy::Deny) {
+            // SafeFontParser failed to parse font, we set a flag to signal it in CachedFontLoadRequest.h
+            m_didRefuseToParseCustomFont = true;
+            setErrorAndDeleteData();
+            return;
+        }
+        m_data = WTFMove(dataContiguous);
         setEncodedSize(m_data->size());
     } else {
         m_data = nullptr;
@@ -75,6 +103,17 @@ void CachedFont::finishLoading(const FragmentedSharedBuffer* data, const Network
     }
     setLoading(false);
     checkNotify(metrics);
+}
+
+void CachedFont::setErrorAndDeleteData()
+{
+    CachedResourceHandle protectedThis { *this };
+    setEncodedSize(0);
+    error(Status::DecodeError);
+    if (inCache())
+        MemoryCache::singleton().remove(*this);
+    if (RefPtr loader = m_loader)
+        loader->cancel();
 }
 
 void CachedFont::beginLoadIfNeeded(CachedResourceLoader& loader)
@@ -85,13 +124,13 @@ void CachedFont::beginLoadIfNeeded(CachedResourceLoader& loader)
     }
 }
 
-bool CachedFont::ensureCustomFontData(const AtomString&)
+bool CachedFont::ensureCustomFontData()
 {
     if (!m_data)
         return ensureCustomFontData(nullptr);
-    if (!m_data->isContiguous())
-        m_data = m_data->makeContiguous();
-    return ensureCustomFontData(downcast<SharedBuffer>(m_data.get()));
+    if (RefPtr data = m_data; !data->isContiguous())
+        m_data = data->makeContiguous();
+    return ensureCustomFontData(downcast<SharedBuffer>(m_data).get());
 }
 
 String CachedFont::calculateItemInCollection() const
@@ -102,36 +141,89 @@ String CachedFont::calculateItemInCollection() const
 bool CachedFont::ensureCustomFontData(SharedBuffer* data)
 {
     if (!m_fontCustomPlatformData && !errorOccurred() && !isLoading() && data) {
-        bool wrapping;
-        m_fontCustomPlatformData = createCustomFontData(*data, calculateItemInCollection(), wrapping);
-        m_hasCreatedFontDataWrappingResource = m_fontCustomPlatformData && wrapping;
+        bool wrapping = false;
+        switch (m_fontParsingPolicy) {
+        case FontParsingPolicy::Deny:
+            // This is not supposed to happen: loading should have cancelled
+            // back in finishLoading. Nevertheless, we can recover in a healthy
+            // manner.
+            setErrorAndDeleteData();
+            return false;
+
+        case FontParsingPolicy::LoadWithSystemFontParser: {
+            m_fontCustomPlatformData = createCustomFontDataSystemParser(*data, calculateItemInCollection(), wrapping);
         if (!m_fontCustomPlatformData)
+                RELEASE_LOG(Fonts, "[Font Parser] A font could not be parsed by system font parser.");
+            break;
+        }
+        case FontParsingPolicy::LoadWithSafeFontParser: {
+            m_fontCustomPlatformData = createCustomFontDataSafeFontParser(*data, calculateItemInCollection(), wrapping);
+            if (!m_fontCustomPlatformData) {
+                m_didRefuseToParseCustomFont = true;
+                RELEASE_LOG(Fonts, "[Font Parser] A font could not be parsed by safe font parser.");
+            }
+            break;
+        }
+        }
+
+        m_hasCreatedFontDataWrappingResource = m_fontCustomPlatformData && wrapping;
+        if (!m_fontCustomPlatformData) {
+            if (m_fontParsingPolicy == FontParsingPolicy::LoadWithSafeFontParser) {
+                m_didRefuseToParseCustomFont = true;
+                setErrorAndDeleteData();
+            } else
             setStatus(DecodeError);
+    }
     }
 
     return m_fontCustomPlatformData.get();
 }
 
-std::unique_ptr<FontCustomPlatformData> CachedFont::createCustomFontData(SharedBuffer& bytes, const String& itemInCollection, bool& wrapping)
+RefPtr<FontCustomPlatformData> CachedFont::createCustomFontData(SharedBuffer& bytes, const String& itemInCollection, bool& wrapping, DownloadableBinaryFontTrustedTypes trustedTypes)
 {
-    RefPtr buffer = { &bytes };
-#if PLATFORM(JAVA)
-    wrapping = false;
-#else
-    wrapping = !convertWOFFToSfntIfNecessary(buffer);
-#endif
-    return buffer ? createFontCustomPlatformData(*buffer, itemInCollection) : nullptr;
+    return createCustomFontDataWithPolicy(bytes, itemInCollection, wrapping, fontBinaryParsingPolicy(bytes.span(), trustedTypes));
 }
 
-RefPtr<Font> CachedFont::createFont(const FontDescription& fontDescription, const AtomString&, bool syntheticBold, bool syntheticItalic, const FontCreationContext& fontCreationContext)
+RefPtr<FontCustomPlatformData> CachedFont::createCustomFontDataWithPolicy(SharedBuffer& bytes, const String& itemInCollection, bool& wrapping, FontParsingPolicy policy)
+{
+    switch (policy) {
+    case FontParsingPolicy::Deny:
+        return nullptr;
+
+    case FontParsingPolicy::LoadWithSystemFontParser:
+        return createCustomFontDataSystemParser(bytes, itemInCollection, wrapping);
+
+    case FontParsingPolicy::LoadWithSafeFontParser:
+        return createCustomFontDataSafeFontParser(bytes, itemInCollection, wrapping);
+    }
+
+    RELEASE_ASSERT_NOT_REACHED();
+}
+
+RefPtr<FontCustomPlatformData> CachedFont::createCustomFontDataSystemParser(SharedBuffer& bytes, const String& itemInCollection, bool& wrapping)
+{
+    RefPtr buffer = { &bytes };
+    wrapping = !convertWOFFToSfntIfNecessary(buffer);
+    return buffer ? FontCustomPlatformData::create(*buffer, itemInCollection) : nullptr;
+}
+
+RefPtr<FontCustomPlatformData> CachedFont::createCustomFontDataSafeFontParser(SharedBuffer& bytes, const String& itemInCollection, bool& wrapping)
+{
+    RefPtr buffer = { &bytes };
+    wrapping = !convertWOFFToSfntIfNecessary(buffer);
+    return FontCustomPlatformData::createMemorySafe(*buffer, itemInCollection);
+}
+
+RefPtr<Font> CachedFont::createFont(const FontDescription& fontDescription, bool syntheticBold, bool syntheticItalic, const FontCreationContext& fontCreationContext)
 {
     return Font::create(platformDataFromCustomData(fontDescription, syntheticBold, syntheticItalic, fontCreationContext), Font::Origin::Remote);
 }
 
 FontPlatformData CachedFont::platformDataFromCustomData(const FontDescription& fontDescription, bool bold, bool italic, const FontCreationContext& fontCreationContext)
 {
-    ASSERT(m_fontCustomPlatformData);
-    return platformDataFromCustomData(*m_fontCustomPlatformData, fontDescription, bold, italic, fontCreationContext);
+    RefPtr fontCustomPlatformData = m_fontCustomPlatformData;
+    ASSERT(fontCustomPlatformData);
+    return platformDataFromCustomData(*fontCustomPlatformData, fontDescription, bold, italic, fontCreationContext);
 }
 
 FontPlatformData CachedFont::platformDataFromCustomData(FontCustomPlatformData& fontCustomPlatformData, const FontDescription& fontDescription, bool bold, bool italic, const FontCreationContext& fontCreationContext)
@@ -144,7 +236,7 @@ void CachedFont::allClientsRemoved()
     m_fontCustomPlatformData = nullptr;
 }
 
-void CachedFont::checkNotify(const NetworkLoadMetrics&)
+void CachedFont::checkNotify(const NetworkLoadMetrics&, LoadWillContinueInAnotherProcess)
 {
     if (isLoading())
         return;

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2009 Apple Inc. All Rights Reserved.
+ * Copyright (C) 2009 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -28,6 +28,7 @@
 
 #include "NetworkStorageSession.h"
 #include <wtf/URL.h>
+#include <wtf/text/MakeString.h>
 
 #if PLATFORM(IOS_FAMILY)
 #include "WebCoreThread.h"
@@ -37,7 +38,7 @@ namespace WebCore {
 
 static String originStringFromURL(const URL& url)
 {
-    return makeString(url.protocol(), "://", url.hostAndPort(), '/');
+    return makeString(url.protocol(), "://"_s, url.hostAndPort(), '/');
 }
 
 static String protectionSpaceMapKeyFromURL(const URL& url)
@@ -91,11 +92,11 @@ void CredentialStorage::removeCredentialsWithOrigin(const SecurityOriginData& or
     Vector<std::pair<String, ProtectionSpace>> keysToRemove;
     for (auto& keyValuePair : m_protectionSpaceToCredentialMap) {
         auto& protectionSpace = keyValuePair.key.second;
-        if (protectionSpace.host() == origin.host
-            && ((origin.port && protectionSpace.port() == *origin.port)
-                || (!origin.port && protectionSpace.port() == 80))
-            && ((protectionSpace.serverType() == ProtectionSpace::ServerType::HTTP && origin.protocol == "http"_s)
-                || (protectionSpace.serverType() == ProtectionSpace::ServerType::HTTPS && origin.protocol == "https"_s)))
+        if (protectionSpace.host() == origin.host()
+            && ((origin.port() && protectionSpace.port() == *origin.port())
+                || (!origin.port() && protectionSpace.port() == 80))
+            && ((protectionSpace.serverType() == ProtectionSpace::ServerType::HTTP && origin.protocol() == "http"_s)
+                || (protectionSpace.serverType() == ProtectionSpace::ServerType::HTTPS && origin.protocol() == "https"_s)))
             keysToRemove.append(keyValuePair.key);
     }
     for (auto& key : keysToRemove)
@@ -186,20 +187,5 @@ void CredentialStorage::clearCredentials()
     m_originsWithCredentials.clear();
     m_pathToDefaultProtectionSpaceMap.clear();
 }
-
-#if !PLATFORM(COCOA)
-HashSet<SecurityOriginData> CredentialStorage::originsWithSessionCredentials()
-{
-    return { };
-}
-
-void CredentialStorage::removeSessionCredentialsWithOrigins(const Vector<SecurityOriginData>&)
-{
-}
-
-void CredentialStorage::clearSessionCredentials()
-{
-}
-#endif
 
 } // namespace WebCore

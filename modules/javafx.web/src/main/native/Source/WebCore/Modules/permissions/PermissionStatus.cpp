@@ -27,42 +27,63 @@
 #include "PermissionStatus.h"
 
 #include "ClientOrigin.h"
+#include "ContextDestructionObserverInlines.h"
 #include "Document.h"
 #include "DocumentInlines.h"
 #include "EventNames.h"
+#include "EventTargetInlines.h"
+#include "MainThreadPermissionObserver.h"
 #include "PermissionController.h"
+#include "PermissionState.h"
+#include "Permissions.h"
+#include "ScriptExecutionContext.h"
 #include "SecurityOrigin.h"
-#include <wtf/IsoMallocInlines.h>
+#include "WorkerGlobalScope.h"
+#include "WorkerLoaderProxy.h"
+#include "WorkerThread.h"
+#include <wtf/HashMap.h>
+#include <wtf/MainThread.h>
+#include <wtf/NeverDestroyed.h>
+#include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
 
-WTF_MAKE_ISO_ALLOCATED_IMPL(PermissionStatus);
+WTF_MAKE_TZONE_OR_ISO_ALLOCATED_IMPL(PermissionStatus);
 
-Ref<PermissionStatus> PermissionStatus::create(ScriptExecutionContext& context, PermissionState state, const PermissionDescriptor& descriptor)
+static HashMap<MainThreadPermissionObserverIdentifier, std::unique_ptr<MainThreadPermissionObserver>>& allMainThreadPermissionObservers()
 {
-    auto status = adoptRef(*new PermissionStatus(context, state, descriptor));
+    static MainThreadNeverDestroyed<HashMap<MainThreadPermissionObserverIdentifier, std::unique_ptr<MainThreadPermissionObserver>>> map;
+    return map;
+}
+
+Ref<PermissionStatus> PermissionStatus::create(ScriptExecutionContext& context, PermissionState state, PermissionDescriptor descriptor, PermissionQuerySource source, WeakPtr<Page>&& page)
+{
+    auto status = adoptRef(*new PermissionStatus(context, state, descriptor, source, WTFMove(page)));
     status->suspendIfNeeded();
     return status;
 }
 
-PermissionStatus::PermissionStatus(ScriptExecutionContext& context, PermissionState state, const PermissionDescriptor& descriptor)
+PermissionStatus::PermissionStatus(ScriptExecutionContext& context, PermissionState state, PermissionDescriptor descriptor, PermissionQuerySource source, WeakPtr<Page>&& page)
     : ActiveDOMObject(&context)
     , m_state(state)
     , m_descriptor(descriptor)
-    , m_controller(context.permissionController())
+    , m_mainThreadPermissionObserverIdentifier(MainThreadPermissionObserverIdentifier::generate())
 {
-    auto* origin = context.securityOrigin();
+    RefPtr origin = context.securityOrigin();
     auto originData = origin ? origin->data() : SecurityOriginData { };
-    m_origin = ClientOrigin { context.topOrigin().data(), WTFMove(originData) };
+    ClientOrigin clientOrigin { context.topOrigin().data(), WTFMove(originData) };
 
-    if (m_controller)
-        m_controller->addObserver(*this);
+    ensureOnMainThread([weakThis = ThreadSafeWeakPtr { *this }, contextIdentifier = context.identifier(), state = m_state, descriptor = m_descriptor, source, page = WTFMove(page), origin = WTFMove(clientOrigin).isolatedCopy(), identifier = m_mainThreadPermissionObserverIdentifier]() mutable {
+        auto mainThreadPermissionObserver = makeUnique<MainThreadPermissionObserver>(WTFMove(weakThis), contextIdentifier, state, descriptor, source, WTFMove(page), WTFMove(origin));
+        allMainThreadPermissionObservers().add(identifier, WTFMove(mainThreadPermissionObserver));
+    });
 }
 
 PermissionStatus::~PermissionStatus()
 {
-    if (m_controller)
-        m_controller->removeObserver(*this);
+    callOnMainThread([identifier = m_mainThreadPermissionObserverIdentifier] {
+        allMainThreadPermissionObservers().remove(identifier);
+    });
 }
 
 void PermissionStatus::stateChanged(PermissionState newState)
@@ -70,16 +91,16 @@ void PermissionStatus::stateChanged(PermissionState newState)
     if (m_state == newState)
         return;
 
-    if (auto* document = dynamicDowncast<Document>(scriptExecutionContext()); !document->isFullyActive())
+    RefPtr context = scriptExecutionContext();
+    if (!context)
+        return;
+
+    RefPtr document = dynamicDowncast<Document>(context.get());
+    if (document && !document->isFullyActive())
         return;
 
     m_state = newState;
     queueTaskToDispatchEvent(*this, TaskSource::Permission, Event::create(eventNames().changeEvent, Event::CanBubble::No, Event::IsCancelable::No));
-}
-
-const char* PermissionStatus::activeDOMObjectName() const
-{
-    return "PermissionStatus";
 }
 
 bool PermissionStatus::virtualHasPendingActivity() const
@@ -87,11 +108,15 @@ bool PermissionStatus::virtualHasPendingActivity() const
     if (!m_hasChangeEventListener)
         return false;
 
-    auto* context = scriptExecutionContext();
-    if (is<Document>(context))
-        return downcast<Document>(*context).hasBrowsingContext();
+    if (auto* document = dynamicDowncast<Document>(scriptExecutionContext()))
+        return document->hasBrowsingContext();
 
     return true;
+}
+
+ScriptExecutionContext* PermissionStatus::scriptExecutionContext() const
+{
+    return ActiveDOMObject::scriptExecutionContext();
 }
 
 void PermissionStatus::eventListenersDidChange()

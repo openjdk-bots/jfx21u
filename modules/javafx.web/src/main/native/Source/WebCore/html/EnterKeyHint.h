@@ -25,7 +25,6 @@
 
 #pragma once
 
-#include <wtf/EnumTraits.h>
 #include <wtf/text/WTFString.h>
 
 namespace WebCore {
@@ -42,24 +41,6 @@ enum class EnterKeyHint : uint8_t {
 };
 
 EnterKeyHint enterKeyHintForAttributeValue(StringView);
-String attributeValueForEnterKeyHint(EnterKeyHint);
+WEBCORE_EXPORT String attributeValueForEnterKeyHint(EnterKeyHint);
 
 } // namespace WebCore
-
-namespace WTF {
-
-template<> struct EnumTraits<WebCore::EnterKeyHint> {
-    using values = EnumValues<
-        WebCore::EnterKeyHint,
-        WebCore::EnterKeyHint::Unspecified,
-        WebCore::EnterKeyHint::Enter,
-        WebCore::EnterKeyHint::Done,
-        WebCore::EnterKeyHint::Go,
-        WebCore::EnterKeyHint::Next,
-        WebCore::EnterKeyHint::Previous,
-        WebCore::EnterKeyHint::Search,
-        WebCore::EnterKeyHint::Send
-    >;
-};
-
-} // namespace WTF

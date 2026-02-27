@@ -25,8 +25,9 @@
 
 #pragma once
 
+#include "AXCoreObject.h"
 #include "AXObjectCache.h"
-#include "AccessibilityObjectInterface.h"
+#include <wtf/MonotonicTime.h>
 
 namespace WebCore {
 
@@ -35,7 +36,7 @@ enum class AXLoggingOptions : uint8_t {
     OffMainThread = 1 << 1, // Logs messages off the main thread.
 };
 
-enum class AXStreamOptions : uint8_t {
+enum class AXStreamOptions : uint16_t {
     ObjectID = 1 << 0,
     Role = 1 << 1,
     ParentID = 1 << 2,
@@ -43,42 +44,54 @@ enum class AXStreamOptions : uint8_t {
     OuterHTML = 1 << 4,
     DisplayContents = 1 << 5,
     Address = 1 << 6,
+#if ENABLE(AX_THREAD_TEXT_APIS)
+    TextRuns = 1 << 7,
+#endif
+    RendererOrNode = 1 << 8,
 };
 
 #if !LOG_DISABLED
 
-class AXLogger {
+class AXLogger final {
 public:
     AXLogger() = default;
     AXLogger(const String& methodName);
     ~AXLogger();
-    static void log(const String&);
-    static void log(const char*);
-    static void log(RefPtr<AXCoreObject>);
-    static void log(const Vector<RefPtr<AXCoreObject>>&);
-    static void log(const std::pair<RefPtr<AXCoreObject>, AXObjectCache::AXNotification>&);
-    static void log(const AccessibilitySearchCriteria&);
-    static void log(AccessibilityObjectInclusion);
+    void log(const String&);
+    void log(const char*);
+    void log(const AXCoreObject&);
+    void log(RefPtr<AXCoreObject>);
+    void log(const Vector<Ref<AXCoreObject>>&);
+    void log(const std::pair<Ref<AccessibilityObject>, AXNotification>&);
+    void log(const std::pair<RefPtr<AXCoreObject>, AXNotification>&);
+    void log(const AccessibilitySearchCriteria&);
+    void log(AccessibilityObjectInclusion);
+    void log(AXRelation);
 #if ENABLE(ACCESSIBILITY_ISOLATED_TREE)
-    static void log(AXIsolatedTree&);
+    void log(AXIsolatedTree&);
 #endif
-    static void log(AXObjectCache&);
+    void log(AXObjectCache&);
     static void add(TextStream&, const RefPtr<AXCoreObject>&, bool recursive = false);
+    void log(const String&, const AXObjectCache::DeferredCollection&);
 private:
+    bool shouldLog();
     String m_methodName;
+    MonotonicTime m_startTime;
 };
 
 #define AXTRACE(methodName) AXLogger axLogger(methodName)
-#define AXLOG(x) AXLogger::log(x)
+#define AXLOG(x) axLogger.log(x)
+#define AXLOGDeferredCollection(name, collection) axLogger.log(name, collection)
 
 #else
 
 #define AXTRACE(methodName) (void)0
 #define AXLOG(x) (void)0
+#define AXLOGDeferredCollection(name, collection) (void)0
 
 #endif // !LOG_DISABLED
 
 void streamAXCoreObject(TextStream&, const AXCoreObject&, const OptionSet<AXStreamOptions>&);
-void streamSubtree(TextStream&, const RefPtr<AXCoreObject>&, const OptionSet<AXStreamOptions>&);
+void streamSubtree(TextStream&, const Ref<AXCoreObject>&, const OptionSet<AXStreamOptions>&);
 
 } // namespace WebCore

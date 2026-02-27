@@ -29,34 +29,55 @@
 #include "config.h"
 #include "Location.h"
 
-#include "DOMWindow.h"
-#include "Document.h"
-#include "Frame.h"
+#include "DocumentInlines.h"
 #include "FrameLoader.h"
+#include "LocalDOMWindow.h"
+#include "LocalDOMWindowProperty.h"
+#include "LocalFrame.h"
 #include "NavigationScheduler.h"
+#include "Quirks.h"
 #include "SecurityOrigin.h"
-#include <wtf/IsoMallocInlines.h>
+#include "ServiceWorkerContainer.h"
+#include <wtf/TZoneMallocInlines.h>
 #if PLATFORM(JAVA)
 #include <wtf/java/JavaEnv.h>
 #endif
 #include <wtf/URL.h>
+#include <wtf/text/MakeString.h>
 #include <wtf/text/StringToIntegerConversion.h>
 
 namespace WebCore {
 
-WTF_MAKE_ISO_ALLOCATED_IMPL(Location);
+WTF_MAKE_TZONE_OR_ISO_ALLOCATED_IMPL(Location);
 
 Location::Location(DOMWindow& window)
-    : DOMWindowProperty(&window)
+    : m_window(window)
 {
 }
 
-inline const URL& Location::url() const
+Frame* Location::frame()
 {
-    if (!frame())
-        return aboutBlankURL();
+    if (!m_window)
+        return nullptr;
+    return m_window->frame();
+}
 
-    const URL& url = frame()->document()->url();
+const Frame* Location::frame() const
+{
+    if (!m_window)
+        return nullptr;
+    return m_window->frame();
+}
+
+const URL& Location::url() const
+{
+    RefPtr localWindow = dynamicDowncast<LocalDOMWindow>(*m_window);
+    if (!localWindow) {
+        static NeverDestroyed<URL> nullURL;
+        return nullURL.get();
+    }
+
+    const URL& url = localWindow->document()->urlForBindings();
     if (!url.isValid())
         return aboutBlankURL(); // Use "about:blank" while the page is still loading (before we have a frame).
 
@@ -72,7 +93,7 @@ String Location::href() const
 
 String Location::protocol() const
 {
-    return makeString(url().protocol(), ":");
+    return makeString(url().protocol(), ':');
 }
 
 String Location::host() const
@@ -112,11 +133,13 @@ String Location::origin() const
 Ref<DOMStringList> Location::ancestorOrigins() const
 {
     auto origins = DOMStringList::create();
-    auto* frame = this->frame();
+    RefPtr frame = this->frame();
     if (!frame)
         return origins;
-    for (auto* ancestor = frame->tree().parent(); ancestor; ancestor = ancestor->tree().parent())
-        origins->append(ancestor->document()->securityOrigin().toString());
+    for (RefPtr ancestor = frame->tree().parent(); ancestor; ancestor = ancestor->tree().parent()) {
+        if (RefPtr origin = ancestor->frameDocumentSecurityOrigin())
+            origins->append(origin->toString());
+    }
     return origins;
 }
 
@@ -125,81 +148,81 @@ String Location::hash() const
     return url().fragmentIdentifier().isEmpty() ? emptyString() : url().fragmentIdentifierWithLeadingNumberSign().toString();
 }
 
-ExceptionOr<void> Location::setHref(DOMWindow& incumbentWindow, DOMWindow& firstWindow, const String& url)
+ExceptionOr<void> Location::setHref(LocalDOMWindow& incumbentWindow, LocalDOMWindow& firstWindow, const String& url)
 {
     if (!frame())
         return { };
     return setLocation(incumbentWindow, firstWindow, url);
 }
 
-ExceptionOr<void> Location::setProtocol(DOMWindow& incumbentWindow, DOMWindow& firstWindow, const String& protocol)
+ExceptionOr<void> Location::setProtocol(LocalDOMWindow& incumbentWindow, LocalDOMWindow& firstWindow, const String& protocol)
 {
-    auto* frame = this->frame();
-    if (!frame)
+    RefPtr localFrame = dynamicDowncast<LocalFrame>(frame());
+    if (!localFrame)
         return { };
-    URL url = frame->document()->url();
+    URL url = localFrame->document()->url();
     if (!url.setProtocol(protocol))
-        return Exception { SyntaxError };
+        return Exception { ExceptionCode::SyntaxError };
     return setLocation(incumbentWindow, firstWindow, url.string());
 }
 
-ExceptionOr<void> Location::setHost(DOMWindow& incumbentWindow, DOMWindow& firstWindow, const String& host)
+ExceptionOr<void> Location::setHost(LocalDOMWindow& incumbentWindow, LocalDOMWindow& firstWindow, const String& host)
 {
-    auto* frame = this->frame();
-    if (!frame)
+    RefPtr localFrame = dynamicDowncast<LocalFrame>(frame());
+    if (!localFrame)
         return { };
-    URL url = frame->document()->url();
+    URL url = localFrame->document()->url();
     url.setHostAndPort(host);
     return setLocation(incumbentWindow, firstWindow, url.string());
 }
 
-ExceptionOr<void> Location::setHostname(DOMWindow& incumbentWindow, DOMWindow& firstWindow, const String& hostname)
+ExceptionOr<void> Location::setHostname(LocalDOMWindow& incumbentWindow, LocalDOMWindow& firstWindow, const String& hostname)
 {
-    auto* frame = this->frame();
-    if (!frame)
+    RefPtr localFrame = dynamicDowncast<LocalFrame>(frame());
+    if (!localFrame)
         return { };
-    URL url = frame->document()->url();
+    URL url = localFrame->document()->url();
     url.setHost(hostname);
     return setLocation(incumbentWindow, firstWindow, url.string());
 }
 
-ExceptionOr<void> Location::setPort(DOMWindow& incumbentWindow, DOMWindow& firstWindow, const String& portString)
+ExceptionOr<void> Location::setPort(LocalDOMWindow& incumbentWindow, LocalDOMWindow& firstWindow, const String& portString)
 {
-    auto* frame = this->frame();
-    if (!frame)
+    RefPtr localFrame = dynamicDowncast<LocalFrame>(frame());
+    if (!localFrame)
         return { };
-    URL url = frame->document()->url();
+    URL url = localFrame->document()->url();
     url.setPort(parseInteger<uint16_t>(portString));
     return setLocation(incumbentWindow, firstWindow, url.string());
 }
 
-ExceptionOr<void> Location::setPathname(DOMWindow& incumbentWindow, DOMWindow& firstWindow, const String& pathname)
+ExceptionOr<void> Location::setPathname(LocalDOMWindow& incumbentWindow, LocalDOMWindow& firstWindow, const String& pathname)
 {
-    auto* frame = this->frame();
-    if (!frame)
+    RefPtr localFrame = dynamicDowncast<LocalFrame>(frame());
+    if (!localFrame)
         return { };
-    URL url = frame->document()->url();
+    URL url = localFrame->document()->url();
     url.setPath(pathname);
     return setLocation(incumbentWindow, firstWindow, url.string());
 }
 
-ExceptionOr<void> Location::setSearch(DOMWindow& incumbentWindow, DOMWindow& firstWindow, const String& search)
+ExceptionOr<void> Location::setSearch(LocalDOMWindow& incumbentWindow, LocalDOMWindow& firstWindow, const String& search)
 {
-    auto* frame = this->frame();
-    if (!frame)
+    RefPtr localFrame = dynamicDowncast<LocalFrame>(frame());
+    if (!localFrame)
         return { };
-    URL url = frame->document()->url();
+    URL url = localFrame->document()->url();
     url.setQuery(search);
     return setLocation(incumbentWindow, firstWindow, url.string());
 }
 
-ExceptionOr<void> Location::setHash(DOMWindow& incumbentWindow, DOMWindow& firstWindow, const String& hash)
+ExceptionOr<void> Location::setHash(LocalDOMWindow& incumbentWindow, LocalDOMWindow& firstWindow, const String& hash)
 {
-    auto* frame = this->frame();
-    if (!frame)
+    RefPtr localFrame = dynamicDowncast<LocalFrame>(frame());
+    if (!localFrame)
         return { };
-    ASSERT(frame->document());
-    auto url = frame->document()->url();
+    ASSERT(localFrame->document());
+    auto url = localFrame->document()->url();
     auto oldFragmentIdentifier = url.fragmentIdentifier();
     StringView newFragmentIdentifier { hash };
     if (hash.startsWith('#'))
@@ -213,7 +236,7 @@ ExceptionOr<void> Location::setHash(DOMWindow& incumbentWindow, DOMWindow& first
     return setLocation(incumbentWindow, firstWindow, url.string());
 }
 
-ExceptionOr<void> Location::assign(DOMWindow& activeWindow, DOMWindow& firstWindow, const String& url)
+ExceptionOr<void> Location::assign(LocalDOMWindow& activeWindow, LocalDOMWindow& firstWindow, const String& url)
 {
     if (!frame())
         return { };
@@ -227,24 +250,24 @@ bool startsWith(const std::string &str, const std::string &prefix)
 }
 #endif
 
-ExceptionOr<void> Location::replace(DOMWindow& activeWindow, DOMWindow& firstWindow, const String& urlString)
+ExceptionOr<void> Location::replace(LocalDOMWindow& activeWindow, LocalDOMWindow& firstWindow, const String& urlString)
 {
-    auto* frame = this->frame();
+    RefPtr frame = this->frame();
     if (!frame)
         return { };
-    ASSERT(frame->document());
-    ASSERT(frame->document()->domWindow());
+    ASSERT(frame->window());
 
-    Frame* firstFrame = firstWindow.frame();
+    RefPtr firstFrame = firstWindow.localFrame();
     if (!firstFrame || !firstFrame->document())
         return { };
 
     URL completedURL = firstFrame->document()->completeURL(urlString);
     if (!completedURL.isValid())
-        return Exception { SyntaxError };
+        return Exception { ExceptionCode::SyntaxError };
 
-    if (!activeWindow.document()->canNavigate(frame, completedURL))
-        return Exception { SecurityError };
+    auto canNavigateState = activeWindow.document()->canNavigate(frame.get(), completedURL);
+    if (canNavigateState == CanNavigateState::Unable)
+        return Exception { ExceptionCode::SecurityError };
 
 #if PLATFORM(JAVA)
     std::string url_string =  completedURL.string().convertToASCIILowercase().utf8().data();
@@ -257,56 +280,70 @@ ExceptionOr<void> Location::replace(DOMWindow& activeWindow, DOMWindow& firstWin
     }
 #endif
 
-    // We call DOMWindow::setLocation directly here because replace() always operates on the current frame.
-    frame->document()->domWindow()->setLocation(activeWindow, completedURL, LockHistoryAndBackForwardList);
+    // We call LocalDOMWindow::setLocation directly here because replace() always operates on the current frame.
+    frame->window()->setLocation(activeWindow, completedURL, NavigationHistoryBehavior::Replace, SetLocationLocking::LockHistoryAndBackForwardList, canNavigateState);
     return { };
 }
 
-void Location::reload(DOMWindow& activeWindow)
+void Location::reload(LocalDOMWindow& activeWindow)
 {
-    auto* frame = this->frame();
-    if (!frame)
+    RefPtr localFrame = dynamicDowncast<LocalFrame>(frame());
+    if (!localFrame)
         return;
 
     ASSERT(activeWindow.document());
-    ASSERT(frame->document());
-    ASSERT(frame->document()->domWindow());
+    ASSERT(localFrame->document());
+    ASSERT(localFrame->document()->window());
 
-    auto& activeDocument = *activeWindow.document();
-    auto& targetDocument = *frame->document();
+    Ref activeDocument = *activeWindow.document();
+    Ref targetDocument = *localFrame->document();
 
     // FIXME: It's not clear this cross-origin security check is valuable.
     // We allow one page to change the location of another. Why block attempts to reload?
     // Other location operations simply block use of JavaScript URLs cross origin.
-    if (!activeDocument.securityOrigin().isSameOriginDomain(targetDocument.securityOrigin())) {
-        auto& targetWindow = *targetDocument.domWindow();
-        targetWindow.printErrorMessage(targetWindow.crossDomainAccessErrorMessage(activeWindow, IncludeTargetOrigin::Yes));
+    if (!activeDocument->protectedSecurityOrigin()->isSameOriginDomain(targetDocument->protectedSecurityOrigin())) {
+        Ref targetWindow = *targetDocument->window();
+        targetWindow->printErrorMessage(targetWindow->crossDomainAccessErrorMessage(activeWindow, IncludeTargetOrigin::Yes));
         return;
     }
 
-    if (targetDocument.url().protocolIsJavaScript())
+    if (targetDocument->url().protocolIsJavaScript())
         return;
 
-    frame->navigationScheduler().scheduleRefresh(activeDocument);
+    if (targetDocument->quirks().shouldDelayReloadWhenRegisteringServiceWorker()) {
+        if (RefPtr container = targetDocument->serviceWorkerContainer()) {
+            container->whenRegisterJobsAreFinished([localFrame, activeDocument] {
+    localFrame->protectedNavigationScheduler()->scheduleRefresh(activeDocument);
+            });
+            return;
+        }
+    }
+
+    localFrame->protectedNavigationScheduler()->scheduleRefresh(activeDocument);
 }
 
-ExceptionOr<void> Location::setLocation(DOMWindow& incumbentWindow, DOMWindow& firstWindow, const String& urlString)
+ExceptionOr<void> Location::setLocation(LocalDOMWindow& incumbentWindow, LocalDOMWindow& firstWindow, const String& urlString)
 {
-    auto* frame = this->frame();
+    RefPtr frame = this->frame();
     ASSERT(frame);
 
-    Frame* firstFrame = firstWindow.frame();
+    RefPtr firstFrame = firstWindow.localFrame();
     if (!firstFrame || !firstFrame->document())
         return { };
 
     URL completedURL = firstFrame->document()->completeURL(urlString);
 
     if (!completedURL.isValid())
-        return Exception { TypeError, "Invalid URL"_s };
+        return Exception { ExceptionCode::SyntaxError, "Invalid URL"_s };
 
-    if (!incumbentWindow.document()->canNavigate(frame, completedURL))
-        return Exception { SecurityError };
+    auto canNavigateState = incumbentWindow.document()->canNavigate(frame.get(), completedURL);
+    if (canNavigateState == CanNavigateState::Unable)
+        return Exception { ExceptionCode::SecurityError };
 
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-location-interface:location-object-navigate
+    auto historyHandling = NavigationHistoryBehavior::Auto;
+    if (!firstFrame->loader().isComplete() && firstFrame->document() && !firstFrame->document()->window()->hasTransientActivation())
+        historyHandling = NavigationHistoryBehavior::Replace;
 #if PLATFORM(JAVA)
     std::string url_string =  completedURL.string().convertToASCIILowercase().utf8().data();
 
@@ -318,9 +355,8 @@ ExceptionOr<void> Location::setLocation(DOMWindow& incumbentWindow, DOMWindow& f
     }
 #endif
 
-    ASSERT(frame->document());
-    ASSERT(frame->document()->domWindow());
-    frame->document()->domWindow()->setLocation(incumbentWindow, completedURL);
+    ASSERT(frame->window());
+    frame->window()->setLocation(incumbentWindow, completedURL, historyHandling, SetLocationLocking::LockHistoryBasedOnGestureState, canNavigateState);
     return { };
 }
 
@@ -336,4 +372,8 @@ bool Location::handleCustomProtocol(const std::string& url)
 }
 #endif
 
+RefPtr<DOMWindow> Location::protectedWindow()
+{
+    return m_window.get();
+}
 } // namespace WebCore

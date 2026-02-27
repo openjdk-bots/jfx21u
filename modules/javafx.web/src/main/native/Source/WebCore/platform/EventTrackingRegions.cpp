@@ -25,6 +25,7 @@
 
 #include "config.h"
 #include "EventTrackingRegions.h"
+#include <wtf/text/TextStream.h>
 
 #include "EventNames.h"
 
@@ -108,7 +109,7 @@ const AtomString& EventTrackingRegions::eventNameAtomString(const EventNames& ev
     return nullAtom();
 }
 
-TrackingType EventTrackingRegions::trackingTypeForPoint(EventType eventType, const IntPoint& point)
+TrackingType EventTrackingRegions::trackingTypeForPoint(EventType eventType, const IntPoint& point) const
 {
     auto synchronousRegionIterator = eventSpecificSynchronousDispatchRegions.find(eventType);
     if (synchronousRegionIterator != eventSpecificSynchronousDispatchRegions.end()) {
@@ -150,10 +151,13 @@ void EventTrackingRegions::unite(const EventTrackingRegions& eventTrackingRegion
         uniteSynchronousRegion(slot.key, slot.value);
 }
 
-bool operator==(const EventTrackingRegions& a, const EventTrackingRegions& b)
+TextStream& operator<<(TextStream& ts, const EventTrackingRegions& region)
 {
-    return a.asynchronousDispatchRegion == b.asynchronousDispatchRegion
-        && a.eventSpecificSynchronousDispatchRegions == b.eventSpecificSynchronousDispatchRegions;
+    if (!region.asynchronousDispatchRegion.isEmpty())
+        ts << " asynchronousDispatchRegion: " << region.asynchronousDispatchRegion;
+    for (auto& slot : region.eventSpecificSynchronousDispatchRegions)
+        ts << "eventSpecificSynchronousDispatchRegions: eventName: " << EventTrackingRegions::eventName(slot.key) << " eventRect: " << slot.value;
+    return ts;
 }
 
 } // namespace WebCore

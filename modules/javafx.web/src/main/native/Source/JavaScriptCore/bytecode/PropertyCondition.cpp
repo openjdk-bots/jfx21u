@@ -33,7 +33,7 @@
 namespace JSC {
 
 namespace PropertyConditionInternal {
-static bool verbose = false;
+static constexpr bool verbose = false;
 }
 
 void PropertyCondition::dumpInContext(PrintStream& out, DumpContext* context) const
@@ -69,21 +69,6 @@ void PropertyCondition::dumpInContext(PrintStream& out, DumpContext* context) co
 void PropertyCondition::dump(PrintStream& out) const
 {
     dumpInContext(out, nullptr);
-}
-
-ALWAYS_INLINE static bool nonStructurePropertyMayBecomeReadOnlyWithoutTransition(Structure* structure, UniquedStringImpl* uid)
-{
-    switch (structure->typeInfo().type()) {
-    case ArrayType:
-    case DerivedArrayType:
-        return uid == structure->vm().propertyNames->length.impl();
-
-    case RegExpObjectType:
-        return uid == structure->vm().propertyNames->lastIndex.impl();
-
-    default:
-        return false;
-    }
 }
 
 bool PropertyCondition::isStillValidAssumingImpurePropertyWatchpoint(
@@ -190,6 +175,12 @@ bool PropertyCondition::isStillValidAssumingImpurePropertyWatchpoint(
             return false;
         }
 
+        if (structure->typeInfo().overridesPut() && JSObject::mightBeSpecialProperty(structure->vm(), structure->typeInfo().type(), uid())) {
+            if (PropertyConditionInternal::verbose)
+                dataLog("Invalid because its put() override may treat ", uid(), " property as special non-structure one.\n");
+            return false;
+        }
+
         unsigned currentAttributes;
         PropertyOffset currentOffset = structure->get(structure->vm(), concurrency, uid(), currentAttributes);
         if (currentOffset != invalidOffset) {
@@ -201,10 +192,14 @@ bool PropertyCondition::isStillValidAssumingImpurePropertyWatchpoint(
                 }
                 return false;
             }
-        } else if (nonStructurePropertyMayBecomeReadOnlyWithoutTransition(structure, uid())) {
+        } else if (structure->hasNonReifiedStaticProperties()) {
+            if (auto entry = structure->findPropertyHashEntry(uid())) {
+                if (entry->value->attributes() & PropertyAttribute::ReadOnlyOrAccessorOrCustomAccessorOrValue) {
             if (PropertyConditionInternal::verbose)
-                dataLog("Invalid because its put() override may treat ", uid(), " property as read-only.\n");
+                dataLog("Invalid because we expected not to have a setter, but we have one in non-reified static property table: ", uid(), ".\n");
             return false;
+        }
+            }
         }
 
         if (structure->hasPolyProto()) {
@@ -282,6 +277,9 @@ bool PropertyCondition::isStillValidAssumingImpurePropertyWatchpoint(
     }
 
     case Equivalence: {
+        Locker<JSCellLock> cellLocker { NoLockingNecessary };
+        if (concurrency != Concurrency::MainThread && base)
+            cellLocker = Locker { base->cellLock() };
         if (!base || base->structure() != structure) {
             // Conservatively return false, since we cannot verify this one without having the
             // object.
@@ -306,8 +304,8 @@ bool PropertyCondition::isStillValidAssumingImpurePropertyWatchpoint(
             return false;
         }
 
-        JSValue currentValue = base->getDirect(concurrency, structure, currentOffset);
-        if (currentValue != requiredValue()) {
+        JSValue currentValue = base->getDirect(cellLocker, concurrency, structure, currentOffset);
+        if (currentValue != requiredValue() || !currentValue) {
             if (PropertyConditionInternal::verbose) {
                 dataLog(
                     "Invalid because the value is ", currentValue, " but we require ", requiredValue(),
@@ -391,8 +389,7 @@ bool PropertyCondition::isStillValid(Concurrency concurrency, Structure* structu
     return true;
 }
 
-bool PropertyCondition::isWatchableWhenValid(
-    Structure* structure, WatchabilityEffort effort) const
+bool PropertyCondition::isWatchableWhenValid(Structure* structure, WatchabilityEffort effort, Concurrency concurrency) const
 {
     if (structure->transitionWatchpointSetHasBeenInvalidated())
         return false;
@@ -400,7 +397,7 @@ bool PropertyCondition::isWatchableWhenValid(
     switch (m_header.type()) {
     case Replacement: {
         VM& vm = structure->vm();
-        PropertyOffset offset = structure->get(vm, watchabilityToConcurrency(effort), uid());
+        PropertyOffset offset = structure->get(vm, concurrency, uid());
 
         // This method should only be called when some variant of isValid returned true, which
         // implies that we already confirmed that the structure knows of the property. We should
@@ -414,8 +411,7 @@ bool PropertyCondition::isWatchableWhenValid(
             set = structure->propertyReplacementWatchpointSet(offset);
             break;
         case EnsureWatchability:
-            set = structure->ensurePropertyReplacementWatchpointSet(structure->vm(), offset);
-            set->fireAll(vm, "Firing replacement to ensure validity");
+            set = structure->firePropertyReplacementWatchpointSet(structure->vm(), offset, "Firing replacement to ensure validity");
             break;
         }
 
@@ -425,7 +421,7 @@ bool PropertyCondition::isWatchableWhenValid(
         break;
     }
     case Equivalence: {
-        PropertyOffset offset = structure->get(structure->vm(), watchabilityToConcurrency(effort), uid());
+        PropertyOffset offset = structure->get(structure->vm(), concurrency, uid());
 
         // This method should only be called when some variant of isValid returned true, which
         // implies that we already confirmed that the structure knows of the property. We should
@@ -471,18 +467,24 @@ bool PropertyCondition::isWatchableWhenValid(
     return true;
 }
 
-bool PropertyCondition::isWatchableAssumingImpurePropertyWatchpoint(
-    Structure* structure, JSObject* base, WatchabilityEffort effort) const
+bool PropertyCondition::isWatchableAssumingImpurePropertyWatchpoint(Structure* structure, JSObject* base, WatchabilityEffort effort, Concurrency concurrency) const
 {
-    return isStillValidAssumingImpurePropertyWatchpoint(watchabilityToConcurrency(effort), structure, base)
-        && isWatchableWhenValid(structure, effort);
+    return isStillValidAssumingImpurePropertyWatchpoint(concurrency, structure, base) && isWatchableWhenValid(structure, effort, concurrency);
 }
 
-bool PropertyCondition::isWatchable(
-    Structure* structure, JSObject* base, WatchabilityEffort effort) const
+bool PropertyCondition::isWatchableAssumingImpurePropertyWatchpoint(Structure* structure, JSObject* base, WatchabilityEffort effort) const
 {
-    return isStillValid(watchabilityToConcurrency(effort), structure, base)
-        && isWatchableWhenValid(structure, effort);
+    return isWatchableAssumingImpurePropertyWatchpoint(structure, base, effort, watchabilityToConcurrency(effort));
+}
+
+bool PropertyCondition::isWatchable(Structure* structure, JSObject* base, WatchabilityEffort effort) const
+{
+    return isWatchable(structure, base, effort, watchabilityToConcurrency(effort));
+}
+
+bool PropertyCondition::isWatchable(Structure* structure, JSObject* base, WatchabilityEffort effort, Concurrency concurrency) const
+{
+    return isStillValid(concurrency, structure, base) && isWatchableWhenValid(structure, effort, concurrency);
 }
 
 void PropertyCondition::validateReferences(const TrackedReferences& tracked) const
@@ -498,9 +500,11 @@ bool PropertyCondition::isValidValueForAttributes(JSValue value, unsigned attrib
 {
     if (!value)
         return false;
-    bool attributesClaimAccessor = !!(attributes & PropertyAttribute::Accessor);
-    bool valueClaimsAccessor = !!jsDynamicCast<GetterSetter*>(value);
-    return attributesClaimAccessor == valueClaimsAccessor;
+    if (value.inherits<GetterSetter>())
+        return attributes & PropertyAttribute::Accessor;
+    if (value.inherits<CustomGetterSetter>())
+        return attributes & PropertyAttribute::CustomAccessorOrValue;
+    return !(attributes & PropertyAttribute::AccessorOrCustomAccessorOrValue);
 }
 
 bool PropertyCondition::isValidValueForPresence(JSValue value) const
@@ -510,9 +514,13 @@ bool PropertyCondition::isValidValueForPresence(JSValue value) const
 
 PropertyCondition PropertyCondition::attemptToMakeEquivalenceWithoutBarrier(JSObject* base) const
 {
+    JSValue value;
+    {
+        Locker cellLocker { base->cellLock() };
     Structure* structure = base->structure();
 
-    JSValue value = base->getDirectConcurrently(structure, offset());
+        value = base->getDirectConcurrently(cellLocker, structure, offset());
+    }
     if (!isValidValueForPresence(value))
         return PropertyCondition();
     return equivalenceWithoutBarrier(uid(), value);

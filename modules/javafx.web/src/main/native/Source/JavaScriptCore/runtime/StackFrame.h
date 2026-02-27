@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2016-2021 Apple Inc. All rights reserved.
+ * Copyright (C) 2016-2024 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -27,6 +27,7 @@
 
 #include "BytecodeIndex.h"
 #include "Heap.h"
+#include "LineColumn.h"
 #include "SlotVisitorMacros.h"
 #include "VM.h"
 #include "WasmIndexOrName.h"
@@ -42,15 +43,19 @@ class StackFrame {
 public:
     StackFrame(VM&, JSCell* owner, JSCell* callee);
     StackFrame(VM&, JSCell* owner, JSCell* callee, CodeBlock*, BytecodeIndex);
+    StackFrame(VM&, JSCell* owner, CodeBlock*, BytecodeIndex);
     StackFrame(Wasm::IndexOrName);
+    StackFrame(Wasm::IndexOrName, size_t functionIndex);
+    StackFrame() = default;
 
     bool hasLineAndColumnInfo() const { return !!m_codeBlock; }
     CodeBlock* codeBlock() const { return m_codeBlock.get(); }
 
-    void computeLineAndColumn(unsigned& line, unsigned& column) const;
+    LineColumn computeLineAndColumn() const;
     String functionName(VM&) const;
     SourceID sourceID() const;
     String sourceURL(VM&) const;
+    String sourceURLStripped(VM&) const;
     String toString(VM&) const;
 
     bool hasBytecodeIndex() const { return m_bytecodeIndex && !m_isWasmFrame; }
@@ -75,6 +80,7 @@ private:
     WriteBarrier<JSCell> m_callee { };
     WriteBarrier<CodeBlock> m_codeBlock { };
     Wasm::IndexOrName m_wasmFunctionIndexOrName;
+    size_t m_wasmFunctionIndex { 0 };
     BytecodeIndex m_bytecodeIndex;
     bool m_isWasmFrame { false };
 };

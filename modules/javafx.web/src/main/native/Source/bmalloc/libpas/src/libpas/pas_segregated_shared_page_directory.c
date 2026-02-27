@@ -74,7 +74,7 @@ static PAS_ALWAYS_INLINE bool
 find_first_eligible_consider_view(
     pas_segregated_directory_iterate_config* config)
 {
-    static const bool verbose = false;
+    static const bool verbose = PAS_SHOULD_LOG(PAS_LOG_SEGREGATED_HEAPS);
 
     find_first_eligible_data* data;
     pas_segregated_shared_view* view;
@@ -99,8 +99,9 @@ find_first_eligible_consider_view(
         <= pas_segregated_shared_page_directory_probability_of_ineligibility) {
         if (verbose)
             pas_log("cannot bump at %zu, clearing eligibility.\n", config->index);
-        PAS_SEGREGATED_DIRECTORY_BIT_REFERENCE_SET(
+        bool result = PAS_SEGREGATED_DIRECTORY_BIT_REFERENCE_SET(
             config->directory, config->bit_reference, eligible, false);
+        PAS_UNUSED_PARAM(result);
     }
 
     if (verbose)
@@ -114,7 +115,7 @@ pas_segregated_shared_view* pas_segregated_shared_page_directory_find_first_elig
     unsigned alignment,
     pas_lock_hold_mode heap_lock_hold_mode)
 {
-    static const bool verbose = false;
+    static const bool verbose = PAS_SHOULD_LOG(PAS_LOG_SEGREGATED_HEAPS);
 
     pas_segregated_directory* directory;
     const pas_segregated_page_config* page_config_ptr;
@@ -217,7 +218,7 @@ static bool
 take_last_empty_consider_view(
     pas_segregated_directory_iterate_config* config)
 {
-    static const bool verbose = false;
+    static const bool verbose = PAS_SHOULD_LOG(PAS_LOG_SEGREGATED_HEAPS);
 
     /* We put our take_last_empty logic in consider_view because should_consider_view_parallel
        cannot really tell if a page can be taken. */
@@ -388,7 +389,8 @@ take_last_empty_consider_view(
     }
 
     /* It's possible that the empty bit had gotten set again; clear it. */
-    PAS_SEGREGATED_DIRECTORY_BIT_REFERENCE_SET(directory, bit_reference, empty, false);
+    bool set_bit_result = PAS_SEGREGATED_DIRECTORY_BIT_REFERENCE_SET(directory, bit_reference, empty, false);
+    PAS_UNUSED_PARAM(set_bit_result);
 
     page = pas_segregated_page_for_boundary(shared_handle->page_boundary, page_config);
 

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008, 2009, 2010, 2011 Apple Inc. All Rights Reserved.
+ * Copyright (C) 2008-2025 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -35,13 +35,14 @@
 #include "SQLiteTransaction.h"
 #include "SecurityOrigin.h"
 #include "SecurityOriginData.h"
+#include <wtf/FileHandle.h>
 #include <wtf/FileSystem.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/URL.h>
 #include <wtf/UUID.h>
 #include <wtf/text/CString.h>
+#include <wtf/text/MakeString.h>
 #include <wtf/text/StringBuilder.h>
-#include <wtf/text/StringConcatenateNumbers.h>
 
 namespace WebCore {
 
@@ -87,8 +88,8 @@ static unsigned urlHostHash(const URL& url)
 {
     StringView host = url.host();
     if (host.is8Bit())
-        return AlreadyHashed::avoidDeletedValue(StringHasher::computeHashAndMaskTop8Bits(host.characters8(), host.length()));
-    return AlreadyHashed::avoidDeletedValue(StringHasher::computeHashAndMaskTop8Bits(host.characters16(), host.length()));
+        return AlreadyHashed::avoidDeletedValue(StringHasher::computeHashAndMaskTop8Bits(host.span8()));
+    return AlreadyHashed::avoidDeletedValue(StringHasher::computeHashAndMaskTop8Bits(host.span16()));
 }
 
 ApplicationCacheGroup* ApplicationCacheStorage::loadCacheGroup(const URL& manifestURL)
@@ -567,7 +568,7 @@ void ApplicationCacheStorage::verifySchemaVersion()
     SQLiteTransaction setDatabaseVersion(m_database);
     setDatabaseVersion.begin();
 
-    auto statement = m_database.prepareStatementSlow(makeString("PRAGMA user_version=", schemaVersion));
+    auto statement = m_database.prepareStatementSlow(makeString("PRAGMA user_version="_s, schemaVersion));
     if (!statement)
         return;
 
@@ -813,8 +814,10 @@ bool ApplicationCacheStorage::store(ApplicationCacheResource* resource, unsigned
         resource->setPath(fullPath);
         dataStatement->bindText(2, path);
     } else {
-        if (resource->data().size())
-            dataStatement->bindBlob(1, resource->data().makeContiguous().get());
+        if (resource->data().size()) {
+            auto contiguousData = resource->data().makeContiguous();
+            dataStatement->bindBlob(1, contiguousData->span());
+        }
     }
 
     if (!dataStatement->executeCommand()) {
@@ -899,7 +902,6 @@ bool ApplicationCacheStorage::storeUpdatedType(ApplicationCacheResource* resourc
     entryStatement->bindInt64(2, resource->storageID());
 
     return executeStatement(entryStatement.value());
-    return true;
 }
 
 bool ApplicationCacheStorage::store(ApplicationCacheResource* resource, ApplicationCache* cache)
@@ -1053,15 +1055,15 @@ bool ApplicationCacheStorage::storeNewestCache(ApplicationCacheGroup& group)
 }
 
 template<typename CharacterType>
-static inline void parseHeader(const CharacterType* header, unsigned headerLength, ResourceResponse& response)
+static inline void parseHeader(std::span<const CharacterType> header, ResourceResponse& response)
 {
-    ASSERT(WTF::find(header, headerLength, ':') != notFound);
-    unsigned colonPosition = WTF::find(header, headerLength, ':');
+    auto colonPosition = WTF::find(header, ':');
+    ASSERT(colonPosition != notFound);
 
     // Save memory by putting the header names into atom strings so each is stored only once,
     // even though the setHTTPHeaderField function does not require an atom string.
-    AtomString headerName { header, colonPosition };
-    String headerValue { header + colonPosition + 1, headerLength - colonPosition - 1 };
+    AtomString headerName { header.first(colonPosition) };
+    String headerValue(header.subspan(colonPosition + 1));
 
     response.setHTTPHeaderField(headerName, headerValue);
 }
@@ -1074,18 +1076,18 @@ static inline void parseHeaders(const String& headers, ResourceResponse& respons
         ASSERT(startPos != endPos);
 
         if (headers.is8Bit())
-            parseHeader(headers.characters8() + startPos, endPos - startPos, response);
+            parseHeader(headers.span8().subspan(startPos, endPos - startPos), response);
         else
-            parseHeader(headers.characters16() + startPos, endPos - startPos, response);
+            parseHeader(headers.span16().subspan(startPos, endPos - startPos), response);
 
         startPos = endPos + 1;
     }
 
     if (startPos != headers.length()) {
         if (headers.is8Bit())
-            parseHeader(headers.characters8(), headers.length(), response);
+            parseHeader(headers.span8(), response);
         else
-            parseHeader(headers.characters16(), headers.length(), response);
+            parseHeader(headers.span16(), response);
     }
 }
 
@@ -1127,13 +1129,13 @@ RefPtr<ApplicationCache> ApplicationCacheStorage::loadCache(unsigned storageID)
         String mimeType = cacheStatement->columnText(3);
         String textEncodingName = cacheStatement->columnText(4);
 
-        ResourceResponse response(url, mimeType, size, textEncodingName);
+        ResourceResponse response(WTFMove(url), WTFMove(mimeType), size, WTFMove(textEncodingName));
         response.setHTTPStatusCode(httpStatusCode);
 
         String headers = cacheStatement->columnText(5);
         parseHeaders(headers, response);
 
-        auto resource = ApplicationCacheResource::create(url, response, type, WTFMove(data), path);
+        auto resource = ApplicationCacheResource::create(URL { response.url() }, WTFMove(response), type, WTFMove(data), WTFMove(path));
 
         if (type & ApplicationCacheResource::Manifest)
             cache->setManifestResource(WTFMove(resource));
@@ -1278,24 +1280,25 @@ bool ApplicationCacheStorage::writeDataToUniqueFileInDirectory(FragmentedSharedB
     String fullPath;
 
     do {
-        path = makeString(UUID::createVersion4(), fileExtension);
+        path = makeString(WTF::UUID::createVersion4(), fileExtension);
         if (path.isEmpty())
             return false;
 
         fullPath = FileSystem::pathByAppendingComponent(directory, path);
     } while (FileSystem::parentPath(fullPath) != directory || FileSystem::fileExists(fullPath));
 
-    FileSystem::PlatformFileHandle handle = FileSystem::openFile(fullPath, FileSystem::FileOpenMode::Write);
+    uint64_t writtenBytes = 0;
+    {
+        auto handle = FileSystem::openFile(fullPath, FileSystem::FileOpenMode::Truncate);
     if (!handle)
         return false;
 
-    int64_t writtenBytes = 0;
-    data.forEachSegment([&](auto& segment) {
-        writtenBytes += FileSystem::writeToFile(handle, segment.data(), segment.size());
+    data.forEachSegment([&](auto segment) {
+            writtenBytes += handle.write(segment).value_or(0);
     });
-    FileSystem::closeFile(handle);
+    }
 
-    if (writtenBytes != static_cast<int64_t>(data.size())) {
+    if (writtenBytes != data.size()) {
         FileSystem::deleteFile(fullPath);
         return false;
     }

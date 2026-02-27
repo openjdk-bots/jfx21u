@@ -27,6 +27,7 @@
 #include "StorageNamespaceProvider.h"
 
 #include "Document.h"
+#include "DocumentInlines.h"
 #include "Page.h"
 #include "SecurityOriginData.h"
 #include "StorageArea.h"
@@ -53,11 +54,20 @@ Ref<StorageArea> StorageNamespaceProvider::localStorageArea(Document& document)
 
     RefPtr<StorageNamespace> storageNamespace;
     if (document.canAccessResource(ScriptExecutionContext::ResourceType::LocalStorage) == ScriptExecutionContext::HasResourceAccess::DefaultForThirdParty)
-        storageNamespace = &transientLocalStorageNamespace(document.topOrigin(), document.page()->sessionID());
+        storageNamespace = transientLocalStorageNamespace(document.topOrigin(), document.page()->sessionID());
     else
-        storageNamespace = &localStorageNamespace(document.page()->sessionID());
+        storageNamespace = localStorageNamespace(document.page()->sessionID());
 
     return storageNamespace->storageArea(document.securityOrigin());
+}
+
+Ref<StorageArea> StorageNamespaceProvider::sessionStorageArea(Document& document)
+{
+    // This StorageNamespaceProvider was retrieved from the Document's Page,
+    // so the Document had better still actually have a Page.
+    ASSERT(document.page());
+
+    return sessionStorageNamespace(document.topOrigin(), *document.page())->storageArea(document.securityOrigin());
 }
 
 StorageNamespace& StorageNamespaceProvider::localStorageNamespace(PAL::SessionID sessionID)

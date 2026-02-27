@@ -30,14 +30,17 @@
 
 #include "Chrome.h"
 #include "ChromeClient.h"
-#include "FrameView.h"
 #include "HTMLCollection.h"
 #include "HTMLImageElement.h"
 #include "ImageOverlay.h"
+#include "LocalFrameView.h"
 #include "RenderImage.h"
 #include "RenderView.h"
 #include "TextRecognitionOptions.h"
 #include "Timer.h"
+#include "TypedElementDescendantIteratorInlines.h"
+#include <pal/HysteresisActivity.h>
+#include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
 
@@ -45,6 +48,13 @@ static constexpr unsigned maximumPendingImageAnalysisCount = 5;
 static constexpr float minimumWidthForAnalysis = 20;
 static constexpr float minimumHeightForAnalysis = 20;
 static constexpr Seconds resumeProcessingDelay = 100_ms;
+
+WTF_MAKE_TZONE_ALLOCATED_IMPL(ImageAnalysisQueue);
+
+Ref<ImageAnalysisQueue> ImageAnalysisQueue::create(Page& page)
+{
+    return adoptRef(*new ImageAnalysisQueue(page));
+}
 
 ImageAnalysisQueue::ImageAnalysisQueue(Page& page)
     : m_page(page)
@@ -56,15 +66,15 @@ ImageAnalysisQueue::~ImageAnalysisQueue() = default;
 
 void ImageAnalysisQueue::enqueueIfNeeded(HTMLImageElement& element)
 {
-    if (!is<RenderImage>(element.renderer()))
+    CheckedPtr renderer = dynamicDowncast<RenderImage>(element.renderer());
+    if (!renderer)
         return;
 
-    auto& renderer = downcast<RenderImage>(*element.renderer());
-    auto* cachedImage = renderer.cachedImage();
+    CachedResourceHandle cachedImage = renderer->cachedImage();
     if (!cachedImage || cachedImage->errorOccurred())
         return;
 
-    auto* image = cachedImage->image();
+    RefPtr image = cachedImage->image();
     if (!image || image->width() < minimumWidthForAnalysis || image->height() < minimumHeightForAnalysis)
         return;
 
@@ -92,10 +102,10 @@ void ImageAnalysisQueue::enqueueIfNeeded(HTMLImageElement& element)
     if (!shouldAddToQueue)
         return;
 
-    Ref view = renderer.view().frameView();
+    Ref view = renderer->view().frameView();
     m_queue.enqueue({
         element,
-        renderer.isVisibleInDocumentRect(view->windowToContents(view->windowClipRect())) ? Priority::High : Priority::Low,
+        renderer->isVisibleInDocumentRect(view->windowToContents(view->windowClipRect())) ? Priority::High : Priority::Low,
         nextTaskNumber()
     });
     resumeProcessingSoon();
@@ -109,10 +119,15 @@ void ImageAnalysisQueue::resumeProcessingSoon()
     m_resumeProcessingTimer.startOneShot(resumeProcessingDelay);
 }
 
-void ImageAnalysisQueue::enqueueAllImages(Document& document, const String& sourceLanguageIdentifier, const String& targetLanguageIdentifier)
+void ImageAnalysisQueue::enqueueAllImagesIfNeeded(Document& document, const String& sourceLanguageIdentifier, const String& targetLanguageIdentifier)
 {
     if (!m_page)
         return;
+
+    if (m_analysisOfAllImagesOnPageHasStarted)
+        return;
+
+    m_analysisOfAllImagesOnPageHasStarted = true;
 
     if (sourceLanguageIdentifier != m_sourceLanguageIdentifier || targetLanguageIdentifier != m_targetLanguageIdentifier)
         clear();
@@ -158,8 +173,24 @@ void ImageAnalysisQueue::resumeProcessing()
                 m_pendingRequestCount--;
 
             resumeProcessingSoon();
+
+            if (m_queue.isEmpty() && m_imageQueueEmptyHysteresis)
+                m_imageQueueEmptyHysteresis->impulse();
         });
     }
+}
+
+void ImageAnalysisQueue::setDidBecomeEmptyCallback(Function<void()>&& callback)
+{
+    m_imageQueueEmptyHysteresis = makeUnique<PAL::HysteresisActivity>([callback = WTFMove(callback)] (PAL::HysteresisState state) {
+        if (state == PAL::HysteresisState::Stopped)
+            callback();
+    }, 1_s);
+}
+
+void ImageAnalysisQueue::clearDidBecomeEmptyCallback()
+{
+    m_imageQueueEmptyHysteresis = nullptr;
 }
 
 void ImageAnalysisQueue::clear()
@@ -172,6 +203,8 @@ void ImageAnalysisQueue::clear()
     m_sourceLanguageIdentifier = { };
     m_targetLanguageIdentifier = { };
     m_currentTaskNumber = 0;
+    m_analysisOfAllImagesOnPageHasStarted = false;
+    m_imageQueueEmptyHysteresis = nullptr;
 }
 
 } // namespace WebCore

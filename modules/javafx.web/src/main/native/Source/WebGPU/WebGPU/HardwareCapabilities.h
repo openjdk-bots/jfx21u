@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021-2022 Apple Inc. All rights reserved.
+ * Copyright (c) 2021-2023 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -25,6 +25,9 @@
 
 #pragma once
 
+#include "WebGPU.h"
+#include "WebGPUExt.h"
+#include <Metal/Metal.h>
 #include <optional>
 #include <wtf/Vector.h>
 
@@ -36,9 +39,12 @@ struct HardwareCapabilities {
 
     struct BaseCapabilities {
         MTLArgumentBuffersTier argumentBuffersTier { MTLArgumentBuffersTier1 };
-        bool supportsNonPrivateDepthStencilTextures { false };
         id<MTLCounterSet> timestampCounterSet { nil };
         id<MTLCounterSet> statisticCounterSet { nil };
+        uint32_t memoryBarrierLimit { 0 };
+        bool supportsNonPrivateDepthStencilTextures { false };
+        bool canPresentRGB10A2PixelFormats { false };
+        bool supportsResidencySets { false };
     } baseCapabilities;
 };
 
@@ -47,5 +53,6 @@ bool isValid(const WGPULimits&);
 WGPULimits defaultLimits();
 bool anyLimitIsBetterThan(const WGPULimits& target, const WGPULimits& reference);
 bool includesUnsupportedFeatures(const Vector<WGPUFeatureName>& target, const Vector<WGPUFeatureName>& reference);
+bool isShaderValidationEnabled(id<MTLDevice>);
 
 } // namespace WebGPU

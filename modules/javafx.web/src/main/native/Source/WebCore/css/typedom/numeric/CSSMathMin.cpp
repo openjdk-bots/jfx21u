@@ -26,16 +26,16 @@
 #include "config.h"
 #include "CSSMathMin.h"
 
-#if ENABLE(CSS_TYPED_OM)
-
+#include "CSSCalcTree.h"
 #include "CSSNumericArray.h"
 #include "ExceptionOr.h"
-#include <wtf/IsoMallocInlines.h>
+#include <wtf/FixedVector.h>
+#include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/StringBuilder.h>
 
 namespace WebCore {
 
-WTF_MAKE_ISO_ALLOCATED_IMPL(CSSMathMin);
+WTF_MAKE_TZONE_OR_ISO_ALLOCATED_IMPL(CSSMathMin);
 
 ExceptionOr<Ref<CSSMathMin>> CSSMathMin::create(FixedVector<CSSNumberish>&& numberishes)
 {
@@ -45,11 +45,11 @@ ExceptionOr<Ref<CSSMathMin>> CSSMathMin::create(FixedVector<CSSNumberish>&& numb
 ExceptionOr<Ref<CSSMathMin>> CSSMathMin::create(Vector<Ref<CSSNumericValue>>&& values)
 {
     if (values.isEmpty())
-        return Exception { SyntaxError };
+        return Exception { ExceptionCode::SyntaxError };
 
     auto type = CSSNumericType::addTypes(values);
     if (!type)
-        return Exception { TypeError };
+        return Exception { ExceptionCode::TypeError };
 
     return adoptRef(*new CSSMathMin(WTFMove(values), WTFMove(*type)));
 }
@@ -69,10 +69,10 @@ void CSSMathMin::serialize(StringBuilder& builder, OptionSet<SerializationArgume
 {
     // https://drafts.css-houdini.org/css-typed-om/#calc-serialization
     if (!arguments.contains(SerializationArguments::WithoutParentheses))
-        builder.append("min(");
+        builder.append("min("_s);
     m_values->forEach([&](auto& numericValue, bool first) {
         if (!first)
-            builder.append(", ");
+            builder.append(", "_s);
         numericValue.serialize(builder, { SerializationArguments::Nested, SerializationArguments::WithoutParentheses });
     });
     if (!arguments.contains(SerializationArguments::WithoutParentheses))
@@ -98,6 +98,20 @@ auto CSSMathMin::toSumValue() const -> std::optional<SumValue>
     return currentMax;
 }
 
-} // namespace WebCore
+std::optional<CSSCalc::Child> CSSMathMin::toCalcTreeNode() const
+{
+    CSSCalc::Children children = WTF::compactMap(m_values->array(), [](auto& child) {
+        return child->toCalcTreeNode();
+    });
+    if (children.isEmpty())
+        return std::nullopt;
 
-#endif
+    auto min = CSSCalc::Min { .children = WTFMove(children) };
+    auto type = CSSCalc::toType(min);
+    if (!type)
+        return std::nullopt;
+
+    return CSSCalc::makeChild(WTFMove(min), *type);
+}
+
+} // namespace WebCore

@@ -39,7 +39,7 @@ const ClassInfo JSRemoteFunction::s_info = { "Function"_s, &Base::s_info, nullpt
 
 JSRemoteFunction::JSRemoteFunction(VM& vm, NativeExecutable* executable, JSGlobalObject* globalObject, Structure* structure, JSObject* targetFunction)
     : Base(vm, executable, globalObject, structure)
-    , m_targetFunction(vm, this, targetFunction)
+    , m_targetFunction(targetFunction, WriteBarrierEarlyInit)
     , m_length(0.0)
 {
 }
@@ -104,14 +104,14 @@ JSC_DEFINE_HOST_FUNCTION(remoteFunctionCallForJSFunction, (JSGlobalObject* globa
         RETURN_IF_EXCEPTION(scope, clearArgOverflowCheckAndReturnAbortValue());
         args.append(wrappedValue);
     }
-    if (UNLIKELY(args.hasOverflowed())) {
+    if (args.hasOverflowed()) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
         return { };
     }
     ExecutableBase* executable = targetFunction->executable();
     if (executable->hasJITCodeForCall()) {
         // Force the executable to cache its arity entrypoint.
-        executable->entrypointFor(CodeForCall, MustCheckArity);
+        executable->entrypointFor(CodeSpecializationKind::CodeForCall, ArityCheckMode::MustCheckArity);
     }
 
     auto callData = JSC::getCallData(targetFunction);
@@ -132,12 +132,20 @@ JSC_DEFINE_HOST_FUNCTION(remoteFunctionCallGeneric, (JSGlobalObject* globalObjec
     JSGlobalObject* targetGlobalObject = targetFunction->globalObject();
 
     MarkedArgumentBuffer args;
+    auto clearArgOverflowCheckAndReturnAbortValue = [&] () -> EncodedJSValue {
+        // This is only called because we'll be imminently returning due to an
+        // exception i.e. we won't be using the args, and we don't care if they
+        // overflowed. However, we still need to call overflowCheckNotNeeded()
+        // to placate an ASSERT in the MarkedArgumentBuffer destructor.
+        args.overflowCheckNotNeeded();
+        return { };
+    };
     for (unsigned i = 0; i < callFrame->argumentCount(); ++i) {
         JSValue wrappedValue = wrapArgument(globalObject, targetGlobalObject, callFrame->uncheckedArgument(i));
-        RETURN_IF_EXCEPTION(scope, { });
+        RETURN_IF_EXCEPTION(scope, clearArgOverflowCheckAndReturnAbortValue());
         args.append(wrappedValue);
     }
-    if (UNLIKELY(args.hasOverflowed())) {
+    if (args.hasOverflowed()) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
         return { };
     }
@@ -207,12 +215,16 @@ void JSRemoteFunction::copyNameAndLength(JSGlobalObject* globalObject)
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    PropertySlot slot(m_targetFunction.get(), PropertySlot::InternalMethodType::Get);
+    PropertySlot slot(m_targetFunction.get(), PropertySlot::InternalMethodType::GetOwnProperty);
     bool targetHasLength = m_targetFunction->getOwnPropertySlotInline(globalObject, vm.propertyNames->length, slot);
     RETURN_IF_EXCEPTION(scope, void());
 
     if (targetHasLength) {
-        JSValue targetLength = slot.getValue(globalObject, vm.propertyNames->length);
+        JSValue targetLength;
+        if (!slot.isTaintedByOpaqueObject()) [[likely]]
+            targetLength = slot.getValue(globalObject, vm.propertyNames->length);
+        else
+            targetLength = m_targetFunction->get(globalObject, vm.propertyNames->length);
         RETURN_IF_EXCEPTION(scope, void());
         double targetLengthAsInt = targetLength.toIntegerOrInfinity(globalObject);
         RETURN_IF_EXCEPTION(scope, void());
@@ -239,7 +251,7 @@ void JSRemoteFunction::finishCreation(JSGlobalObject* globalObject, VM& vm)
     copyNameAndLength(globalObject);
 
     auto* exception = scope.exception();
-    if (UNLIKELY(exception && !vm.isTerminationException(exception))) {
+    if (exception && !vm.isTerminationException(exception)) [[unlikely]] {
         scope.clearException();
         throwTypeError(globalObject, scope, "wrapping returned function throws an error"_s);
     }

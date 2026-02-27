@@ -33,7 +33,8 @@
 namespace WebCore {
 
 class TemplateContentDocumentFragment final : public DocumentFragment {
-    WTF_MAKE_ISO_ALLOCATED(TemplateContentDocumentFragment);
+    WTF_MAKE_TZONE_OR_ISO_ALLOCATED(TemplateContentDocumentFragment);
+    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(TemplateContentDocumentFragment);
 public:
     static Ref<TemplateContentDocumentFragment> create(Document& document, const Element& host)
     {
@@ -45,14 +46,14 @@ public:
 
 private:
     TemplateContentDocumentFragment(Document& document, const Element& host)
-        : DocumentFragment(document, CreateDocumentFragment)
+        : DocumentFragment(document)
         , m_host(host)
     {
     }
 
     bool isTemplateContent() const override { return true; }
 
-    WeakPtr<const Element> m_host;
+    WeakPtr<const Element, WeakPtrImplWithEventTargetData> m_host;
 };
 
 } // namespace WebCore

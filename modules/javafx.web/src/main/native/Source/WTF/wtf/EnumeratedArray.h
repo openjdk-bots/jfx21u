@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2022 Apple Inc. All rights reserved.
+ * Copyright (C) 2022-2023 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -26,6 +26,7 @@
 #pragma once
 
 #include <array>
+#include <wtf/EnumTraits.h>
 
 namespace WTF {
 
@@ -33,9 +34,9 @@ namespace WTF {
 // This assumes the values of the enum start at 0 and monotonically increase by 1
 // (so the conversion function between size_t and the enum is just a simple static_cast).
 // LastValue is the maximum value of the enum, which determines the size of the array.
-template <typename Key, typename T, Key LastValue>
+template <typename Key, typename T, Key LastValue = EnumTraits<Key>::values::max>
 class EnumeratedArray {
-    WTF_MAKE_FAST_ALLOCATED;
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(EnumeratedArray);
 public:
     using value_type = T;
     using size_type = Key;
@@ -43,14 +44,7 @@ public:
     using const_reference = const value_type&;
     using pointer = value_type*;
     using const_pointer = const value_type*;
-
-private:
-    // We add 1 to the size because we expect that LastValue is the maximum value of the enum,
-    // rather than the count of items in the enum.
-    // We're assuming the values in the enum are zero-indexed.
     using UnderlyingType = std::array<T, static_cast<std::size_t>(LastValue) + 1>;
-
-public:
     using iterator = typename UnderlyingType::iterator;
     using const_iterator = typename UnderlyingType::const_iterator;
     using reverse_iterator = std::reverse_iterator<iterator>;
@@ -90,112 +84,112 @@ public:
         return *this;
     }
 
-    constexpr reference at(size_type pos)
+    constexpr reference at(size_type pos) LIFETIME_BOUND
     {
         return m_storage.at(index(pos));
     }
 
-    constexpr const_reference at(size_type pos) const
+    constexpr const_reference at(size_type pos) const LIFETIME_BOUND
     {
         return m_storage.at(index(pos));
     }
 
-    constexpr reference operator[](size_type pos)
+    constexpr reference operator[](size_type pos) LIFETIME_BOUND
     {
         return m_storage[index(pos)];
     }
 
-    constexpr const_reference operator[](size_type pos) const
+    constexpr const_reference operator[](size_type pos) const LIFETIME_BOUND
     {
         return m_storage[index(pos)];
     }
 
-    constexpr reference front()
+    constexpr reference front() LIFETIME_BOUND
     {
         return m_storage.front();
     }
 
-    constexpr const_reference front() const
+    constexpr const_reference front() const LIFETIME_BOUND
     {
         return m_storage.front();
     }
 
-    constexpr reference back()
+    constexpr reference back() LIFETIME_BOUND
     {
         return m_storage.back();
     }
 
-    constexpr const_reference back() const
+    constexpr const_reference back() const LIFETIME_BOUND
     {
         return m_storage.back();
     }
 
-    constexpr T* data() noexcept
+    constexpr T* data() noexcept LIFETIME_BOUND
     {
         return m_storage.data();
     }
 
-    constexpr const T* data() const noexcept
+    constexpr const T* data() const noexcept LIFETIME_BOUND
     {
         return m_storage.data();
     }
 
-    constexpr iterator begin() noexcept
+    constexpr iterator begin() noexcept LIFETIME_BOUND
     {
         return m_storage.begin();
     }
 
-    constexpr const_iterator begin() const noexcept
+    constexpr const_iterator begin() const noexcept LIFETIME_BOUND
     {
         return m_storage.begin();
     }
 
-    constexpr const_iterator cbegin() const noexcept
+    constexpr const_iterator cbegin() const noexcept LIFETIME_BOUND
     {
         return m_storage.cbegin();
     }
 
-    constexpr iterator end() noexcept
+    constexpr iterator end() noexcept LIFETIME_BOUND
     {
         return m_storage.end();
     }
 
-    constexpr const_iterator end() const noexcept
+    constexpr const_iterator end() const noexcept LIFETIME_BOUND
     {
         return m_storage.end();
     }
 
-    constexpr const_iterator cend() const noexcept
+    constexpr const_iterator cend() const noexcept LIFETIME_BOUND
     {
         return m_storage.cend();
     }
 
-    constexpr reverse_iterator rbegin() noexcept
+    constexpr reverse_iterator rbegin() noexcept LIFETIME_BOUND
     {
         return m_storage.rbegin();
     }
 
-    constexpr const_reverse_iterator rbegin() const noexcept
+    constexpr const_reverse_iterator rbegin() const noexcept LIFETIME_BOUND
     {
         return m_storage.rbegin();
     }
 
-    constexpr const_reverse_iterator crbegin() const noexcept
+    constexpr const_reverse_iterator crbegin() const noexcept LIFETIME_BOUND
     {
         return m_storage.crbegin();
     }
 
-    constexpr reverse_iterator rend() noexcept
+    constexpr reverse_iterator rend() noexcept LIFETIME_BOUND
     {
         return m_storage.rend();
     }
 
-    constexpr const_reverse_iterator rend() const noexcept
+    constexpr const_reverse_iterator rend() const noexcept LIFETIME_BOUND
     {
         return m_storage.rend();
     }
 
-    constexpr const_reverse_iterator crend() const noexcept
+    constexpr const_reverse_iterator crend() const noexcept LIFETIME_BOUND
     {
         return m_storage.crend();
     }
@@ -232,37 +226,13 @@ public:
     }
 
     template <typename Key2, typename T2, Key2 LastValue2>
-    bool operator!=(const EnumeratedArray<Key2, T2, LastValue2>& rhs) const
+    std::strong_ordering operator<=>(const EnumeratedArray<Key2, T2, LastValue2>& rhs) const
     {
-        return m_storage != rhs.m_storage;
-    }
-
-    template <typename Key2, typename T2, Key2 LastValue2>
-    bool operator<(const EnumeratedArray<Key2, T2, LastValue2>& rhs) const
-    {
-        return m_storage < rhs.m_storage;
-    }
-
-    template <typename Key2, typename T2, Key2 LastValue2>
-    bool operator<=(const EnumeratedArray<Key2, T2, LastValue2>& rhs) const
-    {
-        return m_storage <= rhs.m_storage;
-    }
-
-    template <typename Key2, typename T2, Key2 LastValue2>
-    bool operator>(const EnumeratedArray<Key2, T2, LastValue2>& rhs) const
-    {
-        return m_storage > rhs.m_storage;
-    }
-
-    template <typename Key2, typename T2, Key2 LastValue2>
-    bool operator>=(const EnumeratedArray<Key2, T2, LastValue2>& rhs) const
-    {
-        return m_storage >= rhs.m_storage;
+        return m_storage <=> rhs.m_storage;
     }
 
 private:
-    typename UnderlyingType::size_type index(size_type pos)
+    typename UnderlyingType::size_type index(size_type pos) const
     {
         return static_cast<typename UnderlyingType::size_type>(pos);
     }

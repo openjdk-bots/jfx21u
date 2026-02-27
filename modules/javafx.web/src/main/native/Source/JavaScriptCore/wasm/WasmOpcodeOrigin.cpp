@@ -26,15 +26,51 @@
 #include "config.h"
 #include "WasmOpcodeOrigin.h"
 
-#if ENABLE(WEBASSEMBLY_B3JIT)
+#include "B3Origin.h"
+
+#include <wtf/text/MakeString.h>
+
+#if ENABLE(WEBASSEMBLY_OMGJIT)
 
 namespace JSC { namespace Wasm {
 
+OpcodeOrigin::OpcodeOrigin(B3::Origin origin)
+{
+    ASSERT(origin.isPackedWasmOrigin());
+    packedData = origin.m_data.bits();
+}
+
+B3::Origin OpcodeOrigin::asB3Origin()
+{
+    return B3::Origin(packedData);
+}
+
 void OpcodeOrigin::dump(PrintStream& out) const
 {
+    switch (opcode()) {
+#if USE(JSVALUE64)
+    case OpType::ExtGC:
+        out.print("{opcode: ", makeString(gcOpcode()), ", location: ", RawHex(location()), "}");
+        break;
+    case OpType::Ext1:
+        out.print("{opcode: ", makeString(ext1Opcode()), ", location: ", RawHex(location()), "}");
+        break;
+    case OpType::ExtSIMD:
+        out.print("{opcode: ", makeString(simdOpcode()), ", location: ", RawHex(location()), "}");
+        break;
+    case OpType::ExtAtomic:
+        out.print("{opcode: ", makeString(atomicOpcode()), ", location: ", RawHex(location()), "}");
+        break;
+#endif
+    default:
     out.print("{opcode: ", makeString(opcode()), ", location: ", RawHex(location()), "}");
+        break;
+    }
 }
+
+static_assert(sizeof(OpcodeOrigin) == sizeof(uint64_t), "this packing doesn't work if this isn't the case");
+static_assert(sizeof(B3::Origin) == sizeof(uint64_t), "this packing doesn't work if this isn't the case");
 
 } } // namespace JSC::Wasm
 
-#endif // ENABLE(WEBASSEMBLY_B3JIT)
+#endif // ENABLE(WEBASSEMBLY_OMGJIT)

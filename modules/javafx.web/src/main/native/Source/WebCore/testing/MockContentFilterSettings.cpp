@@ -33,11 +33,13 @@
 #include "MockContentFilter.h"
 #include "MockContentFilterManager.h"
 #include <wtf/NeverDestroyed.h>
+#include <wtf/text/MakeString.h>
 
 namespace WebCore {
 
 MockContentFilterSettings& MockContentFilterSettings::singleton()
 {
+    MockContentFilter::ensureInstalled();
     static NeverDestroyed<MockContentFilterSettings> settings;
     return settings;
 }
@@ -50,7 +52,6 @@ void MockContentFilterSettings::reset()
 
 void MockContentFilterSettings::setEnabled(bool enabled)
 {
-    MockContentFilter::ensureInstalled();
     m_enabled = enabled;
     MockContentFilterManager::singleton().notifySettingsChanged(singleton());
 }
@@ -87,7 +88,7 @@ void MockContentFilterSettings::setModifiedRequestURL(const String& modifiedRequ
 
 const String& MockContentFilterSettings::unblockRequestURL() const
 {
-    static NeverDestroyed<String> unblockRequestURL = makeString(ContentFilter::urlScheme(), "://", unblockURLHost());
+    static NeverDestroyed<String> unblockRequestURL = makeString(ContentFilter::urlScheme(), "://"_s, unblockURLHost());
     return unblockRequestURL;
 }
 

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2021 Apple Inc. All rights reserved.
+ * Copyright (C) 2021-2022 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -25,20 +25,65 @@
 
 #pragma once
 
+#include "ErrorInstance.h"
+#include "FrameTracers.h"
+#include "LLIntEntrypoint.h"
 #include "Repatch.h"
 
 #include "VMTrapsInlines.h"
 
 namespace JSC {
 
-inline SlowPathReturnType handleHostCall(JSGlobalObject* globalObject, CallFrame* calleeFrame, JSValue callee, CallLinkInfo* callLinkInfo)
+inline void* throwNotAFunctionErrorFromCallIC(JSGlobalObject* globalObject, JSCell* owner, JSValue callee, CallLinkInfo* callLinkInfo)
 {
-    VM& vm = globalObject->vm();
+    VM& vm = getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto errorMessage = constructErrorMessage(globalObject, callee, "is not a function"_s);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (!errorMessage) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return nullptr;
+    }
+
+    // Call IC will throw these errors after throwing away the caller's frame when it is a tail-call.
+    // But we would like to have error information for them from the thrown frame.
+    // This frame information can be reconstructed easily since we have CodeOrigin and owner CodeBlock for CallLinkInfo.
+    auto [codeBlock, bytecodeIndex] = callLinkInfo->retrieveCaller(owner);
+    if (codeBlock)
+        errorMessage = appendSourceToErrorMessage(codeBlock, bytecodeIndex, errorMessage, runtimeTypeForValue(callee), notAFunctionSourceAppender);
+    auto* error = ErrorInstance::create(vm, globalObject->errorStructure(ErrorType::TypeError), errorMessage, JSValue(), ErrorType::TypeError, owner, callLinkInfo);
+    throwException(globalObject, scope, error);
+    return nullptr;
+}
+
+inline void* throwNotAConstructorErrorFromCallIC(JSGlobalObject* globalObject, JSCell* owner, JSValue callee, CallLinkInfo* callLinkInfo)
+{
+    VM& vm = getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto errorMessage = constructErrorMessage(globalObject, callee, "is not a constructor"_s);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (!errorMessage) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return nullptr;
+    }
+    // Call IC will throw these errors after throwing away the caller's frame when it is a tail-call.
+    // But we would like to have error information for them from the thrown frame.
+    // This frame information can be reconstructed easily since we have CodeOrigin and owner CodeBlock for CallLinkInfo.
+    auto [codeBlock, bytecodeIndex] = callLinkInfo->retrieveCaller(owner);
+    if (codeBlock)
+        errorMessage = appendSourceToErrorMessage(codeBlock, bytecodeIndex, errorMessage, runtimeTypeForValue(callee), defaultSourceAppender);
+    auto* error = ErrorInstance::create(vm, globalObject->errorStructure(ErrorType::TypeError), errorMessage, JSValue(), ErrorType::TypeError, owner, callLinkInfo);
+    throwException(globalObject, scope, error);
+    return nullptr;
+}
+
+inline void* handleHostCall(VM& vm, JSCell* owner, CallFrame* calleeFrame, JSValue callee, CallLinkInfo* callLinkInfo)
+{
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     calleeFrame->setCodeBlock(nullptr);
 
-    if (callLinkInfo->specializationKind() == CodeForCall) {
+    if (callLinkInfo->specializationKind() == CodeSpecializationKind::CodeForCall) {
         auto callData = JSC::getCallData(callee);
         ASSERT(callData.type != CallData::Type::JS);
 
@@ -46,26 +91,19 @@ inline SlowPathReturnType handleHostCall(JSGlobalObject* globalObject, CallFrame
             NativeCallFrameTracer tracer(vm, calleeFrame);
             calleeFrame->setCallee(asObject(callee));
             vm.encodedHostCallReturnValue = callData.native.function(asObject(callee)->globalObject(), calleeFrame);
-            DisallowGC disallowGC;
-            if (UNLIKELY(scope.exception())) {
-                return encodeResult(
-                    vm.getCTIThrowExceptionFromCallSlowPath().code().executableAddress(),
-                    reinterpret_cast<void*>(KeepTheFrame));
+            AssertNoGC assertNoGC;
+            if (scope.exception()) [[unlikely]]
+                return nullptr;
+            return LLInt::getHostCallReturnValueEntrypoint().code().taggedPtr();
             }
 
-            return encodeResult(
-                LLInt::getHostCallReturnValueEntrypoint().code().executableAddress(),
-                reinterpret_cast<void*>(callLinkInfo->callMode() == CallMode::Tail ? ReuseTheFrame : KeepTheFrame));
-        }
-
+        auto* globalObject = callLinkInfo->globalObjectForSlowPath(owner);
+        calleeFrame->setCallee(globalObject->partiallyInitializedFrameCallee());
         ASSERT(callData.type == CallData::Type::None);
-        throwException(globalObject, scope, createNotAFunctionError(globalObject, callee));
-        return encodeResult(
-            vm.getCTIThrowExceptionFromCallSlowPath().code().executableAddress(),
-            reinterpret_cast<void*>(KeepTheFrame));
+        RELEASE_AND_RETURN(scope, throwNotAFunctionErrorFromCallIC(globalObject, owner, callee, callLinkInfo));
     }
 
-    ASSERT(callLinkInfo->specializationKind() == CodeForConstruct);
+    ASSERT(callLinkInfo->specializationKind() == CodeSpecializationKind::CodeForConstruct);
 
     auto constructData = JSC::getConstructData(callee);
     ASSERT(constructData.type != CallData::Type::JS);
@@ -74,57 +112,62 @@ inline SlowPathReturnType handleHostCall(JSGlobalObject* globalObject, CallFrame
         NativeCallFrameTracer tracer(vm, calleeFrame);
         calleeFrame->setCallee(asObject(callee));
         vm.encodedHostCallReturnValue = constructData.native.function(asObject(callee)->globalObject(), calleeFrame);
-        DisallowGC disallowGC;
-        if (UNLIKELY(scope.exception())) {
-            return encodeResult(
-                vm.getCTIThrowExceptionFromCallSlowPath().code().executableAddress(),
-                reinterpret_cast<void*>(KeepTheFrame));
+        AssertNoGC assertNoGC;
+        if (scope.exception()) [[unlikely]]
+            return nullptr;
+        return LLInt::getHostCallReturnValueEntrypoint().code().taggedPtr();
         }
 
-        return encodeResult(LLInt::getHostCallReturnValueEntrypoint().code().executableAddress(), reinterpret_cast<void*>(KeepTheFrame));
-    }
-
+    auto* globalObject = callLinkInfo->globalObjectForSlowPath(owner);
+    calleeFrame->setCallee(globalObject->partiallyInitializedFrameCallee());
     ASSERT(constructData.type == CallData::Type::None);
-    throwException(globalObject, scope, createNotAConstructorError(globalObject, callee));
-    return encodeResult(
-        vm.getCTIThrowExceptionFromCallSlowPath().code().executableAddress(),
-        reinterpret_cast<void*>(KeepTheFrame));
+    RELEASE_AND_RETURN(scope, throwNotAConstructorErrorFromCallIC(globalObject, owner, callee, callLinkInfo));
 }
 
-ALWAYS_INLINE SlowPathReturnType linkFor(CallFrame* calleeFrame, JSGlobalObject* globalObject, CallLinkInfo* callLinkInfo)
+ALWAYS_INLINE void* linkFor(VM& vm, JSCell* owner, CallFrame* calleeFrame, CallLinkInfo* callLinkInfo)
 {
-    CallFrame* callFrame = calleeFrame->callerFrame();
-    VM& vm = globalObject->vm();
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 
     CodeSpecializationKind kind = callLinkInfo->specializationKind();
-    NativeCallFrameTracer tracer(vm, callFrame);
-
-    RELEASE_ASSERT(!callLinkInfo->isDirect());
 
     JSValue calleeAsValue = calleeFrame->guaranteedJSValueCallee();
     JSCell* calleeAsFunctionCell = getJSFunction(calleeAsValue);
     if (!calleeAsFunctionCell) {
         if (auto* internalFunction = jsDynamicCast<InternalFunction*>(calleeAsValue)) {
-            MacroAssemblerCodePtr<JSEntryPtrTag> codePtr = vm.getCTIInternalFunctionTrampolineFor(kind);
+            CodePtr<JSEntryPtrTag> codePtr = vm.getCTIInternalFunctionTrampolineFor(kind);
             RELEASE_ASSERT(!!codePtr);
 
+            switch (callLinkInfo->mode()) {
+            case CallLinkInfo::Mode::Init: {
             if (!callLinkInfo->seenOnce())
                 callLinkInfo->setSeen();
             else
-                linkMonomorphicCall(vm, calleeFrame, *callLinkInfo, nullptr, internalFunction, codePtr);
+                    linkMonomorphicCall(vm, owner, *callLinkInfo, nullptr, internalFunction, codePtr);
+                break;
+            }
+            case CallLinkInfo::Mode::Monomorphic:
+            case CallLinkInfo::Mode::Polymorphic: {
+                if (kind == CodeSpecializationKind::CodeForCall) {
+                    linkPolymorphicCall(vm, owner, calleeFrame, *callLinkInfo, CallVariant(internalFunction));
+                    break;
+                }
+                callLinkInfo->setVirtualCall(vm);
+                break;
+            }
+            case CallLinkInfo::Mode::Virtual:
+                break;
+            }
 
-            void* linkedTarget = codePtr.executableAddress();
-            return encodeResult(linkedTarget, reinterpret_cast<void*>(callLinkInfo->callMode() == CallMode::Tail ? ReuseTheFrame : KeepTheFrame));
+            return codePtr.taggedPtr();
         }
-        RELEASE_AND_RETURN(throwScope, handleHostCall(globalObject, calleeFrame, calleeAsValue, callLinkInfo));
+        RELEASE_AND_RETURN(throwScope, handleHostCall(vm, owner, calleeFrame, calleeAsValue, callLinkInfo));
     }
 
     JSFunction* callee = jsCast<JSFunction*>(calleeAsFunctionCell);
     JSScope* scope = callee->scopeUnchecked();
     ExecutableBase* executable = callee->executable();
 
-    MacroAssemblerCodePtr<JSEntryPtrTag> codePtr;
+    CodePtr<JSEntryPtrTag> codePtr;
     CodeBlock* codeBlock = nullptr;
 
     DeferTraps deferTraps(vm); // We can't jettison any code until after we link the call.
@@ -132,61 +175,70 @@ ALWAYS_INLINE SlowPathReturnType linkFor(CallFrame* calleeFrame, JSGlobalObject*
     if (executable->isHostFunction()) {
         codePtr = jsToWasmICCodePtr(kind, callee);
         if (!codePtr)
-            codePtr = executable->entrypointFor(kind, MustCheckArity);
+            codePtr = executable->entrypointFor(kind, ArityCheckMode::MustCheckArity);
     } else {
         FunctionExecutable* functionExecutable = static_cast<FunctionExecutable*>(executable);
 
-        auto handleThrowException = [&] () {
-            void* throwTarget = vm.getCTIThrowExceptionFromCallSlowPath().code().executableAddress();
-            return encodeResult(throwTarget, reinterpret_cast<void*>(KeepTheFrame));
-        };
-
         if (!isCall(kind) && functionExecutable->constructAbility() == ConstructAbility::CannotConstruct) {
-            throwException(globalObject, throwScope, createNotAConstructorError(globalObject, callee));
-            return handleThrowException();
+            auto* globalObject = callLinkInfo->globalObjectForSlowPath(owner);
+            calleeFrame->setCallee(globalObject->partiallyInitializedFrameCallee());
+            RELEASE_AND_RETURN(throwScope, throwNotAConstructorErrorFromCallIC(globalObject, owner, callee, callLinkInfo));
         }
 
         CodeBlock** codeBlockSlot = calleeFrame->addressOfCodeBlock();
         functionExecutable->prepareForExecution<FunctionExecutable>(vm, callee, scope, kind, *codeBlockSlot);
-        RETURN_IF_EXCEPTION(throwScope, handleThrowException());
+        RETURN_IF_EXCEPTION(throwScope, nullptr);
 
         codeBlock = *codeBlockSlot;
         ASSERT(codeBlock);
 
         ArityCheckMode arity;
         if (calleeFrame->argumentCountIncludingThis() < static_cast<size_t>(codeBlock->numParameters()) || callLinkInfo->isVarargs())
-            arity = MustCheckArity;
+            arity = ArityCheckMode::MustCheckArity;
         else
-            arity = ArityCheckNotRequired;
+            arity = ArityCheckMode::ArityCheckNotRequired;
         codePtr = functionExecutable->entrypointFor(kind, arity);
     }
 
+    switch (callLinkInfo->mode()) {
+    case CallLinkInfo::Mode::Init: {
     if (!callLinkInfo->seenOnce())
         callLinkInfo->setSeen();
     else
-        linkMonomorphicCall(vm, calleeFrame, *callLinkInfo, codeBlock, callee, codePtr);
+            linkMonomorphicCall(vm, owner, *callLinkInfo, codeBlock, callee, codePtr);
+        break;
+    }
+    case CallLinkInfo::Mode::Monomorphic:
+    case CallLinkInfo::Mode::Polymorphic: {
+        if (kind == CodeSpecializationKind::CodeForCall) {
+            linkPolymorphicCall(vm, owner, calleeFrame, *callLinkInfo, CallVariant(callee));
+            break;
+        }
+        callLinkInfo->setVirtualCall(vm);
+        break;
+    }
+    case CallLinkInfo::Mode::Virtual:
+        break;
+    }
 
-    return encodeResult(codePtr.executableAddress(), reinterpret_cast<void*>(callLinkInfo->callMode() == CallMode::Tail ? ReuseTheFrame : KeepTheFrame));
+    return codePtr.taggedPtr();
 }
 
-ALWAYS_INLINE SlowPathReturnType virtualForWithFunction(JSGlobalObject* globalObject, CallFrame* calleeFrame, CallLinkInfo* callLinkInfo, JSCell*& calleeAsFunctionCell)
+ALWAYS_INLINE void* virtualForWithFunction(VM& vm, JSCell* owner, CallFrame* calleeFrame, CallLinkInfo* callLinkInfo, JSCell*& calleeAsFunctionCell)
 {
-    CallFrame* callFrame = calleeFrame->callerFrame();
-    VM& vm = globalObject->vm();
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 
     CodeSpecializationKind kind = callLinkInfo->specializationKind();
-    NativeCallFrameTracer tracer(vm, callFrame);
 
     JSValue calleeAsValue = calleeFrame->guaranteedJSValueCallee();
     calleeAsFunctionCell = getJSFunction(calleeAsValue);
-    if (UNLIKELY(!calleeAsFunctionCell)) {
+    if (!calleeAsFunctionCell) [[unlikely]] {
         if (jsDynamicCast<InternalFunction*>(calleeAsValue)) {
-            MacroAssemblerCodePtr<JSEntryPtrTag> codePtr = vm.getCTIInternalFunctionTrampolineFor(kind);
+            CodePtr<JSEntryPtrTag> codePtr = vm.getCTIInternalFunctionTrampolineFor(kind);
             ASSERT(!!codePtr);
-            return encodeResult(codePtr.executableAddress(), reinterpret_cast<void*>(callLinkInfo->callMode() == CallMode::Tail ? ReuseTheFrame : KeepTheFrame));
+            return codePtr.taggedPtr();
         }
-        RELEASE_AND_RETURN(throwScope, handleHostCall(globalObject, calleeFrame, calleeAsValue, callLinkInfo));
+        RELEASE_AND_RETURN(throwScope, handleHostCall(vm, owner, calleeFrame, calleeAsValue, callLinkInfo));
     }
 
     JSFunction* function = jsCast<JSFunction*>(calleeAsFunctionCell);
@@ -198,26 +250,20 @@ ALWAYS_INLINE SlowPathReturnType virtualForWithFunction(JSGlobalObject* globalOb
     if (!executable->isHostFunction()) {
         FunctionExecutable* functionExecutable = jsCast<FunctionExecutable*>(executable);
 
-        auto handleThrowException = [&] () {
-            void* throwTarget = vm.getCTIThrowExceptionFromCallSlowPath().code().executableAddress();
-            return encodeResult(throwTarget, reinterpret_cast<void*>(KeepTheFrame));
-        };
-
         if (!isCall(kind) && functionExecutable->constructAbility() == ConstructAbility::CannotConstruct) {
-            throwException(globalObject, throwScope, createNotAConstructorError(globalObject, function));
-            return handleThrowException();
+            auto* globalObject = callLinkInfo->globalObjectForSlowPath(owner);
+            calleeFrame->setCallee(globalObject->partiallyInitializedFrameCallee());
+            RELEASE_AND_RETURN(throwScope, throwNotAConstructorErrorFromCallIC(globalObject, owner, function, callLinkInfo));
         }
 
         CodeBlock** codeBlockSlot = calleeFrame->addressOfCodeBlock();
         functionExecutable->prepareForExecution<FunctionExecutable>(vm, function, scope, kind, *codeBlockSlot);
-        RETURN_IF_EXCEPTION(throwScope, handleThrowException());
+        RETURN_IF_EXCEPTION(throwScope, nullptr);
     }
 
     // FIXME: Support wasm IC.
     // https://bugs.webkit.org/show_bug.cgi?id=220339
-    return encodeResult(executable->entrypointFor(
-        kind, MustCheckArity).executableAddress(),
-        reinterpret_cast<void*>(callLinkInfo->callMode() == CallMode::Tail ? ReuseTheFrame : KeepTheFrame));
+    return executable->entrypointFor(kind, ArityCheckMode::MustCheckArity).taggedPtr();
 }
 
 } // namespace JSC

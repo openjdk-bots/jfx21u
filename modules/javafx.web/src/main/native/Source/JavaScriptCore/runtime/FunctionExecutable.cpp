@@ -28,8 +28,10 @@
 
 #include "CodeBlock.h"
 #include "FunctionCodeBlock.h"
+#include "FunctionConstructor.h"
 #include "FunctionExecutableInlines.h"
 #include "FunctionOverrides.h"
+#include "SourceCodeKey.h"
 #include "IsoCellSetInlines.h"
 #include "JSCJSValueInlines.h"
 
@@ -37,18 +39,13 @@ namespace JSC {
 
 const ClassInfo FunctionExecutable::s_info = { "FunctionExecutable"_s, &ScriptExecutable::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(FunctionExecutable) };
 
-FunctionExecutable::FunctionExecutable(VM& vm, const SourceCode& source, UnlinkedFunctionExecutable* unlinkedExecutable, Intrinsic intrinsic, bool isInsideOrdinaryFunction)
-    : ScriptExecutable(vm.functionExecutableStructure.get(), vm, source, unlinkedExecutable->lexicalScopeFeatures(), unlinkedExecutable->derivedContextType(), false, isInsideOrdinaryFunction || !unlinkedExecutable->isArrowFunction(), EvalContextType::None, intrinsic)
-    , m_unlinkedExecutable(vm, this, unlinkedExecutable)
+FunctionExecutable::FunctionExecutable(VM& vm, ScriptExecutable* topLevelExecutable, const SourceCode& source, UnlinkedFunctionExecutable* unlinkedExecutable, Intrinsic intrinsic, bool isInsideOrdinaryFunction)
+    : ScriptExecutable(vm.functionExecutableStructure.get(), vm, source, unlinkedExecutable->lexicallyScopedFeatures(), unlinkedExecutable->derivedContextType(), false, isInsideOrdinaryFunction || !unlinkedExecutable->isArrowFunction(), EvalContextType::None, intrinsic)
+    , m_topLevelExecutable(topLevelExecutable ? topLevelExecutable : this, WriteBarrierEarlyInit)
+    , m_unlinkedExecutable(unlinkedExecutable, WriteBarrierEarlyInit)
 {
     RELEASE_ASSERT(!source.isNull());
     ASSERT(source.length());
-}
-
-void FunctionExecutable::finishCreation(VM& vm, ScriptExecutable* topLevelExecutable)
-{
-    Base::finishCreation(vm);
-    m_topLevelExecutable.set(vm, this, topLevelExecutable ? topLevelExecutable : this);
 }
 
 void FunctionExecutable::destroy(JSCell* cell)
@@ -59,10 +56,10 @@ void FunctionExecutable::destroy(JSCell* cell)
 FunctionCodeBlock* FunctionExecutable::baselineCodeBlockFor(CodeSpecializationKind kind)
 {
     CodeBlock* codeBlock = nullptr;
-    if (kind == CodeForCall)
+    if (kind == CodeSpecializationKind::CodeForCall)
         codeBlock = codeBlockForCall();
     else {
-        RELEASE_ASSERT(kind == CodeForConstruct);
+        RELEASE_ASSERT(kind == CodeSpecializationKind::CodeForConstruct);
         codeBlock = codeBlockForConstruct();
     }
     if (!codeBlock)
@@ -132,17 +129,26 @@ void FunctionExecutable::visitOutputConstraintsImpl(JSCell* cell, Visitor& visit
 
 DEFINE_VISIT_OUTPUT_CONSTRAINTS(FunctionExecutable);
 
-FunctionExecutable* FunctionExecutable::fromGlobalCode(
-    const Identifier& name, JSGlobalObject* globalObject, const SourceCode& source,
-    JSObject*& exception, int overrideLineNumber, std::optional<int> functionConstructorParametersEndPosition)
+FunctionExecutable* FunctionExecutable::fromGlobalCode(const Identifier& name, JSGlobalObject* globalObject, String&& program, const SourceOrigin& sourceOrigin, SourceTaintedOrigin taintedOrigin, const String& sourceURL, const TextPosition& position, LexicallyScopedFeatures lexicallyScopedFeatures, JSObject*& exception, int overrideLineNumber, std::optional<int> functionConstructorParametersEndPosition, FunctionConstructionMode functionConstructionMode)
 {
+    if (overrideLineNumber == overrideLineNumberNotFound) {
+        if (auto* executable = globalObject->tryGetCachedFunctionExecutableForFunctionConstructor(name, program, sourceOrigin, taintedOrigin, sourceURL, position, lexicallyScopedFeatures, functionConstructionMode))
+            return executable;
+    }
+
+    auto source = makeSource(WTFMove(program), sourceOrigin, taintedOrigin, sourceURL, position);
     UnlinkedFunctionExecutable* unlinkedExecutable =
         UnlinkedFunctionExecutable::fromGlobalCode(
-            name, globalObject, source, exception, overrideLineNumber, functionConstructorParametersEndPosition);
+            name, globalObject, source, lexicallyScopedFeatures, exception, overrideLineNumber, functionConstructorParametersEndPosition);
     if (!unlinkedExecutable)
         return nullptr;
 
-    return unlinkedExecutable->link(globalObject->vm(), nullptr, source, overrideLineNumber);
+    auto* executable = unlinkedExecutable->link(globalObject->vm(), nullptr, source, overrideLineNumber);
+    if (overrideLineNumber == overrideLineNumberNotFound) {
+        if (executable)
+            globalObject->cachedFunctionExecutableForFunctionConstructor(executable);
+    }
+    return executable;
 }
 
 FunctionExecutable::RareData& FunctionExecutable::ensureRareDataSlow()
@@ -152,8 +158,8 @@ FunctionExecutable::RareData& FunctionExecutable::ensureRareDataSlow()
     rareData->m_lineCount = lineCount();
     rareData->m_endColumn = endColumn();
     rareData->m_parametersStartOffset = parametersStartOffset();
-    rareData->m_typeProfilingStartOffset = typeProfilingStartOffset();
-    rareData->m_typeProfilingEndOffset = typeProfilingEndOffset();
+    rareData->m_functionStart = functionStart();
+    rareData->m_functionEnd = functionEnd();
     WTF::storeStoreFence();
     m_rareData = WTFMove(rareData);
     return *m_rareData;
@@ -178,59 +184,16 @@ JSString* FunctionExecutable::toStringSlow(JSGlobalObject* globalObject)
     };
 
     if (isBuiltinFunction())
-        return cacheIfNoException(jsMakeNontrivialString(globalObject, "function ", name().string(), "() {\n    [native code]\n}"));
+        return cacheIfNoException(jsMakeNontrivialString(globalObject, "function "_s, name().string(), "() {\n    [native code]\n}"_s));
 
     if (isClass())
         return cache(jsString(vm, classSource().view()));
 
-    ASCIILiteral functionHeader = ""_s;
-    switch (parseMode()) {
-    case SourceParseMode::GeneratorWrapperFunctionMode:
-    case SourceParseMode::GeneratorWrapperMethodMode:
-        functionHeader = "function* "_s;
-        break;
-
-    case SourceParseMode::NormalFunctionMode:
-    case SourceParseMode::GetterMode:
-    case SourceParseMode::SetterMode:
-    case SourceParseMode::MethodMode:
-    case SourceParseMode::ProgramMode:
-    case SourceParseMode::ModuleAnalyzeMode:
-    case SourceParseMode::ModuleEvaluateMode:
-    case SourceParseMode::GeneratorBodyMode:
-    case SourceParseMode::AsyncGeneratorBodyMode:
-    case SourceParseMode::AsyncFunctionBodyMode:
-    case SourceParseMode::AsyncArrowFunctionBodyMode:
-        functionHeader = "function "_s;
-        break;
-
-    case SourceParseMode::ArrowFunctionMode:
-    case SourceParseMode::ClassFieldInitializerMode:
-        break;
-
-    case SourceParseMode::AsyncFunctionMode:
-    case SourceParseMode::AsyncMethodMode:
-        functionHeader = "async function "_s;
-        break;
-
-    case SourceParseMode::AsyncArrowFunctionMode:
-        functionHeader = "async "_s;
-        break;
-
-    case SourceParseMode::AsyncGeneratorWrapperFunctionMode:
-    case SourceParseMode::AsyncGeneratorWrapperMethodMode:
-        functionHeader = "async function* "_s;
-        break;
-    }
-
     StringView src = source().provider()->getRange(
-        parametersStartOffset(),
+        functionStart(),
         parametersStartOffset() + source().length());
 
-    auto name = this->name().string();
-    if (name == vm.propertyNames->starDefaultPrivateName.string())
-        name = emptyAtom();
-    return cacheIfNoException(jsMakeNontrivialString(globalObject, functionHeader, WTFMove(name), src));
+    return cacheIfNoException(jsMakeNontrivialString(globalObject, src));
 }
 
 void FunctionExecutable::overrideInfo(const FunctionOverrideInfo& overrideInfo)
@@ -240,8 +203,8 @@ void FunctionExecutable::overrideInfo(const FunctionOverrideInfo& overrideInfo)
     rareData.m_lineCount = overrideInfo.lineCount;
     rareData.m_endColumn = overrideInfo.endColumn;
     rareData.m_parametersStartOffset = overrideInfo.parametersStartOffset;
-    rareData.m_typeProfilingStartOffset = overrideInfo.typeProfilingStartOffset;
-    rareData.m_typeProfilingEndOffset = overrideInfo.typeProfilingEndOffset;
+    rareData.m_functionStart = overrideInfo.functionStart;
+    rareData.m_functionEnd = overrideInfo.functionEnd;
 }
 
 auto FunctionExecutable::ensureTemplateObjectMap(VM&) -> TemplateObjectMap&

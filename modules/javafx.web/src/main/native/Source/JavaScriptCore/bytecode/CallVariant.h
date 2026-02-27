@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2014-2019 Apple Inc. All rights reserved.
+ * Copyright (C) 2014-2023 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -25,11 +25,12 @@
 
 #pragma once
 
-#include "ExecutableBaseInlines.h"
+#include "ExecutableBase.h"
 #include "FunctionExecutable.h"
 #include "JSCast.h"
 #include "JSFunction.h"
 #include "NativeExecutable.h"
+#include <wtf/TZoneMalloc.h>
 
 namespace JSC {
 
@@ -61,7 +62,7 @@ namespace JSC {
 // cannot use WriteBarrier<> here because this gets used inside the compiler.
 
 class CallVariant {
-    WTF_MAKE_FAST_ALLOCATED;
+    WTF_MAKE_TZONE_ALLOCATED(CallVariant);
 public:
     explicit CallVariant(JSCell* callee = nullptr)
         : m_callee(callee)
@@ -110,12 +111,7 @@ public:
         return m_callee;
     }
 
-    Intrinsic intrinsicFor(CodeSpecializationKind kind) const
-    {
-        if (ExecutableBase* executable = this->executable())
-            return executable->intrinsicFor(kind);
-        return NoIntrinsic;
-    }
+    inline Intrinsic intrinsicFor(CodeSpecializationKind) const;
 
     FunctionExecutable* functionExecutable() const
     {
@@ -151,35 +147,7 @@ public:
         return m_callee == deletedToken();
     }
 
-    bool operator==(const CallVariant& other) const
-    {
-        return m_callee == other.m_callee;
-    }
-
-    bool operator!=(const CallVariant& other) const
-    {
-        return !(*this == other);
-    }
-
-    bool operator<(const CallVariant& other) const
-    {
-        return m_callee < other.m_callee;
-    }
-
-    bool operator>(const CallVariant& other) const
-    {
-        return other < *this;
-    }
-
-    bool operator<=(const CallVariant& other) const
-    {
-        return !(*this < other);
-    }
-
-    bool operator>=(const CallVariant& other) const
-    {
-        return other <= *this;
-    }
+    friend auto operator<=>(const CallVariant&, const CallVariant&) = default;
 
     unsigned hash() const
     {
@@ -187,7 +155,7 @@ public:
     }
 
 private:
-    static JSCell* deletedToken() { return bitwise_cast<JSCell*>(static_cast<uintptr_t>(1)); }
+    static JSCell* deletedToken() { return std::bit_cast<JSCell*>(static_cast<uintptr_t>(1)); }
 
     JSCell* m_callee;
 };

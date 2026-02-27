@@ -33,22 +33,27 @@
 
 #include "ColorBlending.h"
 #include "Document.h"
+#include "DocumentInlines.h"
 #include "FloatRect.h"
-#include "Frame.h"
+#include "FrameInlines.h"
 #include "FrameSelection.h"
-#include "FrameView.h"
 #include "GeometryUtilities.h"
 #include "GraphicsContext.h"
+#include "HostWindow.h"
 #include "ImageBuffer.h"
+#include "LocalFrame.h"
+#include "LocalFrameInlines.h"
+#include "LocalFrameView.h"
 #include "Page.h"
 #include "RenderAncestorIterator.h"
 #include "RenderObject.h"
+#include "RenderStyleInlines.h"
 #include "Settings.h"
 
 namespace WebCore {
 
 struct ScopedFramePaintingState {
-    ScopedFramePaintingState(Frame& frame, Node* node)
+    ScopedFramePaintingState(LocalFrame& frame, Node* node)
         : frame(frame)
         , node(node)
         , paintBehavior(frame.view()->paintBehavior())
@@ -64,19 +69,19 @@ struct ScopedFramePaintingState {
         frame.view()->setNodeToDraw(nullptr);
     }
 
-    const Frame& frame;
+    const LocalFrame& frame;
     const Node* node;
     const OptionSet<PaintBehavior> paintBehavior;
     const Color backgroundColor;
 };
 
-RefPtr<ImageBuffer> snapshotFrameRect(Frame& frame, const IntRect& imageRect, SnapshotOptions&& options)
+RefPtr<ImageBuffer> snapshotFrameRect(LocalFrame& frame, const IntRect& imageRect, SnapshotOptions&& options)
 {
     Vector<FloatRect> clipRects;
     return snapshotFrameRectWithClip(frame, imageRect, clipRects, WTFMove(options));
 }
 
-RefPtr<ImageBuffer> snapshotFrameRectWithClip(Frame& frame, const IntRect& imageRect, const Vector<FloatRect>& clipRects, SnapshotOptions&& options)
+RefPtr<ImageBuffer> snapshotFrameRectWithClip(LocalFrame& frame, const IntRect& imageRect, const Vector<FloatRect>& clipRects, SnapshotOptions&& options)
 {
     if (!frame.page())
         return nullptr;
@@ -84,13 +89,13 @@ RefPtr<ImageBuffer> snapshotFrameRectWithClip(Frame& frame, const IntRect& image
     Ref document = *frame.document();
     document->updateLayout();
 
-    FrameView::SelectionInSnapshot shouldIncludeSelection = FrameView::IncludeSelection;
+    LocalFrameView::SelectionInSnapshot shouldIncludeSelection = LocalFrameView::IncludeSelection;
     if (options.flags.contains(SnapshotFlags::ExcludeSelectionHighlighting))
-        shouldIncludeSelection = FrameView::ExcludeSelection;
+        shouldIncludeSelection = LocalFrameView::ExcludeSelection;
 
-    FrameView::CoordinateSpaceForSnapshot coordinateSpace = FrameView::DocumentCoordinates;
+    LocalFrameView::CoordinateSpaceForSnapshot coordinateSpace = LocalFrameView::DocumentCoordinates;
     if (options.flags.contains(SnapshotFlags::InViewCoordinates))
-        coordinateSpace = FrameView::ViewCoordinates;
+        coordinateSpace = LocalFrameView::ViewCoordinates;
 
     ScopedFramePaintingState state(frame, nullptr);
 
@@ -103,11 +108,21 @@ RefPtr<ImageBuffer> snapshotFrameRectWithClip(Frame& frame, const IntRect& image
         paintBehavior.add(PaintBehavior::SelectionAndBackgroundsOnly);
     if (options.flags.contains(SnapshotFlags::PaintEverythingExcludingSelection))
         paintBehavior.add(PaintBehavior::ExcludeSelection);
+    if (options.flags.contains(SnapshotFlags::ExcludeReplacedContentExceptForIFrames))
+        paintBehavior.add(PaintBehavior::ExcludeReplacedContentExceptForIFrames);
+    if (options.flags.contains(SnapshotFlags::ExcludeText))
+        paintBehavior.add(PaintBehavior::ExcludeText);
+    if (options.flags.contains(SnapshotFlags::FixedAndStickyLayersOnly))
+        paintBehavior.add(PaintBehavior::FixedAndStickyLayersOnly);
+    if (options.flags.contains(SnapshotFlags::DraggableElement))
+        paintBehavior.add(PaintBehavior::DraggableSnapshot);
 
     // Other paint behaviors are set by paintContentsForSnapshot.
     frame.view()->setPaintBehavior(paintBehavior);
 
     float scaleFactor = frame.page()->deviceScaleFactor();
+    if (options.flags.contains(SnapshotFlags::PaintWith3xBaseScale))
+        scaleFactor = 3;
 
     if (frame.page()->delegatesScaling())
         scaleFactor *= frame.page()->pageScaleFactor();
@@ -115,10 +130,11 @@ RefPtr<ImageBuffer> snapshotFrameRectWithClip(Frame& frame, const IntRect& image
     if (options.flags.contains(SnapshotFlags::PaintWithIntegralScaleFactor))
         scaleFactor = ceilf(scaleFactor);
 
+    auto renderingMode = options.flags.contains(SnapshotFlags::Accelerated) ? RenderingMode::Accelerated : RenderingMode::Unaccelerated;
     auto purpose = options.flags.contains(SnapshotFlags::Shareable) ? RenderingPurpose::ShareableSnapshot : RenderingPurpose::Snapshot;
     auto hostWindow = (document->view() && document->view()->root()) ? document->view()->root()->hostWindow() : nullptr;
 
-    auto buffer = ImageBuffer::create(imageRect.size(), purpose, scaleFactor, options.colorSpace, options.pixelFormat, { }, { hostWindow });
+    auto buffer = ImageBuffer::create(imageRect.size(), renderingMode, purpose, scaleFactor, options.colorSpace, options.pixelFormat, hostWindow);
     if (!buffer)
         return nullptr;
 
@@ -135,7 +151,7 @@ RefPtr<ImageBuffer> snapshotFrameRectWithClip(Frame& frame, const IntRect& image
     return buffer;
 }
 
-RefPtr<ImageBuffer> snapshotSelection(Frame& frame, SnapshotOptions&& options)
+RefPtr<ImageBuffer> snapshotSelection(LocalFrame& frame, SnapshotOptions&& options)
 {
     auto& selection = frame.selection();
 
@@ -152,7 +168,7 @@ RefPtr<ImageBuffer> snapshotSelection(Frame& frame, SnapshotOptions&& options)
     return snapshotFrameRect(frame, enclosingIntRect(selectionBounds), WTFMove(options));
 }
 
-RefPtr<ImageBuffer> snapshotNode(Frame& frame, Node& node, SnapshotOptions&& options)
+RefPtr<ImageBuffer> snapshotNode(LocalFrame& frame, Node& node, SnapshotOptions&& options)
 {
     if (!node.renderer())
         return nullptr;
@@ -168,18 +184,23 @@ RefPtr<ImageBuffer> snapshotNode(Frame& frame, Node& node, SnapshotOptions&& opt
 
 static bool styleContainsComplexBackground(const RenderStyle& style)
 {
-    return style.hasBlendMode() || style.hasBackgroundImage() || style.hasBackdropFilter();
+    return style.hasBlendMode()
+        || style.hasBackgroundImage()
+#if HAVE(CORE_MATERIAL)
+        || style.hasAppleVisualEffectRequiringBackdropFilter()
+#endif
+        || style.hasBackdropFilter();
 }
 
-Color estimatedBackgroundColorForRange(const SimpleRange& range, const Frame& frame)
+Color estimatedBackgroundColorForRange(const SimpleRange& range, const LocalFrame& frame)
 {
     auto estimatedBackgroundColor = frame.view() ? frame.view()->documentBackgroundColor() : Color::transparentBlack;
 
     RenderElement* renderer = nullptr;
     auto commonAncestor = commonInclusiveAncestor<ComposedTree>(range);
     while (commonAncestor) {
-        if (is<RenderElement>(commonAncestor->renderer())) {
-            renderer = downcast<RenderElement>(commonAncestor->renderer());
+        if (auto* renderElement = dynamicDowncast<RenderElement>(commonAncestor->renderer())) {
+            renderer = renderElement;
             break;
         }
         commonAncestor = commonAncestor->parentOrShadowHostElement();

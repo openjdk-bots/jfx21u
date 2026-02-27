@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2022 Apple Inc. All rights reserved.
+ * Copyright (C) 2022-2023 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -25,43 +25,37 @@
 
 #pragma once
 
-#include "FloatRect.h"
-#include "PositionedGlyphs.h"
-#include "RenderingResourceIdentifier.h"
-#include <wtf/HashSet.h>
-#include <wtf/ThreadSafeRefCounted.h>
+#include "FloatPoint.h"
+#include "GlyphBufferMembers.h"
+#include "RenderingResource.h"
+#include "TextFlags.h"
+#include <wtf/TZoneMalloc.h>
 
 namespace WebCore {
 
-class DecomposedGlyphs : public ThreadSafeRefCounted<DecomposedGlyphs, WTF::DestructionThread::Main>, public CanMakeWeakPtr<DecomposedGlyphs> {
-    WTF_MAKE_FAST_ALLOCATED;
+class DecomposedGlyphs final : public RenderingResource {
+    WTF_MAKE_TZONE_ALLOCATED(DecomposedGlyphs);
 public:
-    class Observer {
-    public:
-        virtual ~Observer() = default;
-        virtual void releaseDecomposedGlyphs(RenderingResourceIdentifier) = 0;
-    protected:
-        Observer() = default;
-    };
+    static WEBCORE_EXPORT Ref<DecomposedGlyphs> create(Vector<GlyphBufferGlyph>&&, Vector<GlyphBufferAdvance>&&, const FloatPoint& localAnchor, FontSmoothingMode, RenderingResourceIdentifier = RenderingResourceIdentifier::generate());
+    ~DecomposedGlyphs();
 
-    static WEBCORE_EXPORT Ref<DecomposedGlyphs> create(const GlyphBufferGlyph*, const GlyphBufferAdvance*, unsigned count, const FloatPoint& localAnchor, FontSmoothingMode, RenderingResourceIdentifier = RenderingResourceIdentifier::generate());
-    static WEBCORE_EXPORT Ref<DecomposedGlyphs> create(PositionedGlyphs&&, RenderingResourceIdentifier);
-    WEBCORE_EXPORT ~DecomposedGlyphs();
-
-    const PositionedGlyphs& positionedGlyphs() const { return m_positionedGlyphs; }
-
-    void addObserver(Observer& observer) { m_observers.add(&observer); }
-    void removeObserver(Observer& observer) { m_observers.remove(&observer); }
-
-    RenderingResourceIdentifier renderingResourceIdentifier() const { return m_renderingResourceIdentifier; }
-
+    std::span<const GlyphBufferGlyph> glyphs() const LIFETIME_BOUND { return m_glyphs.span(); }
+    std::span<const GlyphBufferAdvance> advances() const LIFETIME_BOUND { return m_advances.span(); }
+    const FloatPoint& localAnchor() const { return m_localAnchor; }
+    FontSmoothingMode fontSmoothingMode() const { return m_fontSmoothingMode; }
 private:
-    DecomposedGlyphs(const GlyphBufferGlyph*, const GlyphBufferAdvance*, unsigned count, const FloatPoint& localAnchor, FontSmoothingMode, RenderingResourceIdentifier);
-    DecomposedGlyphs(PositionedGlyphs&&, RenderingResourceIdentifier);
+    DecomposedGlyphs(Vector<GlyphBufferGlyph>&&, Vector<GlyphBufferAdvance>&&, const FloatPoint& localAnchor, FontSmoothingMode, RenderingResourceIdentifier);
 
-    PositionedGlyphs m_positionedGlyphs;
-    HashSet<Observer*> m_observers;
-    RenderingResourceIdentifier m_renderingResourceIdentifier;
+    bool isDecomposedGlyphs() const final { return true; }
+
+    Vector<GlyphBufferGlyph> m_glyphs;
+    Vector<GlyphBufferAdvance> m_advances;
+    FloatPoint m_localAnchor;
+    FontSmoothingMode m_fontSmoothingMode;
 };
 
 } // namespace WebCore
+
+SPECIALIZE_TYPE_TRAITS_BEGIN(WebCore::DecomposedGlyphs)
+    static bool isType(const WebCore::RenderingResource& renderingResource) { return renderingResource.isDecomposedGlyphs(); }
+SPECIALIZE_TYPE_TRAITS_END()

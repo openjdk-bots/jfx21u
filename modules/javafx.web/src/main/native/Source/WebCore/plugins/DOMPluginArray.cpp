@@ -1,6 +1,6 @@
 /*
  *  Copyright (C) 2008 Nokia Corporation and/or its subsidiary(-ies)
- *  Copyright (C) 2008, 2015 Apple Inc. All rights reserved.
+ *  Copyright (C) 2008-2025 Apple Inc. All rights reserved.
  *
  *  This library is free software; you can redistribute it and/or
  *  modify it under the terms of the GNU Lesser General Public
@@ -21,14 +21,15 @@
 #include "DOMPluginArray.h"
 
 #include "DOMPlugin.h"
-#include "Frame.h"
+#include "FrameInlines.h"
+#include "LocalFrameInlines.h"
 #include "Page.h"
-#include <wtf/IsoMallocInlines.h>
+#include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/AtomString.h>
 
 namespace WebCore {
 
-WTF_MAKE_ISO_ALLOCATED_IMPL(DOMPluginArray);
+WTF_MAKE_TZONE_OR_ISO_ALLOCATED_IMPL(DOMPluginArray);
 
 Ref<DOMPluginArray> DOMPluginArray::create(Navigator& navigator, Vector<Ref<DOMPlugin>>&& publiclyVisiblePlugins, Vector<Ref<DOMPlugin>>&& additionalWebVisibilePlugins)
 {
@@ -71,6 +72,12 @@ RefPtr<DOMPlugin> DOMPluginArray::namedItem(const AtomString& propertyName)
     return nullptr;
 }
 
+bool DOMPluginArray::isSupportedPropertyName(const AtomString& propertyName) const
+{
+    return m_publiclyVisiblePlugins.containsIf([&](auto& plugin) { return plugin->name() == propertyName; })
+        || m_additionalWebVisibilePlugins.containsIf([&](auto& plugin) { return plugin->name() == propertyName; });
+}
+
 Vector<AtomString> DOMPluginArray::supportedPropertyNames() const
 {
     return m_publiclyVisiblePlugins.map([](auto& plugin) {
@@ -83,7 +90,7 @@ void DOMPluginArray::refresh(bool reloadPages)
     if (!m_navigator)
         return;
 
-    auto* frame = m_navigator->frame();
+    RefPtr frame = m_navigator->frame();
     if (!frame)
         return;
 

@@ -37,7 +37,12 @@
 #include <memory>
 #include <wtf/Forward.h>
 #include <wtf/Lock.h>
+#include <wtf/Threading.h>
 #include <wtf/text/AtomString.h>
+
+#if PLATFORM(IOS_FAMILY)
+#include "WebCoreThread.h"
+#endif
 
 namespace WebCore {
 
@@ -47,7 +52,7 @@ using EventListenerVector = Vector<RefPtr<RegisteredEventListener>, 1, CrashOnOv
 
 class EventListenerMap {
 public:
-    EventListenerMap();
+    WEBCORE_EXPORT EventListenerMap();
 
     bool isEmpty() const { return m_entries.isEmpty(); }
     bool contains(const AtomString& eventType) const { return find(eventType); }
@@ -55,6 +60,11 @@ public:
     bool containsActive(const AtomString& eventType) const;
 
     void clear();
+    void clearEntriesForTearDown()
+    {
+        releaseAssertOrSetThreadUID();
+        m_entries.clear();
+    }
 
     void replace(const AtomString& eventType, EventListener& oldListener, Ref<EventListener>&& newListener, const RegisteredEventListener::Options&);
     bool add(const AtomString& eventType, Ref<EventListener>&&, const RegisteredEventListener::Options&);
@@ -63,6 +73,23 @@ public:
     const EventListenerVector* find(const AtomString& eventType) const { return const_cast<EventListenerMap*>(this)->find(eventType); }
     Vector<AtomString> eventTypes() const;
 
+    template<typename CallbackType>
+    void enumerateEventListenerTypes(NOESCAPE const CallbackType& callback) const
+    {
+        for (auto& entry : m_entries)
+            callback(entry.first, entry.second.size());
+    }
+
+    template<typename CallbackType>
+    bool containsMatchingEventListener(NOESCAPE const CallbackType& callback) const
+    {
+        for (auto& entry : m_entries) {
+            if (callback(entry.first, m_entries))
+                return true;
+        }
+        return false;
+    }
+
     void removeFirstEventListenerCreatedFromMarkup(const AtomString& eventType);
     void copyEventListenersNotCreatedFromMarkupToTarget(EventTarget*);
 
@@ -70,8 +97,21 @@ public:
     Lock& lock() { return m_lock; }
 
 private:
-    Vector<std::pair<AtomString, EventListenerVector>> m_entries;
+    void releaseAssertOrSetThreadUID()
+    {
+#if PLATFORM(IOS_FAMILY)
+        if (WebThreadIsEnabled())
+            return;
+#endif
+        if (m_threadUID)
+            RELEASE_ASSERT(m_threadUID == Thread::currentSingleton().uid());
+        else
+            m_threadUID = Thread::currentSingleton().uid();
+    }
+
+    Vector<std::pair<AtomString, EventListenerVector>, 0, CrashOnOverflow, 4> m_entries;
     Lock m_lock;
+    uint32_t m_threadUID { 0 };
 };
 
 template<typename Visitor>

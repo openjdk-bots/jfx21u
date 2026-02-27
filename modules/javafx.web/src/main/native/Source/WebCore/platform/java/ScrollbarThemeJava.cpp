@@ -26,6 +26,7 @@
 #include "config.h"
 
 #include "Frame.h"
+#include "FrameInlines.h"
 #include "FrameView.h"
 #include "GraphicsContext.h"
 #include "HostWindow.h"
@@ -218,7 +219,7 @@ IntRect ScrollbarThemeJava::trackRect(Scrollbar& scrollbar, bool) {
     return getPartRect(scrollbar, TrackBGPart);
 }
 
-int ScrollbarThemeJava::scrollbarThickness(ScrollbarControlSize, ScrollbarExpansionState)
+int ScrollbarThemeJava::scrollbarThickness(ScrollbarWidth, ScrollbarExpansionState, OverlayScrollbarSizeRelevancy)
 {
     JNIEnv* env = WTF::GetJavaEnv();
 

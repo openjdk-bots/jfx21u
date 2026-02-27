@@ -33,11 +33,15 @@
 #include "InspectorDOMDebuggerAgent.h"
 
 #include "Event.h"
-#include "EventTarget.h"
+#include "EventTargetInlines.h"
 #include "InspectorDOMAgent.h"
 #include "InstrumentingAgents.h"
+#include "JSDOMGlobalObject.h"
 #include "JSEvent.h"
+#include "JSEventListener.h"
 #include "RegisteredEventListener.h"
+#include "ResourceRequest.h"
+#include "ScriptDisallowedScope.h"
 #include "ScriptExecutionContext.h"
 #include <JavaScriptCore/ContentSearchUtilities.h>
 #include <JavaScriptCore/InjectedScript.h>
@@ -45,10 +49,13 @@
 #include <JavaScriptCore/InspectorFrontendDispatchers.h>
 #include <JavaScriptCore/RegularExpression.h>
 #include <wtf/JSONValues.h>
+#include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
 
 using namespace Inspector;
+
+WTF_MAKE_TZONE_ALLOCATED_IMPL(InspectorDOMDebuggerAgent);
 
 InspectorDOMDebuggerAgent::InspectorDOMDebuggerAgent(WebAgentContext& context, InspectorDebuggerAgent* debuggerAgent)
     : InspectorAgentBase("DOMDebugger"_s, context)
@@ -79,6 +86,7 @@ void InspectorDOMDebuggerAgent::disable()
     m_pauseOnAllIntervalsBreakpoint = nullptr;
     m_pauseOnAllListenersBreakpoint = nullptr;
     m_pauseOnAllTimeoutsBreakpoint = nullptr;
+    m_pauseOnAllAnimationFramesBreakpoint = nullptr;
 
     m_urlTextBreakpoints.clear();
     m_urlRegexBreakpoints.clear();
@@ -98,7 +106,7 @@ void InspectorDOMDebuggerAgent::debuggerWasDisabled()
     disable();
 }
 
-void InspectorDOMDebuggerAgent::didCreateFrontendAndBackend(Inspector::FrontendRouter*, Inspector::BackendDispatcher*)
+void InspectorDOMDebuggerAgent::didCreateFrontendAndBackend()
 {
 }
 
@@ -115,8 +123,8 @@ void InspectorDOMDebuggerAgent::discardAgent()
 
 void InspectorDOMDebuggerAgent::mainFrameNavigated()
 {
-    for (auto& breakpoint : m_listenerBreakpoints.values())
-        breakpoint->resetHitCount();
+    for (auto& breakpoint : m_listenerBreakpoints)
+        breakpoint.specialBreakpoint->resetHitCount();
 
     if (m_pauseOnAllIntervalsBreakpoint)
         m_pauseOnAllIntervalsBreakpoint->resetHitCount();
@@ -126,45 +134,63 @@ void InspectorDOMDebuggerAgent::mainFrameNavigated()
 
     if (m_pauseOnAllTimeoutsBreakpoint)
         m_pauseOnAllTimeoutsBreakpoint->resetHitCount();
+
+    if (m_pauseOnAllAnimationFramesBreakpoint)
+        m_pauseOnAllAnimationFramesBreakpoint->resetHitCount();
 }
 
-Protocol::ErrorStringOr<void> InspectorDOMDebuggerAgent::setEventBreakpoint(Protocol::DOMDebugger::EventBreakpointType breakpointType, const String& eventName, RefPtr<JSON::Object>&& options)
+Inspector::Protocol::ErrorStringOr<void> InspectorDOMDebuggerAgent::setEventBreakpoint(Inspector::Protocol::DOMDebugger::EventBreakpointType breakpointType, const String& eventName, std::optional<bool>&& caseSensitive, std::optional<bool>&& isRegex, RefPtr<JSON::Object>&& options)
 {
-    Protocol::ErrorString errorString;
+    Inspector::Protocol::ErrorString errorString;
 
     auto breakpoint = InspectorDebuggerAgent::debuggerBreakpointFromPayload(errorString, WTFMove(options));
     if (!breakpoint)
         return makeUnexpected(errorString);
 
     if (!eventName.isEmpty()) {
-        if (breakpointType == Protocol::DOMDebugger::EventBreakpointType::Listener) {
-            if (!m_listenerBreakpoints.add(eventName, breakpoint.releaseNonNull()))
-                return makeUnexpected("Breakpoint with eventName already exists"_s);
+        if (breakpointType == Inspector::Protocol::DOMDebugger::EventBreakpointType::Listener) {
+            EventBreakpoint eventBreakpoint;
+            eventBreakpoint.eventName = eventName;
+            if (caseSensitive)
+                eventBreakpoint.caseSensitive = *caseSensitive;
+            if (isRegex)
+                eventBreakpoint.isRegex = *isRegex;
+            eventBreakpoint.specialBreakpoint = WTFMove(breakpoint);
+
+            if (!m_listenerBreakpoints.appendIfNotContains(WTFMove(eventBreakpoint)))
+                return makeUnexpected("Breakpoint with given eventName, given caseSensitive, and given isRegex already exists"_s);
             return { };
         }
 
         return makeUnexpected("Unexpected eventName"_s);
     }
 
+    if (caseSensitive)
+        return makeUnexpected("Unexpected caseSensitive"_s);
+
+    if (isRegex)
+        return makeUnexpected("Unexpected isRegex"_s);
+
     switch (breakpointType) {
-    case Protocol::DOMDebugger::EventBreakpointType::AnimationFrame:
-        if (!setAnimationFrameBreakpoint(errorString, WTFMove(breakpoint)))
-            return makeUnexpected(errorString);
+    case Inspector::Protocol::DOMDebugger::EventBreakpointType::AnimationFrame:
+        if (m_pauseOnAllAnimationFramesBreakpoint)
+            return makeUnexpected("Breakpoint for AnimationFrame already exists"_s);
+        m_pauseOnAllAnimationFramesBreakpoint = WTFMove(breakpoint);
         return { };
 
-    case Protocol::DOMDebugger::EventBreakpointType::Interval:
+    case Inspector::Protocol::DOMDebugger::EventBreakpointType::Interval:
         if (m_pauseOnAllIntervalsBreakpoint)
             return makeUnexpected("Breakpoint for Interval already exists"_s);
         m_pauseOnAllIntervalsBreakpoint = WTFMove(breakpoint);
         return { };
 
-    case Protocol::DOMDebugger::EventBreakpointType::Listener:
+    case Inspector::Protocol::DOMDebugger::EventBreakpointType::Listener:
         if (m_pauseOnAllListenersBreakpoint)
             return makeUnexpected("Breakpoint for Listener already exists"_s);
         m_pauseOnAllListenersBreakpoint = WTFMove(breakpoint);
         return { };
 
-    case Protocol::DOMDebugger::EventBreakpointType::Timeout:
+    case Inspector::Protocol::DOMDebugger::EventBreakpointType::Timeout:
         if (m_pauseOnAllTimeoutsBreakpoint)
             return makeUnexpected("Breakpoint for Timeout already exists"_s);
         m_pauseOnAllTimeoutsBreakpoint = WTFMove(breakpoint);
@@ -175,39 +201,53 @@ Protocol::ErrorStringOr<void> InspectorDOMDebuggerAgent::setEventBreakpoint(Prot
     return makeUnexpected("Not supported"_s);
 }
 
-Protocol::ErrorStringOr<void> InspectorDOMDebuggerAgent::removeEventBreakpoint(Protocol::DOMDebugger::EventBreakpointType breakpointType, const String& eventName)
+Inspector::Protocol::ErrorStringOr<void> InspectorDOMDebuggerAgent::removeEventBreakpoint(Inspector::Protocol::DOMDebugger::EventBreakpointType breakpointType, const String& eventName, std::optional<bool>&& caseSensitive, std::optional<bool>&& isRegex)
 {
-    Protocol::ErrorString errorString;
+    Inspector::Protocol::ErrorString errorString;
 
     if (!eventName.isEmpty()) {
-        if (breakpointType == Protocol::DOMDebugger::EventBreakpointType::Listener) {
-            if (!m_listenerBreakpoints.remove(eventName))
-                return makeUnexpected("Breakpoint for given eventName missing"_s);
+        if (breakpointType == Inspector::Protocol::DOMDebugger::EventBreakpointType::Listener) {
+            EventBreakpoint eventBreakpoint;
+            eventBreakpoint.eventName = eventName;
+            if (caseSensitive)
+                eventBreakpoint.caseSensitive = *caseSensitive;
+            if (isRegex)
+                eventBreakpoint.isRegex = *isRegex;
+
+            if (!m_listenerBreakpoints.removeAll(eventBreakpoint))
+                return makeUnexpected("Breakpoint for given eventName, given caseSensitive, and given isRegex missing"_s);
             return { };
         }
 
         return makeUnexpected("Unexpected eventName"_s);
     }
 
+    if (caseSensitive)
+        return makeUnexpected("Unexpected caseSensitive"_s);
+
+    if (isRegex)
+        return makeUnexpected("Unexpected isRegex"_s);
+
     switch (breakpointType) {
-    case Protocol::DOMDebugger::EventBreakpointType::AnimationFrame:
-        if (!setAnimationFrameBreakpoint(errorString, nullptr))
-            return makeUnexpected(errorString);
+    case Inspector::Protocol::DOMDebugger::EventBreakpointType::AnimationFrame:
+        if (!m_pauseOnAllAnimationFramesBreakpoint)
+            return makeUnexpected("Breakpoint for AnimationFrame missing"_s);
+        m_pauseOnAllAnimationFramesBreakpoint = nullptr;
         return { };
 
-    case Protocol::DOMDebugger::EventBreakpointType::Interval:
+    case Inspector::Protocol::DOMDebugger::EventBreakpointType::Interval:
         if (!m_pauseOnAllIntervalsBreakpoint)
             return makeUnexpected("Breakpoint for Intervals missing"_s);
         m_pauseOnAllIntervalsBreakpoint = nullptr;
         return { };
 
-    case Protocol::DOMDebugger::EventBreakpointType::Listener:
+    case Inspector::Protocol::DOMDebugger::EventBreakpointType::Listener:
         if (!m_pauseOnAllListenersBreakpoint)
             return makeUnexpected("Breakpoint for Listeners missing"_s);
         m_pauseOnAllListenersBreakpoint = nullptr;
         return { };
 
-    case Protocol::DOMDebugger::EventBreakpointType::Timeout:
+    case Inspector::Protocol::DOMDebugger::EventBreakpointType::Timeout:
         if (!m_pauseOnAllTimeoutsBreakpoint)
             return makeUnexpected("Breakpoint for Timeouts missing"_s);
         m_pauseOnAllTimeoutsBreakpoint = nullptr;
@@ -218,12 +258,22 @@ Protocol::ErrorStringOr<void> InspectorDOMDebuggerAgent::removeEventBreakpoint(P
     return makeUnexpected("Not supported"_s);
 }
 
+static JSC::JSGlobalObject* globalObjectFor(ScriptExecutionContext& scriptExecutionContext, EventListener& eventListener)
+{
+    if (auto* jsEventListener = dynamicDowncast<JSEventListener>(eventListener)) {
+        if (auto* isolatedWorld = jsEventListener->isolatedWorld())
+            return toJSDOMGlobalObject(scriptExecutionContext, *isolatedWorld);
+    }
+
+    return scriptExecutionContext.globalObject();
+}
+
 void InspectorDOMDebuggerAgent::willHandleEvent(ScriptExecutionContext& scriptExecutionContext, Event& event, const RegisteredEventListener& registeredEventListener)
 {
     // `event.target()->scriptExecutionContext()` can change between `willHandleEvent` and `didHandleEvent`. The passed
     // `scriptExecutionContext` parameter will always match in companion calls to `willHandleEvent` and
     // `didHandleEvent`, and will not be null.
-    auto state = scriptExecutionContext.globalObject();
+    auto state = globalObjectFor(scriptExecutionContext, registeredEventListener.callback());
     auto injectedScript = m_injectedScriptManager.injectedScriptFor(state);
     if (injectedScript.hasNoValue())
         return;
@@ -242,9 +292,13 @@ void InspectorDOMDebuggerAgent::willHandleEvent(ScriptExecutionContext& scriptEx
 
     auto breakpoint = m_pauseOnAllListenersBreakpoint;
     if (!breakpoint) {
-        auto it = m_listenerBreakpoints.find(event.type());
-        if (it != m_listenerBreakpoints.end())
-            breakpoint = it->value.copyRef();
+        for (auto& eventBreakpoint : m_listenerBreakpoints) {
+            if (eventBreakpoint.matches(event.type())) {
+                ASSERT(eventBreakpoint.specialBreakpoint);
+                breakpoint = eventBreakpoint.specialBreakpoint.copyRef();
+                break;
+            }
+        }
     }
     if (!breakpoint && domAgent)
         breakpoint = domAgent->breakpointForEventListener(*event.currentTarget(), event.type(), registeredEventListener.callback(), registeredEventListener.useCapture());
@@ -267,7 +321,7 @@ void InspectorDOMDebuggerAgent::didHandleEvent(ScriptExecutionContext& scriptExe
     // `event.target()->scriptExecutionContext()` can change between `willHandleEvent` and `didHandleEvent`. Here it
     // could also be nullptr. The passed `scriptExecutionContext` parameter here will always match in companion calls to
     // `willHandleEvent` and `didHandleEvent`, and will not be null.
-    auto state = scriptExecutionContext.globalObject();
+    auto state = globalObjectFor(scriptExecutionContext, registeredEventListener.callback());
     auto injectedScript = m_injectedScriptManager.injectedScriptFor(state);
     if (injectedScript.hasNoValue())
         return;
@@ -283,8 +337,15 @@ void InspectorDOMDebuggerAgent::didHandleEvent(ScriptExecutionContext& scriptExe
         return;
 
     auto breakpoint = m_pauseOnAllListenersBreakpoint;
-    if (!breakpoint)
-        breakpoint = m_listenerBreakpoints.get(event.type());
+    if (!breakpoint) {
+        for (auto& eventBreakpoint : m_listenerBreakpoints) {
+            if (eventBreakpoint.matches(event.type())) {
+                ASSERT(eventBreakpoint.specialBreakpoint);
+                breakpoint = eventBreakpoint.specialBreakpoint.copyRef();
+                break;
+            }
+        }
+    }
     if (!breakpoint) {
         if (auto* domAgent = m_instrumentingAgents.persistentDOMAgent())
             breakpoint = domAgent->breakpointForEventListener(*event.currentTarget(), event.type(), registeredEventListener.callback(), registeredEventListener.useCapture());
@@ -320,9 +381,46 @@ void InspectorDOMDebuggerAgent::didFireTimer(bool oneShot)
     m_debuggerAgent->cancelPauseForSpecialBreakpoint(*breakpoint);
 }
 
-Protocol::ErrorStringOr<void> InspectorDOMDebuggerAgent::setURLBreakpoint(const String& url, std::optional<bool>&& isRegex, RefPtr<JSON::Object>&& options)
+void InspectorDOMDebuggerAgent::willFireAnimationFrame()
 {
-    Protocol::ErrorString errorString;
+    if (!m_debuggerAgent->breakpointsActive())
+        return;
+
+    auto breakpoint = m_pauseOnAllAnimationFramesBreakpoint;
+    if (!breakpoint)
+        return;
+
+    m_debuggerAgent->schedulePauseForSpecialBreakpoint(*breakpoint, Inspector::DebuggerFrontendDispatcher::Reason::AnimationFrame);
+}
+
+void InspectorDOMDebuggerAgent::didFireAnimationFrame()
+{
+    if (!m_debuggerAgent->breakpointsActive())
+        return;
+
+    auto breakpoint = m_pauseOnAllAnimationFramesBreakpoint;
+    if (!breakpoint)
+        return;
+
+    m_debuggerAgent->cancelPauseForSpecialBreakpoint(*breakpoint);
+}
+
+void InspectorDOMDebuggerAgent::willSendRequest(ResourceRequest& request)
+{
+    if (request.requester() == ResourceRequestRequester::XHR || request.requester() == ResourceRequestRequester::Fetch)
+        return;
+
+    breakOnURLIfNeeded(request.url().string());
+}
+
+void InspectorDOMDebuggerAgent::willSendRequestOfType(ResourceRequest& request)
+{
+    willSendRequest(request);
+}
+
+Inspector::Protocol::ErrorStringOr<void> InspectorDOMDebuggerAgent::setURLBreakpoint(const String& url, std::optional<bool>&& isRegex, RefPtr<JSON::Object>&& options)
+{
+    Inspector::Protocol::ErrorString errorString;
 
     auto breakpoint = InspectorDebuggerAgent::debuggerBreakpointFromPayload(errorString, WTFMove(options));
     if (!breakpoint)
@@ -346,7 +444,7 @@ Protocol::ErrorStringOr<void> InspectorDOMDebuggerAgent::setURLBreakpoint(const 
     return { };
 }
 
-Protocol::ErrorStringOr<void> InspectorDOMDebuggerAgent::removeURLBreakpoint(const String& url, std::optional<bool>&& isRegex)
+Inspector::Protocol::ErrorStringOr<void> InspectorDOMDebuggerAgent::removeURLBreakpoint(const String& url, std::optional<bool>&& isRegex)
 {
     if (url.isEmpty()) {
         if (!m_pauseOnAllURLsBreakpoint)
@@ -366,19 +464,23 @@ Protocol::ErrorStringOr<void> InspectorDOMDebuggerAgent::removeURLBreakpoint(con
     return { };
 }
 
-void InspectorDOMDebuggerAgent::breakOnURLIfNeeded(const String& url, URLBreakpointSource source)
+void InspectorDOMDebuggerAgent::breakOnURLIfNeeded(const String& url)
 {
     if (!m_debuggerAgent->breakpointsActive())
         return;
 
-    constexpr bool caseSensitive = false;
+    // FIXME: <https://webkit.org/b/245053> Web Inspector: URL breakpoints should still be able to pause when script is disallowed
+    if (!ScriptDisallowedScope::isScriptAllowedInMainThread())
+        return;
+
+    constexpr auto searchCaseSensitive = ContentSearchUtilities::SearchCaseSensitive::No;
 
     auto breakpointURL = emptyString();
     auto breakpoint = m_pauseOnAllURLsBreakpoint.copyRef();
     if (!breakpoint) {
         for (auto& [query, textBreakpoint] : m_urlTextBreakpoints) {
-            auto regex = ContentSearchUtilities::createRegularExpressionForSearchString(query, caseSensitive, ContentSearchUtilities::SearchStringType::ContainsString);
-            if (regex.match(url) != -1) {
+            auto searcher = ContentSearchUtilities::createSearcherForString(query, ContentSearchUtilities::SearchType::ContainsString, searchCaseSensitive);
+            if (ContentSearchUtilities::searcherMatchesText(searcher, url)) {
                 breakpoint = textBreakpoint.copyRef();
                 breakpointURL = query;
                 break;
@@ -387,8 +489,8 @@ void InspectorDOMDebuggerAgent::breakOnURLIfNeeded(const String& url, URLBreakpo
     }
     if (!breakpoint) {
         for (auto& [query, regexBreakpoint] : m_urlRegexBreakpoints) {
-            auto regex = ContentSearchUtilities::createRegularExpressionForSearchString(query, caseSensitive, ContentSearchUtilities::SearchStringType::Regex);
-            if (regex.match(url) != -1) {
+            auto searcher = ContentSearchUtilities::createSearcherForString(query, ContentSearchUtilities::SearchType::Regex, searchCaseSensitive);
+            if (ContentSearchUtilities::searcherMatchesText(searcher, url)) {
                 breakpoint = regexBreakpoint.copyRef();
                 breakpointURL = query;
                 break;
@@ -398,31 +500,40 @@ void InspectorDOMDebuggerAgent::breakOnURLIfNeeded(const String& url, URLBreakpo
     if (!breakpoint)
         return;
 
-    auto breakReason = Inspector::DebuggerFrontendDispatcher::Reason::Other;
-    switch (source) {
-    case URLBreakpointSource::Fetch:
-        breakReason = Inspector::DebuggerFrontendDispatcher::Reason::Fetch;
-        break;
-
-    case URLBreakpointSource::XHR:
-        breakReason = Inspector::DebuggerFrontendDispatcher::Reason::XHR;
-        break;
-    }
-
     Ref<JSON::Object> eventData = JSON::Object::create();
     eventData->setString("breakpointURL"_s, breakpointURL);
     eventData->setString("url"_s, url);
-    m_debuggerAgent->breakProgram(breakReason, WTFMove(eventData), WTFMove(breakpoint));
+    m_debuggerAgent->breakProgram(Inspector::DebuggerFrontendDispatcher::Reason::URL, WTFMove(eventData), WTFMove(breakpoint));
 }
 
 void InspectorDOMDebuggerAgent::willSendXMLHttpRequest(const String& url)
 {
-    breakOnURLIfNeeded(url, URLBreakpointSource::XHR);
+    breakOnURLIfNeeded(url);
 }
 
 void InspectorDOMDebuggerAgent::willFetch(const String& url)
 {
-    breakOnURLIfNeeded(url, URLBreakpointSource::Fetch);
+    breakOnURLIfNeeded(url);
+}
+
+bool InspectorDOMDebuggerAgent::EventBreakpoint::matches(const String& eventName)
+{
+    if (eventName.isEmpty())
+        return false;
+
+    if (m_knownMatchingEventNames.contains(eventName))
+        return true;
+
+    if (!m_eventNameSearcher) {
+        auto searchType = isRegex ? ContentSearchUtilities::SearchType::Regex : ContentSearchUtilities::SearchType::ExactString;
+        auto searchCaseSensitive = caseSensitive ? ContentSearchUtilities::SearchCaseSensitive::Yes : ContentSearchUtilities::SearchCaseSensitive::No;
+        m_eventNameSearcher = ContentSearchUtilities::createSearcherForString(this->eventName, searchType, searchCaseSensitive);
+    }
+    if (!ContentSearchUtilities::searcherMatchesText(*m_eventNameSearcher, eventName))
+        return false;
+
+    m_knownMatchingEventNames.add(eventName);
+    return true;
 }
 
 } // namespace WebCore

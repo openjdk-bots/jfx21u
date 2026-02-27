@@ -25,8 +25,6 @@
 
 #pragma once
 
-#if ENABLE(LAYOUT_FORMATTING_CONTEXT)
-
 #include "InlineIteratorBoxModernPath.h"
 #include "LayoutIntegrationInlineContent.h"
 #include "RenderBlockFlow.h"
@@ -49,26 +47,50 @@ public:
     LineBoxIteratorModernPath& operator=(const LineBoxIteratorModernPath&) = default;
     LineBoxIteratorModernPath& operator=(LineBoxIteratorModernPath&&) = default;
 
-    float contentLogicalTop() const { return line().enclosingContentTop(); }
-    float contentLogicalBottom() const { return line().enclosingContentBottom(); }
-    float top() const { return line().lineBoxTop(); }
-    float bottom() const { return line().lineBoxBottom(); }
-    float inkOverflowTop() const { return line().inkOverflow().y(); }
-    float inkOverflowBottom() const { return line().inkOverflow().maxY(); }
+    float contentLogicalTop() const { return line().enclosingContentLogicalTop(); }
+    float contentLogicalBottom() const { return line().enclosingContentLogicalBottom(); }
+    float logicalTop() const { return line().lineBoxLogicalRect().y(); }
+    float logicalBottom() const { return line().lineBoxLogicalRect().maxY(); }
+    float logicalWidth() const { return line().lineBoxLogicalRect().width(); }
+    float inkOverflowLogicalTop() const { return line().isHorizontal() ? line().inkOverflow().y() : line().inkOverflow().x(); }
+    float inkOverflowLogicalBottom() const { return line().isHorizontal() ? line().inkOverflow().maxY() : line().inkOverflow().maxX(); }
+    float scrollableOverflowTop() const { return line().scrollableOverflow().y(); }
+    float scrollableOverflowBottom() const { return line().scrollableOverflow().maxY(); }
 
-    float contentLogicalTopAdjustedForPrecedingLineBox() const { return !m_lineIndex ? contentLogicalTop() : LineBoxIteratorModernPath(*m_inlineContent, m_lineIndex - 1).contentLogicalBottomAdjustedForFollowingLineBox(); }
-    // FIXME: Implement.
-    float contentLogicalBottomAdjustedForFollowingLineBox() const { return contentLogicalBottom(); }
+    bool hasEllipsis() const { return line().hasEllipsis(); }
+    FloatRect ellipsisVisualRectIgnoringBlockDirection() const { return line().ellipsis()->visualRect; }
+    TextRun ellipsisText() const { return TextRun { line().ellipsis()->text.string() }; }
 
-    float contentLogicalLeft() const { return line().lineBoxLeft() + line().contentLogicalOffset(); }
+    float contentLogicalTopAdjustedForPrecedingLineBox() const
+    {
+        if (formattingContextRoot().writingMode().isLineInverted() || !m_lineIndex)
+            return contentLogicalTop();
+        return LineBoxIteratorModernPath { *m_inlineContent, m_lineIndex - 1 }.contentLogicalBottom();
+    }
+    float contentLogicalBottomAdjustedForFollowingLineBox() const
+    {
+        if (!formattingContextRoot().writingMode().isLineInverted() || m_lineIndex == lines().size() - 1)
+            return contentLogicalBottom();
+        return LineBoxIteratorModernPath { *m_inlineContent, m_lineIndex + 1 }.contentLogicalTop();
+    }
+
+    float contentLogicalLeft() const
+    {
+        auto writingMode = formattingContextRoot().writingMode();
+        if (writingMode.isLogicalLeftLineLeft())
+            return line().lineBoxLeft() + line().contentLogicalLeftIgnoringInlineDirection();
+        ASSERT(writingMode.isVertical()); // Currently only sideways-lr gets this far.
+        return line().bottom() - (line().contentLogicalLeftIgnoringInlineDirection() + line().contentLogicalWidth());
+    }
     float contentLogicalRight() const { return contentLogicalLeft() + line().contentLogicalWidth(); }
     bool isHorizontal() const { return line().isHorizontal(); }
     FontBaseline baselineType() const { return line().baselineType(); }
 
-    const RenderBlockFlow& containingBlock() const { return m_inlineContent->containingBlock(); }
+    const RenderBlockFlow& formattingContextRoot() const { return m_inlineContent->formattingContextRoot(); }
 
-    RenderFragmentContainer* containingFragment() const { return nullptr; }
     bool isFirstAfterPageBreak() const { return line().isFirstAfterPageBreak(); }
+
+    size_t lineIndex() const { return m_lineIndex; }
 
     void traverseNext()
     {
@@ -89,7 +111,7 @@ public:
         --m_lineIndex;
     }
 
-    bool operator==(const LineBoxIteratorModernPath& other) const { return m_inlineContent == other.m_inlineContent && m_lineIndex == other.m_lineIndex; }
+    friend bool operator==(const LineBoxIteratorModernPath&, const LineBoxIteratorModernPath&) = default;
 
     bool atEnd() const { return !m_inlineContent || m_lineIndex == lines().size(); }
 
@@ -99,7 +121,7 @@ public:
             return { *m_inlineContent };
         auto runIterator = BoxModernPath { *m_inlineContent, line().firstBoxIndex() };
         if (runIterator.box().isInlineBox())
-            runIterator.traverseNextOnLine();
+            runIterator.traverseNextLeafOnLine();
         return runIterator;
     }
 
@@ -110,15 +132,15 @@ public:
             return { *m_inlineContent };
         auto runIterator = BoxModernPath { *m_inlineContent, line().firstBoxIndex() + boxCount - 1 };
         if (runIterator.box().isInlineBox())
-            runIterator.traversePreviousOnLine();
+            runIterator.traversePreviousLeafOnLine();
         return runIterator;
     }
 
 private:
     void setAtEnd() { m_lineIndex = lines().size(); }
 
-    const LayoutIntegration::InlineContent::Lines& lines() const { return m_inlineContent->lines; }
-    const LayoutIntegration::Line& line() const { return lines()[m_lineIndex]; }
+    const InlineDisplay::Lines& lines() const { return m_inlineContent->displayContent().lines; }
+    const InlineDisplay::Line& line() const { return lines()[m_lineIndex]; }
 
     WeakPtr<const LayoutIntegration::InlineContent> m_inlineContent;
     size_t m_lineIndex { 0 };
@@ -126,6 +148,4 @@ private:
 
 }
 }
-
-#endif
 

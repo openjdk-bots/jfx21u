@@ -20,19 +20,26 @@
  */
 
 #include "config.h"
+
+#if !OS(ANDROID)
+
 #include "Logging.h"
 
 #if !LOG_DISABLED || !RELEASE_LOG_DISABLED
 
 #include "LogInitialization.h"
-#include <string.h>
+#include <wtf/text/MakeString.h>
 #include <wtf/text/WTFString.h>
 
 namespace WTF {
 
 String logLevelString()
 {
-    char* logEnv = getenv("WEBKIT_DEBUG");
+    const char* logEnv = getenv("WEBKIT_DEBUG");
+
+    // Disable all log channels if WEBKIT_DEBUG is unset.
+    if (!logEnv || !*logEnv)
+        return makeString("-all"_s);
 
     // We set up the logs anyway because some of our logging, such as Soup's is available in release builds.
 #if defined(NDEBUG) && RELEASE_LOG_DISABLED
@@ -45,3 +52,5 @@ String logLevelString()
 } // namespace WTF
 
 #endif // !LOG_DISABLED || !RELEASE_LOG_DISABLED
+
+#endif // !OS(ANDROID)

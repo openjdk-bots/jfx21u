@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2007-2022 Apple Inc. All rights reserved.
+ * Copyright (C) 2007-2023 Apple Inc. All rights reserved.
  * Copyright (C) 2015 Canon Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -28,9 +28,14 @@
 #include <wtf/FileSystem.h>
 
 #include <wtf/CryptographicallyRandomNumber.h>
+#include <wtf/FileHandle.h>
 #include <wtf/HexNumber.h>
+#include <wtf/Logging.h>
+#include <wtf/MappedFileData.h>
 #include <wtf/Scope.h>
+#include <wtf/StdLibExtras.h>
 #include <wtf/text/CString.h>
+#include <wtf/text/ParsingUtilities.h>
 #include <wtf/text/StringBuilder.h>
 
 #if !OS(WINDOWS)
@@ -38,11 +43,6 @@
 #include <sys/param.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#endif
-
-#if USE(GLIB)
-#include <gio/gfiledescriptorbased.h>
-#include <gio/gio.h>
 #endif
 
 #if HAVE(STD_FILESYSTEM) || HAVE(STD_EXPERIMENTAL_FILESYSTEM)
@@ -55,18 +55,22 @@ namespace WTF::FileSystemImpl {
 
 static std::filesystem::path toStdFileSystemPath(StringView path)
 {
-#if HAVE(MISSING_STD_FILESYSTEM_PATH_CONSTRUCTOR)
-    ALLOW_DEPRECATED_DECLARATIONS_BEGIN
+#if HAVE(MISSING_U8STRING)
+ALLOW_DEPRECATED_DECLARATIONS_BEGIN
     return std::filesystem::u8path(path.utf8().data());
-    ALLOW_DEPRECATED_DECLARATIONS_END
+ALLOW_DEPRECATED_DECLARATIONS_END
 #else
-    return { std::u8string(reinterpret_cast<const char8_t*>(path.utf8().data())) };
+    return { std::u8string(byteCast<char8_t>(path.utf8().data())) };
 #endif
 }
 
 static String fromStdFileSystemPath(const std::filesystem::path& path)
 {
-    return String::fromUTF8(reinterpret_cast<const LChar*>(path.u8string().c_str()));
+#if HAVE(MISSING_U8STRING)
+    return String::fromUTF8(unsafeSpan8(path.u8string().c_str()));
+#else
+    return String::fromUTF8(span(path.u8string()));
+#endif
 }
 
 #endif // HAVE(STD_FILESYSTEM) || HAVE(STD_EXPERIMENTAL_FILESYSTEM)
@@ -87,7 +91,7 @@ static String fromStdFileSystemPath(const std::filesystem::path& path)
 //     - Pipe              (7C)
 //     - Delete            (7F)
 
-static const bool needsEscaping[128] = {
+constexpr std::array<bool, 128> needsEscaping = {
     true,  true,  true,  true,  true,  true,  true,  true,  /* 00-07 */
     true,  true,  true,  true,  true,  true,  true,  true,  /* 08-0F */
 
@@ -113,7 +117,7 @@ static const bool needsEscaping[128] = {
     false, false, false, false, true,  false, false, true,  /* 78-7F */
 };
 
-static inline bool shouldEscapeUChar(UChar character, UChar previousCharacter, UChar nextCharacter)
+static inline bool shouldEscapeUChar(char16_t character, char16_t previousCharacter, char16_t nextCharacter)
 {
     if (character <= 127)
         return needsEscaping[character];
@@ -129,20 +133,17 @@ static inline bool shouldEscapeUChar(UChar character, UChar previousCharacter, U
 
 #if HAVE(STD_FILESYSTEM) || HAVE(STD_EXPERIMENTAL_FILESYSTEM)
 
-template<typename ClockType, typename = void> struct has_to_time_t : std::false_type { };
-template<typename ClockType> struct has_to_time_t<ClockType, std::void_t<
+template<typename, typename = void> inline constexpr bool HasToTimeT = false;
+template<typename ClockType> inline constexpr bool HasToTimeT<ClockType, std::void_t<
     std::enable_if_t<std::is_same_v<std::time_t, decltype(ClockType::to_time_t(std::filesystem::file_time_type()))>>
->> : std::true_type { };
+>> = true;
 
 template <typename FileTimeType>
-typename std::enable_if_t<has_to_time_t<typename FileTimeType::clock>::value, std::time_t> toTimeT(FileTimeType fileTime)
+typename std::time_t toTimeT(FileTimeType fileTime)
 {
+    if constexpr (HasToTimeT<typename FileTimeType::clock>)
     return decltype(fileTime)::clock::to_time_t(fileTime);
-}
-
-template <typename FileTimeType>
-typename std::enable_if_t<!has_to_time_t<typename FileTimeType::clock>::value, std::time_t> toTimeT(FileTimeType fileTime)
-{
+    else
     return std::chrono::system_clock::to_time_t(std::chrono::time_point_cast<std::chrono::system_clock::duration>(fileTime - decltype(fileTime)::clock::now() + std::chrono::system_clock::now()));
 }
 
@@ -163,15 +164,15 @@ String encodeForFileName(const String& inputString)
     StringBuilder result;
     result.reserveCapacity(length);
 
-    UChar previousCharacter = 0;
-    UChar nextCharacter = inputString[0];
+    char16_t previousCharacter = 0;
+    char16_t nextCharacter = inputString[0];
     for (unsigned i = 0; i < length; ++i) {
         auto character = std::exchange(nextCharacter, i + 1 < length ? inputString[i + 1] : 0);
         if (shouldEscapeUChar(character, previousCharacter, nextCharacter)) {
             if (character <= 0xFF)
                 result.append('%', hex(character, 2));
             else
-                result.append("%+", hex(static_cast<uint8_t>(character >> 8), 2), hex(static_cast<uint8_t>(character), 2));
+                result.append("%+"_s, hex(static_cast<uint8_t>(character >> 8), 2), hex(static_cast<uint8_t>(character), 2));
         } else
             result.append(character);
         previousCharacter = character;
@@ -224,7 +225,7 @@ String decodeFromFilename(const String& inputString)
         if (!isASCIIHexDigit(inputString[i + 5]))
             return { };
 
-        UChar encodedCharacter = toASCIIHexValue(inputString[i + 2], inputString[i + 3]) << 8 | toASCIIHexValue(inputString[i + 4], inputString[i + 5]);
+        char16_t encodedCharacter = toASCIIHexValue(inputString[i + 2], inputString[i + 3]) << 8 | toASCIIHexValue(inputString[i + 4], inputString[i + 5]);
         result.append(encodedCharacter);
         i += 5;
     }
@@ -253,38 +254,6 @@ String lastComponentOfPathIgnoringTrailingSlash(const String& path)
     return path.substring(position + 1, endOfSubstring - position);
 }
 
-bool appendFileContentsToFileHandle(const String& path, PlatformFileHandle& target)
-{
-    auto source = openFile(path, FileOpenMode::Read);
-
-    if (!isHandleValid(source))
-        return false;
-
-    static int bufferSize = 1 << 19;
-    Vector<uint8_t> buffer(bufferSize);
-
-    auto fileCloser = WTF::makeScopeExit([source]() {
-        PlatformFileHandle handle = source;
-        closeFile(handle);
-    });
-
-    do {
-        int readBytes = readFromFile(source, buffer.data(), bufferSize);
-
-        if (readBytes < 0)
-            return false;
-
-        if (writeToFile(target, buffer.data(), readBytes) != readBytes)
-            return false;
-
-        if (readBytes < bufferSize)
-            return true;
-    } while (true);
-
-    ASSERT_NOT_REACHED();
-}
-
-
 bool filesHaveSameVolume(const String& fileA, const String& fileB)
 {
     if (fileA.isNull() || fileB.isNull())
@@ -309,104 +278,6 @@ void setMetadataURL(const String&, const String&, const String&)
 
 #endif
 
-MappedFileData::MappedFileData(const String& filePath, MappedFileMode mapMode, bool& success)
-{
-    auto fd = openFile(filePath, FileSystem::FileOpenMode::Read);
-
-    success = mapFileHandle(fd, FileSystem::FileOpenMode::Read, mapMode);
-    closeFile(fd);
-}
-
-#if HAVE(MMAP) && !PLATFORM(JAVA)
-
-MappedFileData::~MappedFileData()
-{
-    if (!m_fileData)
-        return;
-    munmap(m_fileData, m_fileSize);
-}
-
-bool MappedFileData::mapFileHandle(PlatformFileHandle handle, FileOpenMode openMode, MappedFileMode mapMode)
-{
-    if (!isHandleValid(handle))
-        return false;
-
-    int fd;
-#if USE(GLIB)
-    auto* inputStream = g_io_stream_get_input_stream(G_IO_STREAM(handle));
-    fd = g_file_descriptor_based_get_fd(G_FILE_DESCRIPTOR_BASED(inputStream));
-#else
-    // FIXME: jfx2.26 compilation failure
-    // fd = handle;
-#endif
-
-    struct stat fileStat;
-    if (fstat(fd, &fileStat)) {
-        return false;
-    }
-
-    unsigned size;
-    if (!WTF::convertSafely(fileStat.st_size, size)) {
-        return false;
-    }
-
-    if (!size)
-        return true;
-
-    int pageProtection = PROT_READ;
-    switch (openMode) {
-    case FileOpenMode::Read:
-        pageProtection = PROT_READ;
-        break;
-    case FileOpenMode::Write:
-        pageProtection = PROT_WRITE;
-        break;
-    case FileOpenMode::ReadWrite:
-        pageProtection = PROT_READ | PROT_WRITE;
-        break;
-#if OS(DARWIN)
-    case FileOpenMode::EventsOnly:
-        ASSERT_NOT_REACHED();
-#endif
-    }
-
-    void* data = mmap(0, size, pageProtection, MAP_FILE | (mapMode == MappedFileMode::Shared ? MAP_SHARED : MAP_PRIVATE), fd, 0);
-
-    if (data == MAP_FAILED) {
-        return false;
-    }
-
-    m_fileData = data;
-    m_fileSize = size;
-    return true;
-}
-#endif
-
-PlatformFileHandle openAndLockFile(const String& path, FileOpenMode openMode, OptionSet<FileLockMode> lockMode)
-{
-    auto handle = openFile(path, openMode);
-    if (handle == invalidPlatformFileHandle)
-        return invalidPlatformFileHandle;
-
-#if USE(FILE_LOCK)
-    bool locked = lockFile(handle, lockMode);
-    ASSERT_UNUSED(locked, locked);
-#else
-    UNUSED_PARAM(lockMode);
-#endif
-
-    return handle;
-}
-
-void unlockAndCloseFile(PlatformFileHandle handle)
-{
-#if USE(FILE_LOCK)
-    bool unlocked = unlockFile(handle);
-    ASSERT_UNUSED(unlocked, unlocked);
-#endif
-    closeFile(handle);
-}
-
 #if !PLATFORM(IOS_FAMILY)
 bool isSafeToUseMemoryMapForPath(const String&)
 {
@@ -426,43 +297,60 @@ String createTemporaryZipArchive(const String&)
     return { };
 }
 
+String extractTemporaryZipArchive(const String&)
+{
+    return { };
+}
+
 bool setExcludedFromBackup(const String&, bool)
+{
+    return false;
+}
+
+bool markPurgeable(const String&)
 {
     return false;
 }
 
 #endif
 
-MappedFileData mapToFile(const String& path, size_t bytesSize, Function<void(const Function<bool(Span<const uint8_t>)>&)>&& apply, PlatformFileHandle* outputHandle)
+std::optional<MappedFileData> mapFile(const String& filePath, MappedFileMode mode)
+{
+    auto handle = openFile(filePath, FileSystem::FileOpenMode::Read);
+    if (!handle)
+        return { };
+    return handle.map(mode);
+}
+
+MappedFileData createMappedFileData(const String& path, size_t bytesSize, FileHandle* outputHandle)
 {
     constexpr bool failIfFileExists = true;
-    auto handle = FileSystem::openFile(path, FileSystem::FileOpenMode::ReadWrite, FileSystem::FileAccessPermission::User, failIfFileExists);
-    if (!FileSystem::isHandleValid(handle) || !FileSystem::truncateFile(handle, bytesSize)) {
-        FileSystem::closeFile(handle);
+    auto handle = FileSystem::openFile(path, FileSystem::FileOpenMode::ReadWrite, FileSystem::FileAccessPermission::User, { }, failIfFileExists);
+
+    if (!handle)
+        return { };
+
+    if (!handle.truncate(bytesSize)) {
+        RELEASE_LOG_FAULT(MemoryPressure, "Unable to truncate file");
         return { };
     }
 
-    if (!FileSystem::makeSafeToUseMemoryMapForPath(path)) {
-        FileSystem::closeFile(handle);
+    if (!FileSystem::makeSafeToUseMemoryMapForPath(path))
         return { };
-    }
 
-    bool success;
-    FileSystem::MappedFileData mappedFile(handle, FileSystem::FileOpenMode::ReadWrite, FileSystem::MappedFileMode::Shared, success);
-    if (!success) {
-        FileSystem::closeFile(handle);
+    auto mappedFile = handle.map(FileSystem::MappedFileMode::Shared, FileSystem::FileOpenMode::ReadWrite);
+    if (!mappedFile)
         return { };
-    }
 
-    void* map = const_cast<void*>(mappedFile.data());
-    uint8_t* mapData = static_cast<uint8_t*>(map);
+    if (outputHandle)
+        *outputHandle = WTFMove(handle);
 
-    apply([&mapData](Span<const uint8_t> chunk) {
-        memcpy(mapData, chunk.data(), chunk.size());
-        mapData += chunk.size();
-        return true;
-    });
+    return WTFMove(*mappedFile);
+}
 
+void finalizeMappedFileData(MappedFileData& mappedFileData, size_t bytesSize)
+{
+    auto* map = mappedFileData.mutableSpan().data();
 #if OS(WINDOWS)
     DWORD oldProtection;
     VirtualProtect(map, bytesSize, FILE_MAP_READ, &oldProtection);
@@ -474,11 +362,22 @@ MappedFileData mapToFile(const String& path, size_t bytesSize, Function<void(con
     // Flush (asynchronously) to file, turning this into clean memory.
     msync(map, bytesSize, MS_ASYNC);
 #endif
+}
 
-    if (outputHandle)
-        *outputHandle = handle;
-    else
-        FileSystem::closeFile(handle);
+MappedFileData mapToFile(const String& path, size_t bytesSize, NOESCAPE const Function<void(const Function<bool(std::span<const uint8_t>)>&)>& apply, FileHandle* outputHandle)
+{
+    auto mappedFile = createMappedFileData(path, bytesSize, outputHandle);
+    if (!mappedFile)
+        return { };
+
+    auto mapData = mappedFile.mutableSpan();
+
+    apply([&mapData](std::span<const uint8_t> chunk) {
+        memcpySpan(consumeSpan(mapData, chunk.size()), chunk);
+        return true;
+    });
+
+    finalizeMappedFileData(mappedFile, bytesSize);
 
     return mappedFile;
 }
@@ -486,74 +385,49 @@ MappedFileData mapToFile(const String& path, size_t bytesSize, Function<void(con
 static Salt makeSalt()
 {
     Salt salt;
-    static_assert(salt.size() == 8, "Salt size");
-    *reinterpret_cast_ptr<uint32_t*>(&salt[0]) = cryptographicallyRandomNumber();
-    *reinterpret_cast_ptr<uint32_t*>(&salt[4]) = cryptographicallyRandomNumber();
+    cryptographicallyRandomValues(salt);
     return salt;
 }
 
 std::optional<Salt> readOrMakeSalt(const String& path)
 {
     if (FileSystem::fileExists(path)) {
-        auto file = FileSystem::openFile(path, FileSystem::FileOpenMode::Read);
+        if (auto handle = FileSystem::openFile(path, FileSystem::FileOpenMode::Read); handle) {
         Salt salt;
-        auto bytesRead = static_cast<std::size_t>(FileSystem::readFromFile(file, salt.data(), salt.size()));
-        FileSystem::closeFile(file);
+            auto bytesRead = handle.read(salt);
         if (bytesRead == salt.size())
             return salt;
-
+        }
         FileSystem::deleteFile(path);
     }
 
     Salt salt = makeSalt();
     FileSystem::makeAllDirectories(FileSystem::parentPath(path));
-    auto file = FileSystem::openFile(path, FileSystem::FileOpenMode::Write, FileSystem::FileAccessPermission::User);
-    if (!FileSystem::isHandleValid(file))
+    auto handle = FileSystem::openFile(path, FileSystem::FileOpenMode::Truncate, FileSystem::FileAccessPermission::User);
+    if (!handle)
         return { };
 
-    bool success = static_cast<std::size_t>(FileSystem::writeToFile(file, salt.data(), salt.size())) == salt.size();
-    FileSystem::closeFile(file);
+    bool success = handle.write(salt) == salt.size();
     if (!success)
         return { };
 
     return salt;
 }
 
-#if HAVE(STD_FILESYSTEM) || HAVE(STD_EXPERIMENTAL_FILESYSTEM)
-
-std::optional<Vector<uint8_t>> readEntireFile(PlatformFileHandle handle)
-{
-    if (!FileSystem::isHandleValid(handle))
-        return std::nullopt;
-
-    auto size = FileSystem::fileSize(handle).value_or(0);
-    if (!size)
-        return std::nullopt;
-
-    size_t bytesToRead;
-    if (!WTF::convertSafely(size, bytesToRead))
-        return std::nullopt;
-
-    Vector<uint8_t> buffer(bytesToRead);
-    size_t totalBytesRead = 0;
-    int bytesRead;
-
-    while ((bytesRead = FileSystem::readFromFile(handle, buffer.data() + totalBytesRead, bytesToRead - totalBytesRead)) > 0)
-        totalBytesRead += bytesRead;
-
-    if (totalBytesRead != bytesToRead)
-        return std::nullopt;
-
-    return buffer;
-}
-
+#if !PLATFORM(JAVA)
 std::optional<Vector<uint8_t>> readEntireFile(const String& path)
 {
     auto handle = FileSystem::openFile(path, FileSystem::FileOpenMode::Read);
-    auto contents = readEntireFile(handle);
-    FileSystem::closeFile(handle);
+    return handle.readAll();
+}
 
-    return contents;
+std::optional<uint64_t> overwriteEntireFile(const String& path, std::span<const uint8_t> span)
+{
+    auto fileHandle = FileSystem::openFile(path, FileSystem::FileOpenMode::Truncate);
+    if (!fileHandle)
+        return { };
+
+    return fileHandle.write(span);
 }
 
 void deleteAllFilesModifiedSince(const String& directory, WallTime time)
@@ -588,7 +462,8 @@ void deleteAllFilesModifiedSince(const String& directory, WallTime time)
 
     FileSystem::deleteEmptyDirectory(directory);
 }
-
+#endif
+#if HAVE(STD_FILESYSTEM) || HAVE(STD_EXPERIMENTAL_FILESYSTEM)
 
 bool deleteEmptyDirectory(const String& path)
 {
@@ -629,6 +504,9 @@ bool moveFile(const String& oldPath, const String& newPath)
     if (!ec)
         return true;
 
+    if (isAncestor(oldPath, newPath))
+        return false;
+
     // Fall back to copying and then deleting source as rename() does not work across volumes.
     ec = { };
     std::filesystem::copy(fsOldPath, fsNewPath, std::filesystem::copy_options::overwrite_existing | std::filesystem::copy_options::recursive, ec);
@@ -647,6 +525,32 @@ std::optional<uint64_t> fileSize(const String& path)
     return size;
 }
 
+std::optional<uint64_t> directorySize(const String& path)
+{
+    if (path.isEmpty())
+        return std::nullopt;
+
+    std::error_code ec;
+    auto stdPath = toStdFileSystemPath(path);
+    if (!std::filesystem::is_directory(stdPath, ec))
+        return std::nullopt;
+
+    CheckedUint64 size = 0;
+    for (auto& entry : std::filesystem::recursive_directory_iterator(stdPath, ec)) {
+        if (ec)
+            return std::nullopt;
+        auto filePath = fromStdFileSystemPath(entry.path());
+        if (entry.is_regular_file(ec) && !ec)
+            size += entry.file_size(ec);
+        if (ec)
+            return std::nullopt;
+        if (size.hasOverflowed())
+            return std::nullopt;
+    }
+
+    return size;
+}
+
 #if !PLATFORM(PLAYSTATION)
 std::optional<uint64_t> volumeFreeSpace(const String& path)
 {
@@ -655,6 +559,15 @@ std::optional<uint64_t> volumeFreeSpace(const String& path)
     if (ec)
         return std::nullopt;
     return spaceInfo.available;
+}
+
+std::optional<uint64_t> volumeCapacity(const String& path)
+{
+    std::error_code ec;
+    auto spaceInfo = std::filesystem::space(toStdFileSystemPath(path), ec);
+    if (ec)
+        return std::nullopt;
+    return spaceInfo.capacity;
 }
 #endif
 
@@ -683,6 +596,16 @@ bool hardLinkOrCopyFile(const String& targetPath, const String& linkPath)
         return true;
 
     std::filesystem::copy_file(fsTargetPath, fsLinkPath, ec);
+    return !ec;
+}
+
+bool copyFile(const String& targetPath, const String& sourcePath)
+{
+    auto fsTargetPath = toStdFileSystemPath(targetPath);
+    auto fsSourcePath = toStdFileSystemPath(sourcePath);
+
+    std::error_code ec;
+    std::filesystem::copy_file(fsSourcePath, fsTargetPath, std::filesystem::copy_options::overwrite_existing, ec);
     return !ec;
 }
 
@@ -730,7 +653,7 @@ bool isHiddenFile(const String& path)
 #endif
 }
 
-enum class ShouldFollowSymbolicLinks { No, Yes };
+enum class ShouldFollowSymbolicLinks : bool { No, Yes };
 static std::optional<FileType> fileTypePotentiallyFollowingSymLinks(const String& path, ShouldFollowSymbolicLinks shouldFollowSymbolicLinks)
 {
     std::error_code ec;
@@ -766,6 +689,28 @@ String pathFileName(const String& path)
 String parentPath(const String& path)
 {
     return fromStdFileSystemPath(toStdFileSystemPath(path).parent_path());
+}
+
+String lexicallyNormal(const String& path)
+{
+    return fromStdFileSystemPath(toStdFileSystemPath(path).lexically_normal());
+}
+
+bool isAncestor(const String& possibleAncestor, const String& possibleChild)
+{
+    auto possibleChildLexicallyNormal = lexicallyNormal(possibleChild);
+    auto possibleAncestorLexicallyNormal = lexicallyNormal(possibleAncestor);
+    if (possibleChildLexicallyNormal.endsWith(static_cast<char16_t>(std::filesystem::path::preferred_separator)))
+        possibleChildLexicallyNormal = possibleChildLexicallyNormal.left(possibleChildLexicallyNormal.length() - 1);
+    if (possibleAncestorLexicallyNormal.endsWith(static_cast<char16_t>(std::filesystem::path::preferred_separator)))
+        possibleAncestorLexicallyNormal = possibleAncestorLexicallyNormal.left(possibleAncestorLexicallyNormal.length() - 1);
+    return possibleChildLexicallyNormal.startsWith(possibleAncestorLexicallyNormal) && possibleChildLexicallyNormal.length() != possibleAncestorLexicallyNormal.length();
+}
+
+String createTemporaryFile(StringView prefix, StringView suffix)
+{
+    auto [path, handle] = openTemporaryFile(prefix, suffix);
+    return path;
 }
 
 #if !PLATFORM(PLAYSTATION)
@@ -826,7 +771,7 @@ String pathByAppendingComponent(StringView path, StringView component)
     return fromStdFileSystemPath(toStdFileSystemPath(path) / toStdFileSystemPath(component));
 }
 
-String pathByAppendingComponents(StringView path, const Vector<StringView>& components)
+String pathByAppendingComponents(StringView path, std::span<const StringView> components)
 {
     auto fsPath = toStdFileSystemPath(path);
     for (auto& component : components)
@@ -847,11 +792,11 @@ String createTemporaryDirectory()
 
     std::string newTempDirTemplate = tempDir + "XXXXXXXX";
 
-    Vector<char> newTempDir(newTempDirTemplate.c_str(), newTempDirTemplate.size());
-    if (!mkdtemp(newTempDir.data()))
+    Vector<char> newTempDir(std::span<const char> { newTempDirTemplate });
+    if (!mkdtemp(newTempDir.mutableSpan().data()))
         return String();
 
-    return stringFromFileSystemRepresentation(newTempDir.data());
+    return stringFromFileSystemRepresentation(newTempDir.span().data());
 }
 
 #endif // !OS(WINDOWS) && !PLATFORM(COCOA)

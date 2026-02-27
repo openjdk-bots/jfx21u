@@ -42,8 +42,13 @@
 #include <stdio.h>
 #include <wtf/PtrTag.h>
 #include <wtf/Range.h>
+#include <wtf/TZoneMallocInlines.h>
+
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 namespace JSC { namespace ARM64Disassembler {
+
+WTF_MAKE_TZONE_ALLOCATED_IMPL(A64DOpcode::OpcodeGroup);
 
 A64DOpcode::OpcodeGroup* A64DOpcode::opcodeTable[32];
 
@@ -84,6 +89,8 @@ static const OpcodeGroupInitializer opcodeGroupList[] = {
     OPCODE_GROUP_ENTRY(0x0b, A64DOpcodeAddSubtractShiftedRegister),
     OPCODE_GROUP_ENTRY(0x0c, A64DOpcodeLoadStoreRegisterPair),
     OPCODE_GROUP_ENTRY(0x0d, A64DOpcodeLoadStoreRegisterPair),
+    OPCODE_GROUP_ENTRY(0x0e, A64DOpcodeVectorDataProcessingLogical1Source),
+    OPCODE_GROUP_ENTRY(0x0e, A64DOpcodeVectorDataProcessingLogical2Source),
     OPCODE_GROUP_ENTRY(0x11, A64DOpcodeAddSubtractImmediate),
     OPCODE_GROUP_ENTRY(0x12, A64DOpcodeMoveWide),
     OPCODE_GROUP_ENTRY(0x12, A64DOpcodeLogicalImmediate),
@@ -121,19 +128,15 @@ static const OpcodeGroupInitializer opcodeGroupList[] = {
     OPCODE_GROUP_ENTRY(0x1d, A64DOpcodeLoadStoreUnsignedImmediate),
     OPCODE_GROUP_ENTRY(0x1e, A64DOpcodeFloatingPointCompare),
     OPCODE_GROUP_ENTRY(0x1e, A64DOpcodeFloatingPointConditionalSelect),
+    OPCODE_GROUP_ENTRY(0x1e, A64DOpcodeFloatingPointDataProcessing4Source),
     OPCODE_GROUP_ENTRY(0x1e, A64DOpcodeFloatingPointDataProcessing2Source),
     OPCODE_GROUP_ENTRY(0x1e, A64DOpcodeFloatingPointDataProcessing1Source),
     OPCODE_GROUP_ENTRY(0x1e, A64DOpcodeFloatingFixedPointConversions),
     OPCODE_GROUP_ENTRY(0x1e, A64DOpcodeFloatingPointIntegerConversions),
 };
 
-bool A64DOpcode::s_initialized = false;
-
 void A64DOpcode::init()
 {
-    if (s_initialized)
-        return;
-
     OpcodeGroup* lastGroups[32];
 
     for (unsigned i = 0; i < 32; i++) {
@@ -141,7 +144,7 @@ void A64DOpcode::init()
         lastGroups[i] = 0;
     }
 
-    for (unsigned i = 0; i < sizeof(opcodeGroupList) / sizeof(struct OpcodeGroupInitializer); i++) {
+    for (unsigned i = 0; i < std::size(opcodeGroupList); i++) {
         OpcodeGroup* newOpcodeGroup = new OpcodeGroup(opcodeGroupList[i].m_mask, opcodeGroupList[i].m_pattern, opcodeGroupList[i].m_format);
         uint32_t opcodeGroupNumber = opcodeGroupList[i].m_opcodeGroupNumber;
 
@@ -151,8 +154,6 @@ void A64DOpcode::init()
             lastGroups[opcodeGroupNumber]->setNext(newOpcodeGroup);
         lastGroups[opcodeGroupNumber] = newOpcodeGroup;
     }
-
-    s_initialized = true;
 }
 
 void A64DOpcode::setPCAndOpcode(uint32_t* newPC, uint32_t newOpcode)
@@ -216,7 +217,7 @@ void A64DOpcode::appendPCRelativeOffset(uint32_t* pc, int32_t immediate)
     else
         targetInfo = " -> <unknown>";
 
-    bufferPrintf("0x%" PRIxPTR "%s", bitwise_cast<uintptr_t>(targetPC),  targetInfo);
+    bufferPrintf("0x%" PRIxPTR "%s", std::bit_cast<uintptr_t>(targetPC),  targetInfo);
 }
 
 void A64DOpcode::appendRegisterName(unsigned registerNumber, bool is64Bit)
@@ -237,6 +238,11 @@ void A64DOpcode::appendRegisterName(unsigned registerNumber, bool is64Bit)
 void A64DOpcode::appendFPRegisterName(unsigned registerNumber, unsigned registerSize)
 {
     bufferPrintf("%c%u", FPRegisterPrefix(registerSize), registerNumber);
+}
+
+void A64DOpcode::appendVectorRegisterName(unsigned registerNumber)
+{
+    bufferPrintf("%c%u", 'Q', registerNumber);
 }
 
 const char* const A64DOpcodeAddSubtract::s_opNames[4] = { "add", "adds", "sub", "subs" };
@@ -828,6 +834,33 @@ const char* A64DOpcodeFloatingPointDataProcessing2Source::format()
     return m_formatBuffer;
 }
 
+const char* const A64DOpcodeFloatingPointDataProcessing4Source::s_opNames[4] = {
+    "frint32z", "frint32x", "frint64z", "frint64x"
+};
+
+const char* A64DOpcodeFloatingPointDataProcessing4Source::format()
+{
+    if (mBit())
+        return A64DOpcode::format();
+
+    if (sBit())
+        return A64DOpcode::format();
+
+    if (type() & 0x2)
+        return A64DOpcode::format();
+
+    if (opNum() > 4)
+        return A64DOpcode::format();
+
+    appendInstructionName(opName());
+    unsigned registerSize = type() + 2;
+    appendFPRegisterName(rd(), registerSize);
+    appendSeparator();
+    appendFPRegisterName(rn(), registerSize);
+
+    return m_formatBuffer;
+}
+
 const char* const A64DOpcodeFloatingFixedPointConversions::s_opNames[4] = {
     "fcvtzs", "fcvtzu", "scvtf", "ucvtf"
 };
@@ -1173,7 +1206,9 @@ const char* A64DOpcodeLoadStoreImmediate::format()
         return A64DOpcode::format();
 
     appendInstructionName(thisOpName);
-    if (vBit())
+    if (vBit() && opc())
+        appendVectorRegisterName(rt());
+    else if (vBit())
         appendFPRegisterName(rt(), size());
     else if (!opc())
         appendZROrRegisterName(rt(), is64BitRT());
@@ -1383,15 +1418,14 @@ const char* A64DOpcodeLoadStoreRegisterPair::opName()
 
 const char* A64DOpcodeLoadStoreRegisterPair::format()
 {
+    // https://developer.arm.com/documentation/ddi0596/2020-12/Base-Instructions/LDP--Load-Pair-of-Registers-
+    // https://developer.arm.com/documentation/ddi0596/2020-12/Base-Instructions/STP--Store-Pair-of-Registers-
     const char* thisOpName = opName();
 
     if (size() == 0x3)
         return A64DOpcode::format();
 
     if ((offsetMode() < 0x1) || (offsetMode() > 0x3))
-        return A64DOpcode::format();
-
-    if ((offsetMode() == 0x1) && !vBit() && !lBit())
         return A64DOpcode::format();
 
     appendInstructionName(thisOpName);
@@ -1754,7 +1788,7 @@ typename Trait::ResultType A64DOpcodeMoveWide::parse()
         if (!doneBuildingConstant)
             return;
 
-        void* ptr = removeCodePtrTag(bitwise_cast<void*>(m_builtConstant));
+        void* ptr = removeCodePtrTag(std::bit_cast<void*>(m_builtConstant));
         if (!ptr)
             return;
 
@@ -1851,6 +1885,90 @@ const char* A64DOpcodeUnconditionalBranchRegister::format()
     return m_formatBuffer;
 }
 
+const char* A64DOpcodeVectorDataProcessingLogical1Source::format()
+{
+    appendInstructionName(opName());
+    appendSIMDLaneIndexAndType((q() << 6) | imm5());
+    appendSeparator();
+    appendCharacter('v');
+    appendCharacter('/');
+    appendRegisterName(rd());
+    appendSeparator();
+    appendCharacter('v');
+    appendCharacter('/');
+    appendRegisterName(rt());
+    appendSeparator();
+    return m_formatBuffer;
+}
+
+const char* A64DOpcodeVectorDataProcessingLogical1Source::opName()
+{
+    switch (op10_15()) {
+    case 0b00111:
+        return "ins";
+    case 0b01111:
+        return "umov";
+    case 0b00110:
+        return "uzp1";
+    case 0b01010:
+        return "trn1";
+    case 0b01110:
+        return "zip1";
+    case 0b10110:
+        return "uzip2";
+    case 0b11010:
+        return "trn2";
+    case 0b11110:
+        return "zip2";
+    case 0b00011:
+        return "dup";
+    case 0b01011:
+        return "smov";
+    case 0b01000:
+        return "tbl";
+    default:
+        dataLogLn("Dissassembler saw unknown simd 1 source instruction opcode ", op10_15());
+        return "SIMDUK";
+    }
+}
+
+const char* A64DOpcodeVectorDataProcessingLogical2Source::format()
+{
+    appendInstructionName(opName());
+    appendSIMDLaneType(q(), size());
+    appendSeparator();
+    appendCharacter('v');
+    appendCharacter('/');
+    appendRegisterName(rd());
+    appendSeparator();
+    appendCharacter('v');
+    appendCharacter('/');
+    appendRegisterName(rn());
+    appendSeparator();
+    appendCharacter('v');
+    appendCharacter('/');
+    appendRegisterName(rm());
+    appendSeparator();
+    return m_formatBuffer;
+}
+
+const char* A64DOpcodeVectorDataProcessingLogical2Source::opName()
+{
+    switch (op10_15()) {
+    case 0b00111:
+        return "orr";
+    case 0b11001:
+        return "smax";
+    case 0b10010:
+        return "bsl";
+    default:
+        dataLogLn("Dissassembler saw unknown simd 2 source instruction opcode ", op10_15());
+        return "SIMDUK";
+    }
+}
+
 } } // namespace JSC::ARM64Disassembler
+
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 
 #endif // ENABLE(ARM64_DISASSEMBLER)

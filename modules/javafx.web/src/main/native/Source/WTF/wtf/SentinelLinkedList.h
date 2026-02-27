@@ -47,7 +47,7 @@ enum SentinelTag { Sentinel };
 
 template<typename T, typename PassedPtrTraits = RawPtrTraits<T>>
 class BasicRawSentinelNode {
-    WTF_MAKE_FAST_ALLOCATED;
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(BasicRawSentinelNode);
 public:
     using PtrTraits = typename PassedPtrTraits::template RebindTraits<BasicRawSentinelNode>;
 
@@ -84,7 +84,7 @@ template <typename T, typename RawNode = T> class SentinelLinkedList {
     WTF_MAKE_NONMOVABLE(SentinelLinkedList);
 public:
     template<typename RawNodeType, typename NodeType> class BaseIterator {
-        WTF_MAKE_FAST_ALLOCATED;
+        WTF_DEPRECATED_MAKE_FAST_ALLOCATED(BaseIterator);
     public:
         explicit BaseIterator(RawNodeType* node)
             : m_node(node)
@@ -107,15 +107,7 @@ public:
             return *this;
         }
 
-        bool operator==(const BaseIterator& other) const
-        {
-            return m_node == other.m_node;
-        }
-
-        bool operator!=(const BaseIterator& other) const
-        {
-            return !(*this == other);
-        }
+        friend bool operator==(BaseIterator, BaseIterator) = default;
 
     private:
         RawNodeType* m_node;
@@ -143,10 +135,10 @@ public:
 
     bool isOnList(T*);
 
-    iterator begin();
-    iterator end();
-    const_iterator begin() const;
-    const_iterator end() const;
+    iterator begin() LIFETIME_BOUND;
+    iterator end() LIFETIME_BOUND;
+    const_iterator begin() const LIFETIME_BOUND;
+    const_iterator end() const LIFETIME_BOUND;
 
     bool isEmpty() { return begin() == end(); }
 
@@ -309,21 +301,21 @@ inline void SentinelLinkedList<T, RawNode>::takeFrom(SentinelLinkedList<T, RawNo
     if (other.isEmpty())
         return;
 
+// These warnings can occur if takeFrom is used on a temporary local list.
+// It's ok to ignore these warnings as the "other" list is reset to the sentinel below.
+IGNORE_GCC_WARNINGS_BEGIN("dangling-pointer")
     m_sentinel.prev()->setNext(other.m_sentinel.next());
     other.m_sentinel.next()->setPrev(m_sentinel.prev());
 
     m_sentinel.setPrev(other.m_sentinel.prev());
     m_sentinel.prev()->setNext(&m_sentinel);
+IGNORE_GCC_WARNINGS_END
 
     other.m_sentinel.setNext(&other.m_sentinel);
     other.m_sentinel.setPrev(&other.m_sentinel);
 }
 
-template<typename T>
-using PackedRawSentinelNode = BasicRawSentinelNode<T, PackedPtrTraits<T>>;
-
 }
 
 using WTF::BasicRawSentinelNode;
-using WTF::PackedRawSentinelNode;
 using WTF::SentinelLinkedList;

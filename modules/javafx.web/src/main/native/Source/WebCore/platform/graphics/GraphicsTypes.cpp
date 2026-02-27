@@ -35,7 +35,7 @@
 
 namespace WebCore {
 
-static constexpr ASCIILiteral compositeOperatorNames[] = {
+static constexpr std::array compositeOperatorNames {
     "clear"_s,
     "copy"_s,
     "source-over"_s,
@@ -52,7 +52,7 @@ static constexpr ASCIILiteral compositeOperatorNames[] = {
     "difference"_s
 };
 
-static constexpr ASCIILiteral blendOperatorNames[] = {
+static constexpr std::array blendOperatorNames {
     "normal"_s,
     "multiply"_s,
     "screen"_s,
@@ -72,8 +72,8 @@ static constexpr ASCIILiteral blendOperatorNames[] = {
     "plus-darker"_s,
     "plus-lighter"_s
 };
-const uint8_t numCompositeOperatorNames = WTF_ARRAY_LENGTH(compositeOperatorNames);
-const uint8_t numBlendOperatorNames = WTF_ARRAY_LENGTH(blendOperatorNames);
+const uint8_t numCompositeOperatorNames = std::size(compositeOperatorNames);
+const uint8_t numBlendOperatorNames = std::size(blendOperatorNames);
 
 bool parseBlendMode(const String& s, BlendMode& blendMode)
 {
@@ -138,17 +138,8 @@ TextStream& operator<<(TextStream& ts, BlendMode blendMode)
 
 TextStream& operator<<(TextStream& ts, CompositeMode compositeMode)
 {
-    ts.dumpProperty("composite-operation", compositeMode.operation);
-    ts.dumpProperty("blend-mode", compositeMode.blendMode);
-    return ts;
-}
-
-TextStream& operator<<(TextStream& ts, const DropShadow& dropShadow)
-{
-    ts.dumpProperty("shadow-offset", dropShadow.offset);
-    ts.dumpProperty("shadow-blur", dropShadow.blurRadius);
-    ts.dumpProperty("shadow-color", dropShadow.color);
-    ts.dumpProperty("shadows-use-legacy-radius", dropShadow.radiusMode == ShadowRadiusMode::Legacy);
+    ts.dumpProperty("composite-operation"_s, compositeMode.operation);
+    ts.dumpProperty("blend-mode"_s, compositeMode.blendMode);
     return ts;
 }
 
@@ -156,13 +147,13 @@ TextStream& operator<<(TextStream& ts, GradientSpreadMethod spreadMethod)
 {
     switch (spreadMethod) {
     case GradientSpreadMethod::Pad:
-        ts << "pad";
+        ts << "pad"_s;
         break;
     case GradientSpreadMethod::Reflect:
-        ts << "reflect";
+        ts << "reflect"_s;
         break;
     case GradientSpreadMethod::Repeat:
-        ts << "repeat";
+        ts << "repeat"_s;
         break;
     }
     return ts;
@@ -172,19 +163,19 @@ TextStream& operator<<(TextStream& ts, InterpolationQuality interpolationQuality
 {
     switch (interpolationQuality) {
     case InterpolationQuality::Default:
-        ts << "default";
+        ts << "default"_s;
         break;
     case InterpolationQuality::DoNotInterpolate:
-        ts << "do-not-interpolate";
+        ts << "do-not-interpolate"_s;
         break;
     case InterpolationQuality::Low:
-        ts << "low";
+        ts << "low"_s;
         break;
     case InterpolationQuality::Medium:
-        ts << "medium";
+        ts << "medium"_s;
         break;
     case InterpolationQuality::High:
-        ts << "high";
+        ts << "high"_s;
         break;
     }
     return ts;
@@ -194,10 +185,10 @@ TextStream& operator<<(TextStream& ts, WindRule rule)
 {
     switch (rule) {
     case WindRule::NonZero:
-        ts << "NON-ZERO";
+        ts << "NON-ZERO"_s;
         break;
     case WindRule::EvenOdd:
-        ts << "EVEN-ODD";
+        ts << "EVEN-ODD"_s;
         break;
     }
 
@@ -208,13 +199,13 @@ TextStream& operator<<(TextStream& ts, LineCap capStyle)
 {
     switch (capStyle) {
     case LineCap::Butt:
-        ts << "BUTT";
+        ts << "BUTT"_s;
         break;
     case LineCap::Round:
-        ts << "ROUND";
+        ts << "ROUND"_s;
         break;
     case LineCap::Square:
-        ts << "SQUARE";
+        ts << "SQUARE"_s;
         break;
     }
     return ts;
@@ -224,13 +215,13 @@ TextStream& operator<<(TextStream& ts, LineJoin joinStyle)
 {
     switch (joinStyle) {
     case LineJoin::Miter:
-        ts << "MITER";
+        ts << "MITER"_s;
         break;
     case LineJoin::Round:
-        ts << "ROUND";
+        ts << "ROUND"_s;
         break;
     case LineJoin::Bevel:
-        ts << "BEVEL";
+        ts << "BEVEL"_s;
         break;
     }
     return ts;
@@ -240,22 +231,22 @@ TextStream& operator<<(TextStream& ts, StrokeStyle strokeStyle)
 {
     switch (strokeStyle) {
     case StrokeStyle::NoStroke:
-        ts << "no-stroke";
+        ts << "no-stroke"_s;
         break;
     case StrokeStyle::SolidStroke:
-        ts << "solid-stroke";
+        ts << "solid-stroke"_s;
         break;
     case StrokeStyle::DottedStroke:
-        ts << "dotted-stroke";
+        ts << "dotted-stroke"_s;
         break;
     case StrokeStyle::DashedStroke:
-        ts << "dashed-stroke";
+        ts << "dashed-stroke"_s;
         break;
     case StrokeStyle::DoubleStroke:
-        ts << "double-stroke";
+        ts << "double-stroke"_s;
         break;
     case StrokeStyle::WavyStroke:
-        ts << "wavy-stroke";
+        ts << "wavy-stroke"_s;
         break;
     }
     return ts;
@@ -265,10 +256,10 @@ TextStream& operator<<(TextStream& ts, TextDrawingMode textDrawingMode)
 {
     switch (textDrawingMode) {
     case TextDrawingMode::Fill:
-        ts << "fill";
+        ts << "fill"_s;
         break;
     case TextDrawingMode::Stroke:
-        ts << "stroke";
+        ts << "stroke"_s;
         break;
     }
     return ts;

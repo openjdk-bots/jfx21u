@@ -25,52 +25,85 @@
 
 #pragma once
 
-#if ENABLE(WEBGL) && USE(TEXTURE_MAPPER) && !USE(NICOSIA) && USE(ANGLE)
+#if ENABLE(WEBGL) && USE(TEXTURE_MAPPER)
 
+#include "GLContextWrapper.h"
 #include "GraphicsContextGLANGLE.h"
+
+#if ENABLE(WEBXR) && USE(OPENXR)
+#include <wtf/unix/UnixFileDescriptor.h>
+#endif
 
 namespace WebCore {
 
 class TextureMapperGCGLPlatformLayer;
 
-class WEBCORE_EXPORT GraphicsContextGLTextureMapperANGLE : public GraphicsContextGLANGLE {
+class GraphicsContextGLTextureMapperANGLE : public GLContextWrapper, public GraphicsContextGLANGLE {
 public:
-    static RefPtr<GraphicsContextGLTextureMapperANGLE> create(WebCore::GraphicsContextGLAttributes&&);
+    WEBCORE_EXPORT static RefPtr<GraphicsContextGLTextureMapperANGLE> create(WebCore::GraphicsContextGLAttributes&&);
     virtual ~GraphicsContextGLTextureMapperANGLE();
 
     // GraphicsContextGLANGLE overrides.
-    RefPtr<GraphicsLayerContentsDisplayDelegate> layerContentsDisplayDelegate() final;
+    WEBCORE_EXPORT RefPtr<GraphicsLayerContentsDisplayDelegate> layerContentsDisplayDelegate() final;
 #if ENABLE(VIDEO)
-    bool copyTextureFromMedia(MediaPlayer&, PlatformGLObject texture, GCGLenum target, GCGLint level, GCGLenum internalFormat, GCGLenum format, GCGLenum type, bool premultiplyAlpha, bool flipY) final;
+    bool copyTextureFromVideoFrame(VideoFrame&, PlatformGLObject texture, GCGLenum target, GCGLint level, GCGLenum internalFormat, GCGLenum format, GCGLenum type, bool premultiplyAlpha, bool flipY) final;
 #endif
-#if ENABLE(MEDIA_STREAM)
-    RefPtr<VideoFrame> paintCompositedResultsToVideoFrame() final;
+#if ENABLE(MEDIA_STREAM) || ENABLE(WEB_CODECS)
+    RefPtr<VideoFrame> surfaceBufferToVideoFrame(SurfaceBuffer) final;
+#endif
+    RefPtr<PixelBuffer> readCompositedResults() final;
+
+    bool reshapeDrawingBuffer() override;
+    void prepareForDisplay() override;
+
+#if ENABLE(WEBXR)
+    GCGLExternalSync createExternalSync(ExternalSyncSource&&) final;
+#if USE(OPENXR)
+    WTF::UnixFileDescriptor exportExternalSync(GCGLExternalSync) final;
 #endif
 
-    void setContextVisibility(bool) final;
-    bool reshapeDisplayBufferBacking() final;
-    void prepareForDisplay() final;
+    bool addFoveation(IntSize, IntSize, IntSize, std::span<const GCGLfloat>, std::span<const GCGLfloat>, std::span<const GCGLfloat>) final;
+    void enableFoveation(GCGLuint) final;
+    void disableFoveation() final;
+#endif
 
-private:
-    GraphicsContextGLTextureMapperANGLE(WebCore::GraphicsContextGLAttributes&&);
-
-    bool platformInitializeContext() final;
-    bool platformInitialize() final;
-
-    void prepareTexture() final;
+protected:
+    explicit GraphicsContextGLTextureMapperANGLE(WebCore::GraphicsContextGLAttributes&&);
 
     RefPtr<GraphicsLayerContentsDisplayDelegate> m_layerContentsDisplayDelegate;
 
-    GCGLuint m_compositorTexture { 0 };
-#if USE(COORDINATED_GRAPHICS)
-    GCGLuint m_intermediateTexture { 0 };
+private:
+    bool platformInitializeContext() final;
+    bool platformInitialize() override;
+
+    void swapCompositorTexture();
+
+#if USE(COORDINATED_GRAPHICS) && USE(LIBEPOXY)
+    GCGLuint setupCurrentTexture();
 #endif
 
+    // GLContextWrapper
+    GLContextWrapper::Type type() const override;
+    bool makeCurrentImpl() override;
+    bool unmakeCurrentImpl() override;
+    unsigned glVersion() const override;
+
+    GCGLuint m_compositorTexture { 0 };
+    bool m_isCompositorTextureInitialized { false };
+    mutable unsigned m_version { 0 };
+
+#if USE(COORDINATED_GRAPHICS) && USE(LIBEPOXY)
+    GCGLuint m_textureID { 0 };
+    GCGLuint m_compositorTextureID { 0 };
+#endif
+
+#if !USE(COORDINATED_GRAPHICS)
     std::unique_ptr<TextureMapperGCGLPlatformLayer> m_texmapLayer;
 
     friend class TextureMapperGCGLPlatformLayer;
+#endif
 };
 
 } // namespace WebCore
 
-#endif // ENABLE(WEBGL) && USE(TEXTURE_MAPPER) && !USE(NICOSIA) && USE(ANGLE)
+#endif // ENABLE(WEBGL) && USE(TEXTURE_MAPPER)

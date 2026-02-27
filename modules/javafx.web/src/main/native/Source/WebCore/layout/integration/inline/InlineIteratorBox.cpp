@@ -26,6 +26,7 @@
 #include "config.h"
 #include "InlineIteratorBox.h"
 
+#include "InlineIteratorInlineBox.h"
 #include "InlineIteratorLineBox.h"
 #include "InlineIteratorTextBox.h"
 #include "LayoutIntegrationLineLayout.h"
@@ -61,24 +62,52 @@ bool BoxIterator::atEnd() const
     });
 }
 
-LeafBoxIterator Box::nextOnLine() const
+BoxIterator& BoxIterator::traverseLineRightwardOnLine()
 {
-    return LeafBoxIterator(*this).traverseNextOnLine();
+    WTF::switchOn(m_box.m_pathVariant, [](auto& path) {
+        path.traverseNextBoxOnLine();
+    });
+    return *this;
 }
 
-LeafBoxIterator Box::previousOnLine() const
+BoxIterator& BoxIterator::traverseLineRightwardOnLineSkippingChildren()
 {
-    return LeafBoxIterator(*this).traversePreviousOnLine();
+    WTF::switchOn(m_box.m_pathVariant, [](auto& path) {
+        path.traverseNextBoxOnLineSkippingChildren();
+    });
+    return *this;
 }
 
-LeafBoxIterator Box::nextOnLineIgnoringLineBreak() const
+bool Box::isSVGText() const
 {
-    return LeafBoxIterator(*this).traverseNextOnLineIgnoringLineBreak();
+    return isText() && renderer().isRenderSVGInlineText();
 }
 
-LeafBoxIterator Box::previousOnLineIgnoringLineBreak() const
+LeafBoxIterator Box::nextLineRightwardOnLine() const
 {
-    return LeafBoxIterator(*this).traversePreviousOnLineIgnoringLineBreak();
+    return LeafBoxIterator(*this).traverseLineRightwardOnLine();
+}
+
+LeafBoxIterator Box::nextLineLeftwardOnLine() const
+{
+    return LeafBoxIterator(*this).traverseLineLeftwardOnLine();
+}
+
+LeafBoxIterator Box::nextLineRightwardOnLineIgnoringLineBreak() const
+{
+    return LeafBoxIterator(*this).traverseLineRightwardOnLineIgnoringLineBreak();
+}
+
+LeafBoxIterator Box::nextLineLeftwardOnLineIgnoringLineBreak() const
+{
+    return LeafBoxIterator(*this).traverseLineLeftwardOnLineIgnoringLineBreak();
+}
+
+InlineBoxIterator Box::parentInlineBox() const
+{
+    return WTF::switchOn(m_pathVariant, [](auto& path) -> InlineBoxIterator {
+        return { path.parentInlineBox() };
+    });
 }
 
 LineBoxIterator Box::lineBox() const
@@ -86,27 +115,27 @@ LineBoxIterator Box::lineBox() const
     return WTF::switchOn(m_pathVariant, [](const BoxLegacyPath& path) {
         return LineBoxIterator(LineBoxIteratorLegacyPath(&path.rootInlineBox()));
     }
-#if ENABLE(LAYOUT_FORMATTING_CONTEXT)
     , [](const BoxModernPath& path) {
         return LineBoxIterator(LineBoxIteratorModernPath(path.inlineContent(), path.box().lineIndex()));
     }
-#endif
     );
 }
 
 FloatRect Box::visualRect() const
 {
     auto rect = visualRectIgnoringBlockDirection();
-    containingBlock().flipForWritingMode(rect);
+    formattingContextRoot().flipForWritingMode(rect);
     return rect;
 }
 
 RenderObject::HighlightState Box::selectionState() const
 {
-    if (isText()) {
-        auto& text = downcast<TextBox>(*this);
-        auto& renderer = text.renderer();
-        return renderer.view().selection().highlightStateForTextBox(renderer, text.selectableRange());
+    if (!hasRenderer())
+        return { };
+
+    if (auto* text = dynamicDowncast<TextBox>(*this)) {
+        auto& renderer = text->renderer();
+        return renderer.view().selection().highlightStateForTextBox(renderer, text->selectableRange());
     }
     return renderer().selectionState();
 }
@@ -121,69 +150,61 @@ LeafBoxIterator::LeafBoxIterator(const Box& run)
 {
 }
 
-LeafBoxIterator& LeafBoxIterator::traverseNextOnLine()
+LeafBoxIterator& LeafBoxIterator::traverseLineRightwardOnLine()
 {
     WTF::switchOn(m_box.m_pathVariant, [](auto& path) {
-        path.traverseNextOnLine();
+        path.traverseNextLeafOnLine();
     });
     return *this;
 }
 
-LeafBoxIterator& LeafBoxIterator::traversePreviousOnLine()
+LeafBoxIterator& LeafBoxIterator::traverseLineLeftwardOnLine()
 {
     WTF::switchOn(m_box.m_pathVariant, [](auto& path) {
-        path.traversePreviousOnLine();
+        path.traversePreviousLeafOnLine();
     });
     return *this;
 }
 
-LeafBoxIterator& LeafBoxIterator::traverseNextOnLineIgnoringLineBreak()
+LeafBoxIterator& LeafBoxIterator::traverseLineRightwardOnLineIgnoringLineBreak()
 {
     do {
-        traverseNextOnLine();
+        traverseLineRightwardOnLine();
     } while (!atEnd() && m_box.isLineBreak());
     return *this;
 }
 
-LeafBoxIterator& LeafBoxIterator::traversePreviousOnLineIgnoringLineBreak()
+LeafBoxIterator& LeafBoxIterator::traverseLineLeftwardOnLineIgnoringLineBreak()
 {
     do {
-        traversePreviousOnLine();
+        traverseLineLeftwardOnLine();
     } while (!atEnd() && m_box.isLineBreak());
     return *this;
 }
 
 LeafBoxIterator boxFor(const RenderLineBreak& renderer)
 {
-#if ENABLE(LAYOUT_FORMATTING_CONTEXT)
     if (auto* lineLayout = LayoutIntegration::LineLayout::containing(renderer))
         return lineLayout->boxFor(renderer);
-#endif
-    return { BoxLegacyPath(renderer.inlineBoxWrapper()) };
+    return { };
 }
 
 LeafBoxIterator boxFor(const RenderBox& renderer)
 {
-#if ENABLE(LAYOUT_FORMATTING_CONTEXT)
     if (auto* lineLayout = LayoutIntegration::LineLayout::containing(renderer))
         return lineLayout->boxFor(renderer);
-#endif
-    return { BoxLegacyPath(renderer.inlineBoxWrapper()) };
+    return { };
 }
 
-#if ENABLE(LAYOUT_FORMATTING_CONTEXT)
 LeafBoxIterator boxFor(const LayoutIntegration::InlineContent& content, size_t boxIndex)
 {
     return { BoxModernPath { content, boxIndex } };
 }
-#endif
 
-#if ENABLE(LAYOUT_FORMATTING_CONTEXT)
 const BoxModernPath& Box::modernPath() const
 {
     return std::get<BoxModernPath>(m_pathVariant);
 }
-#endif
 
 const BoxLegacyPath& Box::legacyPath() const
 {

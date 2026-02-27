@@ -25,6 +25,10 @@
 
 #pragma once
 
+#include <wtf/Compiler.h>
+
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+
 #include "AllocatorForMode.h"
 #include "AllocatorInlines.h"
 #include "CompleteSubspaceInlines.h"
@@ -38,6 +42,7 @@
 #include "JSBigInt.h"
 #include "JSCast.h"
 #include "JSDestructibleObject.h"
+#include "JSFunction.h"
 #include "JSObject.h"
 #include "JSString.h"
 #include "LocalAllocatorInlines.h"
@@ -56,13 +61,10 @@ inline JSCell::JSCell(CreatingEarlyCellTag)
 }
 
 inline JSCell::JSCell(VM&, Structure* structure)
-    : m_structureID(structure->id())
-    , m_indexingTypeAndMisc(structure->indexingModeIncludingHistory())
-    , m_type(structure->typeInfo().type())
-    , m_flags(structure->typeInfo().inlineTypeFlags())
-    , m_cellState(CellState::DefinitelyWhite)
+    : JSCell(CreatingWellDefinedBuiltinCell, structure->id(), structure->typeInfoBlob())
 {
     ASSERT(!isCompilationThread());
+    ASSERT(m_cellState == CellState::DefinitelyWhite);
 
     // Note that in the constructor initializer list above, we are only using values
     // inside structure but not necessarily the structure pointer itself. All these
@@ -76,6 +78,24 @@ inline JSCell::JSCell(VM&, Structure* structure)
     // structure pointer is still alive at this point.
     ensureStillAliveHere(structure);
     static_assert(JSCell::atomSize >= MarkedBlock::atomSize);
+}
+
+// This constructor should not be used directly. Exceptions are for quite few well-defined builtin objects, e.g. JSString, empty JSFinalObject etc.
+// Structure must be kept alive somehow (e.g. by JSGlobalObject, or ensureStillAliveHere).
+ALWAYS_INLINE JSCell::JSCell(CreatingWellDefinedBuiltinCellTag, StructureID structureID, int32_t blob)
+    : m_structureID(structureID)
+#if CPU(LITTLE_ENDIAN)
+    , m_indexingTypeAndMisc(static_cast<uint8_t>(blob >> 0))
+    , m_type(std::bit_cast<JSType>(static_cast<uint8_t>(blob >> 8)))
+    , m_flags(std::bit_cast<TypeInfo::InlineTypeFlags>(static_cast<uint8_t>(blob >> 16)))
+    , m_cellState(std::bit_cast<CellState>(static_cast<uint8_t>(blob >> 24)))
+#else
+    , m_indexingTypeAndMisc(static_cast<uint8_t>(blob >> 24))
+    , m_type(std::bit_cast<JSType>(static_cast<uint8_t>(blob >> 16)))
+    , m_flags(std::bit_cast<TypeInfo::InlineTypeFlags>(static_cast<uint8_t>(blob >> 8)))
+    , m_cellState(std::bit_cast<CellState>(static_cast<uint8_t>(blob >> 0)))
+#endif
+{
 }
 
 inline void JSCell::finishCreation(VM& vm)
@@ -170,9 +190,9 @@ inline Allocator allocatorForConcurrently(VM& vm, size_t allocationSize, Allocat
 template<typename T, AllocationFailureMode failureMode>
 ALWAYS_INLINE void* tryAllocateCellHelper(VM& vm, size_t size, GCDeferralContext* deferralContext)
 {
-    ASSERT(deferralContext || vm.heap.isDeferred() || !DisallowGC::isInEffectOnCurrentThread());
+    ASSERT(deferralContext || vm.heap.isDeferred() || !AssertNoGC::isInEffectOnCurrentThread());
     ASSERT(size >= sizeof(T));
-    JSCell* result = static_cast<JSCell*>(subspaceFor<T>(vm)->allocate(vm, size, deferralContext, failureMode));
+    JSCell* result = static_cast<JSCell*>(subspaceFor<T>(vm)->allocate(vm, WTF::roundUpToMultipleOf<T::atomSize>(size), deferralContext, failureMode));
     if constexpr (failureMode == AllocationFailureMode::ReturnNull) {
         if (!result)
             return nullptr;
@@ -241,7 +261,7 @@ inline bool JSCell::isCustomGetterSetter() const
 
 inline bool JSCell::isProxy() const
 {
-    return m_type == PureForwardingProxyType || m_type == ProxyObjectType;
+    return m_type == GlobalProxyType || m_type == ProxyObjectType;
 }
 
 // FIXME: Consider making getCallData concurrency-safe once NPAPI support is removed.
@@ -350,8 +370,7 @@ ALWAYS_INLINE JSValue JSCell::fastGetOwnProperty(VM& vm, Structure& structure, P
 
 inline bool JSCell::canUseFastGetOwnProperty(const Structure& structure)
 {
-    return !structure.hasGetterSetterProperties()
-        && !structure.hasCustomGetterSetterProperties()
+    return !structure.hasAnyKindOfGetterSetterProperties()
         && !structure.typeInfo().overridesGetOwnPropertySlot();
 }
 
@@ -388,27 +407,27 @@ inline TriState JSCell::pureToBoolean() const
 
 inline void JSCellLock::lock()
 {
-    Atomic<IndexingType>* lock = bitwise_cast<Atomic<IndexingType>*>(&m_indexingTypeAndMisc);
-    if (UNLIKELY(!IndexingTypeLockAlgorithm::lockFast(*lock)))
+    Atomic<IndexingType>* lock = std::bit_cast<Atomic<IndexingType>*>(&m_indexingTypeAndMisc);
+    if (!IndexingTypeLockAlgorithm::lockFast(*lock)) [[unlikely]]
         lockSlow();
 }
 
 inline bool JSCellLock::tryLock()
 {
-    Atomic<IndexingType>* lock = bitwise_cast<Atomic<IndexingType>*>(&m_indexingTypeAndMisc);
+    Atomic<IndexingType>* lock = std::bit_cast<Atomic<IndexingType>*>(&m_indexingTypeAndMisc);
     return IndexingTypeLockAlgorithm::tryLock(*lock);
 }
 
 inline void JSCellLock::unlock()
 {
-    Atomic<IndexingType>* lock = bitwise_cast<Atomic<IndexingType>*>(&m_indexingTypeAndMisc);
-    if (UNLIKELY(!IndexingTypeLockAlgorithm::unlockFast(*lock)))
+    Atomic<IndexingType>* lock = std::bit_cast<Atomic<IndexingType>*>(&m_indexingTypeAndMisc);
+    if (!IndexingTypeLockAlgorithm::unlockFast(*lock)) [[unlikely]]
         unlockSlow();
 }
 
 inline bool JSCellLock::isLocked() const
 {
-    Atomic<IndexingType>* lock = bitwise_cast<Atomic<IndexingType>*>(&m_indexingTypeAndMisc);
+    Atomic<IndexingType>* lock = std::bit_cast<Atomic<IndexingType>*>(&m_indexingTypeAndMisc);
     return IndexingTypeLockAlgorithm::isLocked(*lock);
 }
 
@@ -435,17 +454,38 @@ inline JSObject* JSCell::toObject(JSGlobalObject* globalObject) const
     return toObjectSlow(globalObject);
 }
 
-ALWAYS_INLINE bool JSCell::putInline(JSGlobalObject* globalObject, PropertyName propertyName, JSValue value, PutPropertySlot& slot)
+ALWAYS_INLINE JSString* JSCell::toStringInline(JSGlobalObject* globalObject) const
 {
-    auto putMethod = methodTable()->put;
-    if (LIKELY(putMethod == JSObject::put))
-        return JSObject::putInlineForJSObject(asObject(this), globalObject, propertyName, value, slot);
-    return putMethod(this, globalObject, propertyName, value, slot);
+    Structure* structure = this->structure();
+    if (structure->hasRareData()) {
+        auto* rareData = structure->rareData();
+        if (rareData->cachedSpecialProperty(CachedSpecialPropertyKey::ToPrimitive).isUndefinedOrNull()) {
+            if (rareData->cachedSpecialProperty(CachedSpecialPropertyKey::ToString) == globalObject->objectProtoToStringFunction()) {
+                if (auto result = rareData->cachedSpecialProperty(CachedSpecialPropertyKey::ToStringTag))
+                    return asString(result);
+            }
+        }
+    }
+    if (isObject())
+        return asObject(this)->toString(globalObject);
+    if (isString())
+        return asString(this);
+    return toStringSlowCase(globalObject);
 }
 
-inline bool isWebAssemblyModule(const JSCell* cell)
+ALWAYS_INLINE bool JSCell::putInline(JSGlobalObject* globalObject, PropertyName propertyName, JSValue value, PutPropertySlot& slot)
 {
-    return cell->type() == WebAssemblyModuleType;
+    Structure* structure = this->structure();
+    if (!structure->typeInfo().overridesPut()) [[likely]]
+        return JSObject::putInlineForJSObject(asObject(this), globalObject, propertyName, value, slot);
+    return structure->methodTable()->put(this, globalObject, propertyName, value, slot);
+}
+
+inline bool isWebAssemblyInstance(const JSCell* cell)
+{
+    return cell->type() == WebAssemblyInstanceType;
 }
 
 } // namespace JSC
+
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
